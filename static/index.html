@@ -315,7 +315,26 @@
           <div class="canvas-stage">
             <canvas id="previewCanvas" width="600" height="900"></canvas>
             <div class="preview-hint" id="previewHint">
-              💡 Bấm 2 ô ảnh để đổi vị trí • Kéo Sticker trực tiếp để di chuyển
+              💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp
+            </div>
+            <!-- Interactive Per-Slot Zoom & Crop Bar -->
+            <div class="slot-crop-bar hidden" id="slotCropBar">
+              <div class="slot-crop-row" style="justify-content:space-between;">
+                <strong id="slotCropTitle">✂️ Căn chỉnh ảnh Ô #1</strong>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btnTogglePanMode" type="button">✋ Kéo ảnh: TẮT</button>
+                  <button class="btn btn-sm btn-ghost" id="btnResetSlotCrop" type="button">↺ Đặt lại</button>
+                </div>
+              </div>
+              <div class="slot-crop-row">
+                <span>🔍 Zoom:</span>
+                <input type="range" id="slotZoomRange" min="100" max="260" value="100" style="flex:1; min-width:110px;" />
+                <span id="slotZoomVal" style="font-weight:800; min-width:38px;">1.0×</span>
+                <button class="btn btn-sm btn-ghost" data-nudge="left" type="button" title="Sang trái">←</button>
+                <button class="btn btn-sm btn-ghost" data-nudge="up" type="button" title="Lên trên">↑</button>
+                <button class="btn btn-sm btn-ghost" data-nudge="down" type="button" title="Xuống dưới">↓</button>
+                <button class="btn btn-sm btn-ghost" data-nudge="right" type="button" title="Sang phải">→</button>
+              </div>
             </div>
           </div>
 
@@ -357,9 +376,55 @@
           <div class="qr-url" id="exportQrUrl"></div>
           <div class="qr-actions">
             <a class="btn btn-primary" id="btnDirectDownload" href="#" download>⬇️ Tải Ảnh nét cao (300 DPI)</a>
+            <a class="btn btn-success hidden" id="btnMp4Download" href="#" download>🎬 Tải Video MP4 (Edit CapCut)</a>
             <a class="btn btn-accent" id="btnGifDownload" href="#" download>🎞️ Tải Boomerang GIF (Story/TikTok)</a>
             <button class="btn" id="btnPrintPhoto" type="button">🖨️ In ảnh ngay</button>
             <button class="btn btn-ghost" id="btnNewTurn" type="button">📸 Chụp / Ghép lượt mới</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIETQR PAYMENT MODAL (ONLINE SELF-SERVICE MODE) -->
+  <div class="modal-backdrop hidden" id="vietqrModal">
+    <div class="modal-card" style="max-width:720px;">
+      <div class="modal-head">
+        <h2 id="vietqrModalTitle">💳 Thanh toán VietQR mở khóa khung</h2>
+        <button class="modal-close" id="btnCloseVietqrModal" type="button" aria-label="Đóng">✕</button>
+      </div>
+      <div class="vietqr-card-body">
+        <div class="vietqr-img-box">
+          <img id="vietqrImg" src="" alt="Mã VietQR thanh toán" />
+        </div>
+        <div class="vietqr-info-list">
+          <span class="pill" id="vietqrStatusPill">⏳ Đang chờ thanh toán tự động...</span>
+          <div class="vietqr-info-row">
+            <span style="color:var(--text-muted);">Gói khung:</span>
+            <strong id="vietqrFrameName">-</strong>
+          </div>
+          <div class="vietqr-info-row">
+            <span style="color:var(--text-muted);">Số tiền:</span>
+            <strong id="vietqrAmount" style="color:#fcd34d; font-size:16px;">0đ</strong>
+          </div>
+          <div class="vietqr-info-row">
+            <span style="color:var(--text-muted);">Ngân hàng / STK:</span>
+            <strong id="vietqrBankInfo">-</strong>
+          </div>
+          <div class="vietqr-info-row">
+            <span style="color:var(--text-muted);">Chủ tài khoản:</span>
+            <strong id="vietqrAccountName">-</strong>
+          </div>
+          <div class="vietqr-info-row" style="border-color:var(--primary); background:rgba(236,72,153,0.12);">
+            <span>Nội dung CK (bắt buộc):</span>
+            <strong id="vietqrOrderCode" style="color:#f472b6; font-size:16px; letter-spacing:0.6px;">PB000000</strong>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+            <button class="btn btn-primary btn-sm" id="btnCopyOrderCode" type="button" style="flex:1;">📋 Copy nội dung CK</button>
+            <a class="btn btn-accent btn-sm hidden" id="btnPayosCheckout" href="#" target="_blank" rel="noopener">🔗 Mở cổng PayOS</a>
+          </div>
+          <div style="font-size:12.5px; color:var(--text-muted); line-height:1.5;">
+            💡 Giữ nguyên <strong>số tiền</strong> và <strong>nội dung chuyển khoản</strong>. Hệ thống tự động kiểm tra mỗi 2.5 giây và mở khóa khung ngay khi nhận tiền!
           </div>
         </div>
       </div>

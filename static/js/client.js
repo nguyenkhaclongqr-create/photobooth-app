@@ -48,6 +48,13 @@
     stickers: [], // [{id, type, x, y, size}] normalized 0..1
     selectedStickerId: null,
     swapSlotIndex: null,
+    activeCropSlotIdx: -1,
+    panMode: false,
+    slotCrops: [], // [{zoom, offset_x, offset_y}] per slot index
+    onlineMode: false,
+    unlockedFrameIds: new Set(),
+    activeOrderCodeByFrame: {}, // frame_id -> paid order_code
+    pendingOrder: null, // {order_code, frame_id}
     exporting: false,
 
     // Live camera state
@@ -131,7 +138,26 @@
   const btnClearAllStickers = document.getElementById("btnClearAllStickers");
   const previewCanvas = document.getElementById("previewCanvas");
   const previewHint = document.getElementById("previewHint");
+  const slotCropBar = document.getElementById("slotCropBar");
+  const slotCropTitle = document.getElementById("slotCropTitle");
+  const btnTogglePanMode = document.getElementById("btnTogglePanMode");
+  const btnResetSlotCrop = document.getElementById("btnResetSlotCrop");
+  const slotZoomRange = document.getElementById("slotZoomRange");
+  const slotZoomVal = document.getElementById("slotZoomVal");
   const btnExport = document.getElementById("btnExport");
+
+  // DOM: VietQR Modal
+  const vietqrModal = document.getElementById("vietqrModal");
+  const btnCloseVietqrModal = document.getElementById("btnCloseVietqrModal");
+  const vietqrImg = document.getElementById("vietqrImg");
+  const vietqrStatusPill = document.getElementById("vietqrStatusPill");
+  const vietqrFrameName = document.getElementById("vietqrFrameName");
+  const vietqrAmount = document.getElementById("vietqrAmount");
+  const vietqrBankInfo = document.getElementById("vietqrBankInfo");
+  const vietqrAccountName = document.getElementById("vietqrAccountName");
+  const vietqrOrderCode = document.getElementById("vietqrOrderCode");
+  const btnCopyOrderCode = document.getElementById("btnCopyOrderCode");
+  const btnPayosCheckout = document.getElementById("btnPayosCheckout");
 
   // DOM: Modals
   const exportModal = document.getElementById("exportModal");
@@ -144,6 +170,7 @@
   const exportQrImg = document.getElementById("exportQrImg");
   const exportQrUrl = document.getElementById("exportQrUrl");
   const btnDirectDownload = document.getElementById("btnDirectDownload");
+  const btnMp4Download = document.getElementById("btnMp4Download");
   const btnGifDownload = document.getElementById("btnGifDownload");
   const btnPrintPhoto = document.getElementById("btnPrintPhoto");
   const btnNewTurn = document.getElementById("btnNewTurn");
@@ -330,11 +357,153 @@
     loginGate.classList.add("hidden");
     appShell.classList.remove("hidden");
 
-    await Promise.all([fetchFrames(), fetchSessions(false), fetchAlbum()]);
+    await Promise.all([fetchModes(), fetchFrames(), fetchSessions(false), fetchAlbum()]);
     if (!sseConnected) {
       sseConnected = true;
       connectSSE();
     }
+  }
+
+  async function fetchModes() {
+    try {
+      const res = await fetch("/api/modes");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.onlineMode = Boolean(data.online_mode);
+      state.unlockedFrameIds = new Set(data.unlocked_frame_ids || []);
+      renderFrames();
+      updateExportButton();
+      renderPreview();
+    } catch (_) {}
+  }
+
+  function isFrameLocked(fr) {
+    if (!state.onlineMode || !fr) return false;
+    const price = Number(fr.price || 0);
+    if (price <= 0) return false;
+    return !state.unlockedFrameIds.has(fr.id);
+  }
+
+  let vietqrPollTimer = null;
+
+  function stopVietqrPolling() {
+    if (vietqrPollTimer) {
+      clearInterval(vietqrPollTimer);
+      vietqrPollTimer = null;
+    }
+  }
+
+  function closeVietqrModal() {
+    stopVietqrPolling();
+    state.pendingOrder = null;
+    vietqrModal.classList.add("hidden");
+  }
+
+  btnCloseVietqrModal.addEventListener("click", closeVietqrModal);
+  vietqrModal.addEventListener("click", (e) => {
+    if (e.target === vietqrModal) closeVietqrModal();
+  });
+
+  btnCopyOrderCode.addEventListener("click", async () => {
+    const code = vietqrOrderCode.textContent.trim();
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast(`📋 Đã copy nội dung chuyển khoản: ${code}`);
+    } catch (_) {
+      showToast(`Nội dung CK: ${code}`);
+    }
+  });
+
+  async function openVietqrForFrame(fr) {
+    try {
+      const res = await fetch("/api/orders/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          frame_id: fr.id,
+          session_id: state.selectedSessionId || "online_session",
+        }),
+      });
+      if (handleAuthFailure(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo mã thanh toán");
+
+      if (data.unlocked || data.free || data.already_paid) {
+        state.unlockedFrameIds.add(fr.id);
+        if (data.order && data.order.order_code) {
+          state.activeOrderCodeByFrame[fr.id] = data.order.order_code;
+        }
+        selectFrameNow(fr.id);
+        showToast("✅ Khung này đã được mở khóa!");
+        return;
+      }
+
+      const ord = data.order;
+      const pay = data.payment;
+      state.pendingOrder = { order_code: ord.order_code, frame_id: fr.id };
+
+      vietqrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
+      vietqrFrameName.textContent = data.frame_name || fr.name;
+      vietqrAmount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
+      vietqrBankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
+      vietqrAccountName.textContent = pay.account_name || "-";
+      vietqrOrderCode.textContent = ord.order_code;
+      vietqrStatusPill.textContent = "⏳ Đang chờ thanh toán tự động...";
+      vietqrStatusPill.classList.remove("ready");
+
+      if (pay.checkout_url) {
+        btnPayosCheckout.href = safeUrl(pay.checkout_url);
+        btnPayosCheckout.classList.remove("hidden");
+      } else {
+        btnPayosCheckout.classList.add("hidden");
+      }
+
+      vietqrModal.classList.remove("hidden");
+      stopVietqrPolling();
+      vietqrPollTimer = setInterval(async () => {
+        if (!state.pendingOrder) return;
+        try {
+          const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`);
+          if (!stRes.ok) return;
+          const stData = await stRes.json();
+          if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
+            const paidFrameId = state.pendingOrder.frame_id;
+            const paidCode = state.pendingOrder.order_code;
+            state.unlockedFrameIds.add(paidFrameId);
+            state.activeOrderCodeByFrame[paidFrameId] = paidCode;
+            vietqrStatusPill.textContent = "✅ Thanh toán thành công! Đang mở khóa...";
+            vietqrStatusPill.classList.add("ready");
+            stopVietqrPolling();
+            setTimeout(() => {
+              closeVietqrModal();
+              selectFrameNow(paidFrameId);
+              showToast("🎉 Thanh toán thành công! Khung ảnh đã được mở khóa.");
+            }, 650);
+          } else if (stData.order && stData.order.status === "expired") {
+            vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
+            stopVietqrPolling();
+          }
+        } catch (_) {}
+      }, 2500);
+    } catch (err) {
+      showToast("❌ " + err.message);
+    }
+  }
+
+  function selectFrameNow(fid) {
+    state.selectedFrameId = fid;
+    const needed = getRequiredSlotCount();
+    if (state.selectedPhotos.length > needed) {
+      state.selectedPhotos = state.selectedPhotos.slice(0, needed);
+    }
+    state.swapSlotIndex = null;
+    state.activeCropSlotIdx = -1;
+    state.slotCrops = [];
+    updateSlotCropBarUI();
+    renderFrames();
+    renderPhotos();
+    renderPreview();
   }
 
   formLogin.addEventListener("submit", async (e) => {
@@ -955,6 +1124,9 @@
 
     state.frames.forEach((fr) => {
       const active = fr.id === state.selectedFrameId;
+      const locked = isFrameLocked(fr);
+      const price = Number(fr.price || 0);
+
       const card = document.createElement("div");
       card.className = "frame-card" + (active ? " active" : "");
 
@@ -973,20 +1145,32 @@
 
       const sub = document.createElement("div");
       sub.className = "frame-card-sub";
-      sub.textContent = `${(fr.slots || []).length} ô ảnh`;
+      sub.textContent = `${(fr.slots || []).length} ô ảnh${fr.includes_video ? " • +Video MP4" : ""}`;
 
       card.append(wrap, title, sub);
+
+      if (state.onlineMode) {
+        const pBadge = document.createElement("div");
+        if (price <= 0) {
+          pBadge.className = "frame-price-badge free";
+          pBadge.textContent = "0đ • Miễn phí (Watermark)";
+        } else if (!locked) {
+          pBadge.className = "frame-price-badge unlocked";
+          pBadge.textContent = `✅ Đã mở • ${price.toLocaleString("vi-VN")}đ`;
+        } else {
+          pBadge.className = "frame-price-badge paid";
+          pBadge.textContent = `🔒 ${price.toLocaleString("vi-VN")}đ`;
+        }
+        card.appendChild(pBadge);
+      }
+
       card.addEventListener("click", () => {
+        if (locked) {
+          openVietqrForFrame(fr);
+          return;
+        }
         if (fr.id !== state.selectedFrameId) {
-          state.selectedFrameId = fr.id;
-          const needed = getRequiredSlotCount();
-          if (state.selectedPhotos.length > needed) {
-            state.selectedPhotos = state.selectedPhotos.slice(0, needed);
-          }
-          state.swapSlotIndex = null;
-          renderFrames();
-          renderPhotos();
-          renderPreview();
+          selectFrameNow(fr.id);
         }
       });
       frameGrid.appendChild(card);
@@ -1243,17 +1427,89 @@
     context.closePath();
   }
 
-  function drawImageCenterCrop(context, img, dx, dy, dw, dh) {
-    const imgRatio = img.naturalWidth / img.naturalHeight;
-    const slotRatio = dw / dh;
-    let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight;
-    if (imgRatio > slotRatio) {
-      sw = img.naturalHeight * slotRatio;
-      sx = (img.naturalWidth - sw) / 2;
-    } else {
-      sh = img.naturalWidth / slotRatio;
-      sy = (img.naturalHeight - sh) / 2;
+  function getSlotCrop(idx) {
+    if (!state.slotCrops[idx]) {
+      state.slotCrops[idx] = { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
     }
+    return state.slotCrops[idx];
+  }
+
+  function updateSlotCropBarUI() {
+    const idx = state.activeCropSlotIdx;
+    if (idx < 0 || idx >= state.selectedPhotos.length) {
+      slotCropBar.classList.add("hidden");
+      return;
+    }
+    const c = getSlotCrop(idx);
+    slotCropTitle.textContent = `✂️ Căn chỉnh ảnh Ô #${idx + 1}`;
+    slotZoomRange.value = String(Math.round(c.zoom * 100));
+    slotZoomVal.textContent = `${c.zoom.toFixed(1)}×`;
+    btnTogglePanMode.classList.toggle("btn-primary", state.panMode);
+    btnTogglePanMode.textContent = state.panMode ? "✋ Kéo ảnh: BẬT" : "✋ Kéo ảnh: TẮT";
+    slotCropBar.classList.remove("hidden");
+  }
+
+  slotZoomRange.addEventListener("input", () => {
+    if (state.activeCropSlotIdx < 0) return;
+    const c = getSlotCrop(state.activeCropSlotIdx);
+    c.zoom = Number(slotZoomRange.value) / 100;
+    slotZoomVal.textContent = `${c.zoom.toFixed(1)}×`;
+    renderPreview();
+  });
+
+  btnTogglePanMode.addEventListener("click", () => {
+    state.panMode = !state.panMode;
+    updateSlotCropBarUI();
+    showToast(state.panMode ? "✋ Bật chế độ kéo căn ảnh trực tiếp trong ô!" : "Đã tắt kéo ảnh (bấm 2 ô để đổi vị trí).");
+  });
+
+  btnResetSlotCrop.addEventListener("click", () => {
+    if (state.activeCropSlotIdx < 0) return;
+    state.slotCrops[state.activeCropSlotIdx] = { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
+    updateSlotCropBarUI();
+    renderPreview();
+  });
+
+  slotCropBar.querySelectorAll("button[data-nudge]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.activeCropSlotIdx < 0) return;
+      const c = getSlotCrop(state.activeCropSlotIdx);
+      const dir = btn.getAttribute("data-nudge");
+      const step = 0.16;
+      if (dir === "left") c.offset_x = Math.max(-1, c.offset_x - step);
+      if (dir === "right") c.offset_x = Math.min(1, c.offset_x + step);
+      if (dir === "up") c.offset_y = Math.max(-1, c.offset_y - step);
+      if (dir === "down") c.offset_y = Math.min(1, c.offset_y + step);
+      renderPreview();
+    });
+  });
+
+  function drawImageCenterCrop(context, img, dx, dy, dw, dh, cropCfg = null) {
+    const z = Math.max(1.0, Math.min(3.0, Number((cropCfg && cropCfg.zoom) || 1.0)));
+    const ox = Math.max(-1.0, Math.min(1.0, Number((cropCfg && cropCfg.offset_x) || 0.0)));
+    const oy = Math.max(-1.0, Math.min(1.0, Number((cropCfg && cropCfg.offset_y) || 0.0)));
+
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight;
+    const imgRatio = iw / ih;
+    const slotRatio = dw / dh;
+
+    let baseSw = iw, baseSh = ih;
+    if (imgRatio > slotRatio) {
+      baseSw = ih * slotRatio;
+    } else {
+      baseSh = iw / slotRatio;
+    }
+
+    const sw = Math.max(2, baseSw / z);
+    const sh = Math.max(2, baseSh / z);
+    const maxPanX = Math.max(0, (iw - sw) / 2);
+    const maxPanY = Math.max(0, (ih - sh) / 2);
+    const cx = iw / 2 - ox * maxPanX;
+    const cy = ih / 2 - oy * maxPanY;
+    const sx = Math.max(0, Math.min(iw - sw, cx - sw / 2));
+    const sy = Math.max(0, Math.min(ih - sh, cy - sh / 2));
+
     context.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
   }
 
@@ -1324,7 +1580,7 @@
       const img = loadedPhotos[idx];
       if (img) {
         ctx.filter = filterDef.css;
-        drawImageCenterCrop(ctx, img, sx, sy, sw, sh);
+        drawImageCenterCrop(ctx, img, sx, sy, sw, sh, state.slotCrops[idx] || null);
         ctx.filter = "none";
         if (filterDef.rosyOverlay > 0) {
           ctx.fillStyle = `rgba(255, 214, 228, ${filterDef.rosyOverlay})`;
@@ -1391,6 +1647,17 @@
       );
     });
 
+    // Free Watermark Preview when onlineMode is ON and frame is 0đ
+    if (state.onlineMode && Number(frame.price || 0) <= 0 && !frame.is_premium) {
+      ctx.save();
+      ctx.font = "800 18px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+      ctx.fillText("PHOTOBOOTH STUDIO • FREE", cw / 2, ch / 2);
+      ctx.restore();
+    }
+
     // Highlight swap slot
     if (state.swapSlotIndex !== null && frame.slots[state.swapSlotIndex]) {
       const s = frame.slots[state.swapSlotIndex];
@@ -1403,8 +1670,9 @@
     }
   }
 
-  // ---------- Pointer Drag for Stickers + Click-to-Swap for Photo Slots ----------
+  // ---------- Pointer Drag for Stickers & Slot Pan + Click-to-Swap ----------
   let dragSticker = null;
+  let dragPanSlot = null;
   let pointerMoved = false;
 
   function getCanvasNormCoords(e) {
@@ -1445,6 +1713,29 @@
       return;
     }
 
+    if (state.panMode) {
+      const frame = getSelectedFrame();
+      if (frame && frame.slots) {
+        const hitIdx = frame.slots.findIndex(
+          (s) => nx >= s.x && nx <= s.x + s.w && ny >= s.y && ny <= s.y + s.h
+        );
+        if (hitIdx !== -1 && hitIdx < state.selectedPhotos.length) {
+          state.activeCropSlotIdx = hitIdx;
+          const c = getSlotCrop(hitIdx);
+          dragPanSlot = {
+            idx: hitIdx,
+            startX: nx,
+            startY: ny,
+            origOx: c.offset_x,
+            origOy: c.offset_y,
+          };
+          previewCanvas.setPointerCapture(e.pointerId);
+          updateSlotCropBarUI();
+          return;
+        }
+      }
+    }
+
     if (state.selectedStickerId) {
       state.selectedStickerId = null;
       updateStickerControlsUI();
@@ -1453,20 +1744,31 @@
   });
 
   previewCanvas.addEventListener("pointermove", (e) => {
-    if (!dragSticker) return;
-    pointerMoved = true;
-    const { nx, ny } = getCanvasNormCoords(e);
-    dragSticker.st.x = Math.max(0.04, Math.min(0.96, nx - dragSticker.offsetX));
-    dragSticker.st.y = Math.max(0.04, Math.min(0.96, ny - dragSticker.offsetY));
-    renderPreview();
+    if (dragSticker) {
+      pointerMoved = true;
+      const { nx, ny } = getCanvasNormCoords(e);
+      dragSticker.st.x = Math.max(0.04, Math.min(0.96, nx - dragSticker.offsetX));
+      dragSticker.st.y = Math.max(0.04, Math.min(0.96, ny - dragSticker.offsetY));
+      renderPreview();
+      return;
+    }
+    if (dragPanSlot) {
+      pointerMoved = true;
+      const { nx, ny } = getCanvasNormCoords(e);
+      const c = getSlotCrop(dragPanSlot.idx);
+      c.offset_x = Math.max(-1, Math.min(1, dragPanSlot.origOx + (nx - dragPanSlot.startX) * 3.0));
+      c.offset_y = Math.max(-1, Math.min(1, dragPanSlot.origOy + (ny - dragPanSlot.startY) * 3.0));
+      renderPreview();
+    }
   });
 
   function endStickerDrag(e) {
-    if (dragSticker) {
+    if (dragSticker || dragPanSlot) {
       try {
         previewCanvas.releasePointerCapture(e.pointerId);
       } catch (_) {}
       dragSticker = null;
+      dragPanSlot = null;
     }
   }
   previewCanvas.addEventListener("pointerup", endStickerDrag);
@@ -1484,18 +1786,25 @@
     );
     if (hitIdx === -1 || hitIdx >= state.selectedPhotos.length) {
       state.swapSlotIndex = null;
-      previewHint.textContent = "💡 Bấm 2 ô ảnh để đổi vị trí • Kéo Sticker trực tiếp để di chuyển";
+      state.activeCropSlotIdx = -1;
+      updateSlotCropBarUI();
+      previewHint.textContent = "💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp";
       renderPreview();
       return;
     }
 
+    state.activeCropSlotIdx = hitIdx;
+    updateSlotCropBarUI();
+
+    if (state.panMode) return;
+
     if (state.swapSlotIndex === null) {
       state.swapSlotIndex = hitIdx;
-      previewHint.textContent = `🔄 Đang chọn Ô ${hitIdx + 1} — bấm ô khác để đổi vị trí!`;
+      previewHint.textContent = `🔄 Đang chọn Ô ${hitIdx + 1} (chỉnh Zoom/Crop bên dưới hoặc bấm ô khác để đổi vị trí!)`;
       renderPreview();
     } else if (state.swapSlotIndex === hitIdx) {
       state.swapSlotIndex = null;
-      previewHint.textContent = "💡 Bấm 2 ô ảnh để đổi vị trí • Kéo Sticker trực tiếp để di chuyển";
+      previewHint.textContent = "💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp";
       renderPreview();
     } else {
       const a = state.swapSlotIndex;
@@ -1503,6 +1812,9 @@
       const tmp = state.selectedPhotos[a];
       state.selectedPhotos[a] = state.selectedPhotos[b];
       state.selectedPhotos[b] = tmp;
+      const tmpCrop = state.slotCrops[a];
+      state.slotCrops[a] = state.slotCrops[b];
+      state.slotCrops[b] = tmpCrop;
       state.swapSlotIndex = null;
       previewHint.textContent = `✅ Đã đổi vị trí Ô ${a + 1} và Ô ${b + 1}!`;
       renderPhotos();
@@ -1527,6 +1839,11 @@
       btnExport.textContent = "Chụp/Tải ảnh & chọn khung";
       return;
     }
+    if (frame && isFrameLocked(frame)) {
+      btnExport.disabled = false;
+      btnExport.textContent = `🔒 Thanh toán VietQR (${Number(frame.price).toLocaleString("vi-VN")}đ) để xuất`;
+      return;
+    }
     if (count < needed) {
       btnExport.disabled = true;
       btnExport.textContent = `Chọn thêm ${needed - count} ảnh nữa (${count}/${needed})`;
@@ -1548,6 +1865,13 @@
     tabExportGif.classList.remove("active");
     exportResultImg.classList.remove("hidden");
     exportGifImg.classList.add("hidden");
+
+    if (data.mp4_download_url) {
+      btnMp4Download.href = data.mp4_download_url;
+      btnMp4Download.classList.remove("hidden");
+    } else {
+      btnMp4Download.classList.add("hidden");
+    }
 
     if (data.gif_url) {
       exportGifImg.src = data.gif_url;
@@ -1579,6 +1903,10 @@
   btnExport.addEventListener("click", async () => {
     const frame = getSelectedFrame();
     const session = getSelectedSession();
+    if (frame && isFrameLocked(frame)) {
+      openVietqrForFrame(frame);
+      return;
+    }
     const needed = getRequiredSlotCount();
     if (!frame || !session || state.selectedPhotos.length < needed) return;
 
@@ -1586,6 +1914,12 @@
     updateExportButton();
 
     try {
+      const cropsPayload = [];
+      for (let i = 0; i < needed; i++) {
+        const c = state.slotCrops[i] || { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
+        cropsPayload.push({ zoom: c.zoom, offset_x: c.offset_x, offset_y: c.offset_y });
+      }
+
       const res = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1602,9 +1936,15 @@
             y: s.y,
             size: s.size,
           })),
+          slot_crops: cropsPayload,
+          order_code: state.activeOrderCodeByFrame[frame.id] || null,
         }),
       });
       if (handleAuthFailure(res.status)) return;
+      if (res.status === 402) {
+        openVietqrForFrame(frame);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không thể xuất ảnh");
 
@@ -1731,6 +2071,8 @@
         else if (msg.type === "frames_updated") {
           imageCache.clear();
           fetchFrames();
+        } else if (msg.type === "settings_updated" || msg.type === "order_paid") {
+          fetchModes();
         }
       } catch (_) {}
     };

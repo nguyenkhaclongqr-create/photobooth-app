@@ -920,6 +920,100 @@ button, input, select {
   text-align: center;
 }
 
+.frame-price-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 800;
+  text-align: center;
+}
+
+.frame-price-badge.free {
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+
+.frame-price-badge.paid {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.frame-price-badge.unlocked {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.4);
+}
+
+.slot-crop-bar {
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.slot-crop-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vietqr-card-body {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: 22px;
+  align-items: center;
+}
+
+.vietqr-img-box {
+  background: #fff;
+  padding: 12px;
+  border-radius: 18px;
+  text-align: center;
+}
+
+.vietqr-img-box img {
+  width: 100%;
+  max-width: 250px;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+.vietqr-info-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+}
+
+.vietqr-info-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+}
+
+@media (max-width: 760px) {
+  .vietqr-card-body {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ---------- Filters, Footer Caption & Stickers ---------- */
 .filter-row {
   display: grid;

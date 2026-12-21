@@ -130,18 +130,33 @@
               </div>
             </div>
 
-            <div class="form-group" style="display:flex; align-items:center; gap:14px;">
-              <label class="form-label" for="frameBgColor" style="margin:0;">Màu nền phía sau ảnh:</label>
+            <div class="form-group" style="display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
+              <label class="form-label" for="frameBgColor" style="margin:0;">Màu nền sau ảnh:</label>
               <input id="frameBgColor" type="color" value="#ffffff" style="width:48px; height:36px; border:none; border-radius:8px; cursor:pointer; background:transparent;" />
               <span id="frameBgColorText" style="font-size:13px; color:var(--text-muted);">#ffffff</span>
+            </div>
+
+            <div class="form-group" style="background:rgba(15,23,42,0.65); border:1px solid var(--border); border-radius:14px; padding:12px 14px;">
+              <label class="form-label" style="margin-bottom:8px;">💰 Giá bán &amp; Gói Online (khi bật Online Mode)</label>
+              <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+                <div style="flex:1; min-width:140px;">
+                  <label for="framePriceInput" style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:4px;">Giá (VNĐ — 0 = Miễn phí có watermark)</label>
+                  <input class="form-input" id="framePriceInput" type="number" min="0" step="1000" value="0" />
+                </div>
+                <label class="toggle-label" style="margin-top:16px;">
+                  <input type="checkbox" id="chkFrameIncludesVideo" />
+                  🎞️ Kèm Video lặp MP4 (CapCut)
+                </label>
+              </div>
             </div>
 
             <div class="form-group">
               <label class="form-label">3. Vẽ &amp; chỉnh ô ảnh trực tiếp trên khung</label>
               <div class="btn-row">
                 <button class="btn btn-primary" id="btnAddSlot" type="button">➕ Thêm ô ảnh</button>
-                <button class="btn" id="btnDuplicateSlot" type="button">📋 Nhân đôi ô đang chọn</button>
-                <button class="btn" id="btnPreset4Slots" type="button">⚡ Tạo nhanh 4 ô chuẩn</button>
+                <button class="btn" id="btnDuplicateSlot" type="button">📋 Nhân đôi ô chọn</button>
+                <button class="btn" id="btnPreset4Slots" type="button">⚡ 4 ô (2×2)</button>
+                <button class="btn" id="btnPreset6Slots" type="button">⚡ 6 ô (2×3)</button>
                 <button class="btn btn-danger" id="btnDeleteSlot" type="button">🗑️ Xóa ô chọn</button>
               </div>
             </div>
@@ -214,7 +229,23 @@
           <span class="pill" id="tetherWatcherPill">⚪ Đang chờ watcher.py...</span>
         </div>
 
-        <!-- Master ON/OFF Toggle -->
+        <!-- Master ON/OFF Toggle for Online Self-Service + VietQR Mode -->
+        <div class="tether-hero" id="onlineModeHeroBox" style="margin-bottom:16px;">
+          <div>
+            <div style="font-size:17px; font-weight:800;" id="onlineModeHeadline">
+              Chế độ Online tự phục vụ &amp; Thanh toán VietQR đang TẮT
+            </div>
+            <div style="font-size:13px; color:var(--text-muted); margin-top:4px;">
+              Khi BẬT: Trang Khách Hàng (/) hiển thị bảng giá khung (0đ có watermark, 5k–15k VietQR tự mở khóa qua PayOS / SePay).
+            </div>
+          </div>
+          <label class="switch-wrap">
+            <span style="font-weight:800; font-size:15px;" id="onlineModeSwitchLabel">TẮT</span>
+            <input type="checkbox" class="switch-input" id="chkOnlineMode" />
+          </label>
+        </div>
+
+        <!-- Master ON/OFF Toggle for Camera Tether Mode -->
         <div class="tether-hero" id="tetherHeroBox">
           <div>
             <div style="font-size:17px; font-weight:800;" id="tetherModeHeadline">
@@ -254,10 +285,15 @@
 
             <!-- New Session Action Bar -->
             <div style="background:rgba(15,23,42,0.68); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:16px;">
-              <label class="form-label" for="tetherLabelInput">Tách lượt chụp cho sinh viên tiếp theo</label>
+              <label class="form-label" for="tetherFrameSelect">Chọn khung hình hiện tại &amp; Tách lượt chụp cho nhóm sinh viên tiếp theo</label>
+              <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+                <select class="form-input" id="tetherFrameSelect" style="flex:1; min-width:200px;">
+                  <option value="">-- Không tự ghép khung (chỉ nhận ảnh + MP4) --</option>
+                </select>
+                <input class="form-input" id="tetherLimitInput" type="number" min="2" max="20" value="6" title="Số ảnh tạo video MP4" style="width:92px;" />
+              </div>
               <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
                 <input class="form-input" id="tetherLabelInput" type="text" placeholder="Tên sinh viên / nhóm (tùy chọn)..." style="flex:1; min-width:180px;" />
-                <input class="form-input" id="tetherLimitInput" type="number" min="2" max="20" value="6" title="Số ảnh tạo video MP4" style="width:92px;" />
                 <button class="btn btn-success" id="btnNewTetherSession" type="button">➕ Tạo lượt chụp mới</button>
               </div>
             </div>

@@ -76,6 +76,10 @@ class Frame(Base):
     height = Column(Integer, default=1800, nullable=False)
     slots_json = Column(Text, nullable=False)
     is_default = Column(Boolean, default=False, nullable=False)
+    price = Column(Integer, default=0, nullable=False)
+    slot_count = Column(Integer, default=4, nullable=False)
+    is_premium = Column(Boolean, default=False, nullable=False)
+    includes_video = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
         DateTime,
@@ -103,8 +107,13 @@ class TetherSession(Base):
 
     id = Column(String(64), primary_key=True)
     label = Column(String(160), nullable=False)
+    frame_id = Column(String(64), nullable=True)
     photo_limit = Column(Integer, default=6, nullable=False)
     video_filename = Column(String(255), nullable=True)
+    video_url = Column(String(1000), nullable=True)
+    video_public_id = Column(String(255), nullable=True)
+    composed_filename = Column(String(255), nullable=True)
+    composed_url = Column(String(1000), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
         DateTime,
@@ -114,18 +123,47 @@ class TetherSession(Base):
     )
 
 
+class Order(Base):
+    __tablename__ = "orders"
+
+    id = Column(String(64), primary_key=True)
+    order_code = Column(String(32), unique=True, index=True, nullable=False)
+    user_id = Column(String(64), index=True, nullable=True)
+    frame_id = Column(String(64), index=True, nullable=False)
+    session_id = Column(String(128), index=True, nullable=False)
+    amount = Column(Integer, nullable=False)
+    status = Column(String(24), default="pending", index=True, nullable=False)  # pending / paid / expired
+    payment_provider = Column(String(32), nullable=True)
+    provider_tx_id = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    paid_at = Column(DateTime, nullable=True)
+
+
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
 
-    # Safe forward migration for existing PostgreSQL / SQLite `users` table missing `role`
+    # Safe forward migrations for existing PostgreSQL / SQLite tables
+    migrations = [
+        ("users", "role", "ALTER TABLE users ADD COLUMN role VARCHAR(32) NOT NULL DEFAULT 'user'"),
+        ("frames", "price", "ALTER TABLE frames ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
+        ("frames", "slot_count", "ALTER TABLE frames ADD COLUMN slot_count INTEGER NOT NULL DEFAULT 4"),
+        ("frames", "is_premium", "ALTER TABLE frames ADD COLUMN is_premium BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("frames", "includes_video", "ALTER TABLE frames ADD COLUMN includes_video BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("tether_sessions", "frame_id", "ALTER TABLE tether_sessions ADD COLUMN frame_id VARCHAR(64)"),
+        ("tether_sessions", "video_url", "ALTER TABLE tether_sessions ADD COLUMN video_url VARCHAR(1000)"),
+        ("tether_sessions", "video_public_id", "ALTER TABLE tether_sessions ADD COLUMN video_public_id VARCHAR(255)"),
+        ("tether_sessions", "composed_filename", "ALTER TABLE tether_sessions ADD COLUMN composed_filename VARCHAR(255)"),
+        ("tether_sessions", "composed_url", "ALTER TABLE tether_sessions ADD COLUMN composed_url VARCHAR(1000)"),
+    ]
     try:
         insp = inspect(engine)
-        if insp.has_table("users"):
-            cols = {c["name"] for c in insp.get_columns("users")}
-            if "role" not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(32) NOT NULL DEFAULT 'user'"))
+        for tbl, col, ddl in migrations:
+            if insp.has_table(tbl):
+                cols = {c["name"] for c in insp.get_columns(tbl)}
+                if col not in cols:
+                    with engine.begin() as conn:
+                        conn.execute(text(ddl))
     except Exception:
         pass
 
@@ -434,6 +472,8 @@ def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
     else:
         display_url = raw_url
 
+    price_val = max(0, int(fr.price or 0))
+    slot_cnt = int(fr.slot_count or len(slots) or 4)
     return {
         "id": fr.id,
         "name": fr.name,
@@ -447,6 +487,10 @@ def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
         "output_width": fr.width or 1200,
         "output_height": fr.height or 1800,
         "slots": slots,
+        "slot_count": slot_cnt,
+        "price": price_val,
+        "is_premium": bool(fr.is_premium or price_val > 0),
+        "includes_video": bool(fr.includes_video),
         "is_default": bool(fr.is_default),
         "storage": "cloudinary" if raw_url.startswith("http") else "local",
         "created_at": created_iso,
@@ -488,11 +532,34 @@ def upsert_default_frame(
     bg_color: str = "#ffffff",
     width: int = 1200,
     height: int = 1800,
+    price: int = 0,
+    is_premium: bool = False,
+    includes_video: bool = False,
 ) -> Dict[str, Any]:
     """Ensure a built-in default starter frame exists in the database without clobbering edits."""
+    norm_slots = _normalize_slots(slots)
     with SessionLocal() as db:
         existing = db.query(Frame).filter(Frame.id == frame_id).first()
+        price_int = max(0, int(price or 0))
         if existing:
+            # One-time backfill for pre-existing unedited default starter frames after adding pricing columns
+            unedited = (
+                existing.created_at is not None
+                and existing.updated_at is not None
+                and abs((existing.updated_at - existing.created_at).total_seconds()) < 2.0
+            )
+            if (
+                existing.is_default
+                and int(existing.price or 0) == 0
+                and price_int > 0
+                and unedited
+            ):
+                existing.price = price_int
+                existing.is_premium = bool(is_premium or price_int > 0)
+                existing.includes_video = bool(includes_video)
+                existing.slot_count = len(norm_slots) or 4
+                db.commit()
+                db.refresh(existing)
             return _frame_to_dict(existing)
 
         fr = Frame(
@@ -504,8 +571,12 @@ def upsert_default_frame(
             bg_color=bg_color,
             width=width,
             height=height,
-            slots_json=json.dumps(_normalize_slots(slots), ensure_ascii=False),
+            slots_json=json.dumps(norm_slots, ensure_ascii=False),
             is_default=True,
+            price=price_int,
+            slot_count=len(norm_slots) or 4,
+            is_premium=bool(is_premium or price_int > 0),
+            includes_video=bool(includes_video),
         )
         db.add(fr)
         db.commit()
@@ -524,7 +595,13 @@ def create_db_frame(
     filename: Optional[str] = None,
     frame_id: Optional[str] = None,
     is_default: bool = False,
+    price: int = 0,
+    is_premium: Optional[bool] = None,
+    includes_video: bool = False,
 ) -> Dict[str, Any]:
+    norm_slots = _normalize_slots(slots)
+    price_int = max(0, int(price or 0))
+    prem = bool(is_premium) if is_premium is not None else (price_int > 0)
     with SessionLocal() as db:
         fid = frame_id or f"frame_{uuid.uuid4().hex[:10]}"
         fr = Frame(
@@ -536,8 +613,12 @@ def create_db_frame(
             bg_color=bg_color or "#ffffff",
             width=int(width) or 1200,
             height=int(height) or 1800,
-            slots_json=json.dumps(_normalize_slots(slots), ensure_ascii=False),
+            slots_json=json.dumps(norm_slots, ensure_ascii=False),
             is_default=is_default,
+            price=price_int,
+            slot_count=len(norm_slots) or 4,
+            is_premium=prem,
+            includes_video=bool(includes_video),
         )
         db.add(fr)
         db.commit()
@@ -555,6 +636,9 @@ def update_db_frame(
     filename: Optional[str] = None,
     width: Optional[int] = None,
     height: Optional[int] = None,
+    price: Optional[int] = None,
+    is_premium: Optional[bool] = None,
+    includes_video: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         fr = db.query(Frame).filter(Frame.id == frame_id).first()
@@ -563,7 +647,9 @@ def update_db_frame(
         if name is not None:
             fr.name = name.strip() or fr.name
         if slots is not None:
-            fr.slots_json = json.dumps(_normalize_slots(slots), ensure_ascii=False)
+            norm_slots = _normalize_slots(slots)
+            fr.slots_json = json.dumps(norm_slots, ensure_ascii=False)
+            fr.slot_count = len(norm_slots) or 4
         if bg_color is not None:
             fr.bg_color = bg_color
         if image_url is not None:
@@ -574,6 +660,14 @@ def update_db_frame(
             fr.width = int(width)
         if height is not None:
             fr.height = int(height)
+        if price is not None:
+            fr.price = max(0, int(price))
+            if is_premium is None:
+                fr.is_premium = fr.price > 0
+        if is_premium is not None:
+            fr.is_premium = bool(is_premium)
+        if includes_video is not None:
+            fr.includes_video = bool(includes_video)
         fr.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(fr)
@@ -622,6 +716,23 @@ def set_camera_tether_mode(enabled: bool) -> bool:
     return bool(enabled)
 
 
+def get_online_mode() -> bool:
+    return get_db_setting("online_mode", "false").strip().lower() == "true"
+
+
+def set_online_mode(enabled: bool) -> bool:
+    set_db_setting("online_mode", "true" if enabled else "false")
+    return bool(enabled)
+
+
+def get_active_tether_frame_id() -> str:
+    return get_db_setting("active_tether_frame_id", "").strip()
+
+
+def set_active_tether_frame_id(frame_id: str) -> str:
+    return set_db_setting("active_tether_frame_id", (frame_id or "").strip())
+
+
 def get_tether_photo_limit() -> int:
     try:
         v = int(get_db_setting("tether_photo_limit", "6"))
@@ -644,13 +755,20 @@ def set_active_tether_session_id(session_id: str) -> str:
     return set_db_setting("active_session_id", (session_id or "").strip())
 
 
+def get_env_watcher_api_key() -> str:
+    return (
+        os.environ.get("WATCHER_API_KEY", "").strip()
+        or os.environ.get("TETHER_API_KEY", "").strip()
+    )
+
+
 def get_or_create_tether_token() -> str:
     """
-    Return the active Tether API token:
-    - If TETHER_API_KEY env var is set on Render, always use it.
-    - Otherwise auto-generate and persist a strong random token in DB `settings` table.
+    Return the active Watcher/Tether API key:
+    - Prioritizes WATCHER_API_KEY (or legacy TETHER_API_KEY) env var.
+    - Otherwise auto-generates and persists a strong random token in DB `settings` table.
     """
-    env_key = os.environ.get("TETHER_API_KEY", "").strip()
+    env_key = get_env_watcher_api_key()
     if env_key:
         return env_key
     existing = get_db_setting("tether_api_token", "").strip()
@@ -663,7 +781,7 @@ def get_or_create_tether_token() -> str:
 
 
 def rotate_tether_token() -> str:
-    env_key = os.environ.get("TETHER_API_KEY", "").strip()
+    env_key = get_env_watcher_api_key()
     if env_key:
         return env_key
     import secrets as _secrets
@@ -676,29 +794,53 @@ def _tether_session_to_dict(ts: TetherSession) -> Dict[str, Any]:
     return {
         "id": ts.id,
         "label": ts.label,
+        "frame_id": ts.frame_id or "",
         "photo_limit": ts.photo_limit or 6,
         "video_filename": ts.video_filename or "",
+        "video_url": ts.video_url or "",
+        "video_public_id": ts.video_public_id or "",
+        "composed_filename": ts.composed_filename or "",
+        "composed_url": ts.composed_url or "",
         "created_at": ts.created_at.isoformat(timespec="seconds") if ts.created_at else "",
         "updated_at": ts.updated_at.isoformat(timespec="seconds") if ts.updated_at else "",
     }
 
 
-def create_tether_session(label: str = "", photo_limit: int = 6) -> Dict[str, Any]:
+def create_tether_session(label: str = "", photo_limit: int = 6, frame_id: str = "") -> Dict[str, Any]:
     now_local = datetime.now()
     sid = f"Tether_{now_local.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     clean_label = (label or "").strip()[:120] or f"Lượt chụp máy ảnh • {now_local.strftime('%H:%M:%S')}"
     clamped_limit = max(2, min(20, int(photo_limit or 6)))
+    fid = (frame_id or get_active_tether_frame_id() or "").strip()
     with SessionLocal() as db:
         row = TetherSession(
             id=sid,
             label=clean_label,
+            frame_id=fid or None,
             photo_limit=clamped_limit,
             video_filename=None,
+            video_url=None,
         )
         db.add(row)
         db.commit()
         db.refresh(row)
         set_active_tether_session_id(sid)
+        if fid:
+            set_active_tether_frame_id(fid)
+        return _tether_session_to_dict(row)
+
+
+def update_tether_session_frame(session_id: str, frame_id: str, photo_limit: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(TetherSession).filter(TetherSession.id == session_id).first()
+        if not row:
+            return None
+        row.frame_id = (frame_id or "").strip() or None
+        if photo_limit is not None:
+            row.photo_limit = max(2, min(20, int(photo_limit)))
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
         return _tether_session_to_dict(row)
 
 
@@ -710,12 +852,36 @@ def get_tether_session(session_id: str) -> Optional[Dict[str, Any]]:
         return _tether_session_to_dict(row) if row else None
 
 
-def set_tether_session_video(session_id: str, video_filename: str) -> Optional[Dict[str, Any]]:
+def set_tether_session_video(
+    session_id: str,
+    video_filename: str = "",
+    video_url: str = "",
+    video_public_id: str = "",
+) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         row = db.query(TetherSession).filter(TetherSession.id == session_id).first()
         if not row:
             return None
-        row.video_filename = video_filename
+        row.video_filename = video_filename or None
+        row.video_url = video_url or None
+        row.video_public_id = video_public_id or None
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _tether_session_to_dict(row)
+
+
+def set_tether_session_composed(
+    session_id: str,
+    composed_filename: str = "",
+    composed_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(TetherSession).filter(TetherSession.id == session_id).first()
+        if not row:
+            return None
+        row.composed_filename = composed_filename or None
+        row.composed_url = composed_url or None
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)
@@ -726,3 +892,173 @@ def list_tether_sessions(limit: int = 20) -> List[Dict[str, Any]]:
     with SessionLocal() as db:
         rows = db.query(TetherSession).order_by(TetherSession.created_at.desc()).limit(limit).all()
         return [_tether_session_to_dict(r) for r in rows]
+
+
+# ---------- VietQR Payment Orders CRUD (PostgreSQL / SQLite) ----------
+
+ORDER_EXPIRY_MINUTES = 30
+
+
+def _order_to_dict(o: Order) -> Dict[str, Any]:
+    return {
+        "id": o.id,
+        "order_code": o.order_code,
+        "user_id": o.user_id or "",
+        "frame_id": o.frame_id,
+        "session_id": o.session_id,
+        "amount": int(o.amount or 0),
+        "status": o.status,
+        "payment_provider": o.payment_provider or "",
+        "provider_tx_id": o.provider_tx_id or "",
+        "created_at": o.created_at.isoformat(timespec="seconds") if o.created_at else "",
+        "paid_at": o.paid_at.isoformat(timespec="seconds") if o.paid_at else "",
+    }
+
+
+def _is_order_expired(o: Order) -> bool:
+    if o.status != "pending" or not o.created_at:
+        return False
+    created = o.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    delta = (datetime.now(timezone.utc) - created).total_seconds()
+    return delta > ORDER_EXPIRY_MINUTES * 60
+
+
+def create_payment_order(
+    user_id: str,
+    frame_id: str,
+    session_id: str,
+    amount: int,
+) -> Dict[str, Any]:
+    import secrets as _secrets
+    with SessionLocal() as db:
+        # Reuse existing valid pending order for the same (user, frame, session, amount) to avoid clutter
+        existing_pending = (
+            db.query(Order)
+            .filter(
+                Order.user_id == user_id,
+                Order.frame_id == frame_id,
+                Order.session_id == session_id,
+                Order.amount == int(amount),
+                Order.status == "pending",
+            )
+            .order_by(Order.created_at.desc())
+            .first()
+        )
+        if existing_pending and not _is_order_expired(existing_pending):
+            return _order_to_dict(existing_pending)
+
+        # Generate unique short numeric bank-safe transfer memo: PB + 6 digits
+        order_code = ""
+        for _ in range(20):
+            cand = f"PB{_secrets.randbelow(900000) + 100000}"
+            if not db.query(Order).filter(Order.order_code == cand).first():
+                order_code = cand
+                break
+        if not order_code:
+            order_code = f"PB{uuid.uuid4().hex[:6].upper()}"
+
+        row = Order(
+            id=f"ord_{uuid.uuid4().hex[:12]}",
+            order_code=order_code,
+            user_id=user_id,
+            frame_id=frame_id,
+            session_id=session_id,
+            amount=max(0, int(amount)),
+            status="pending",
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _order_to_dict(row)
+
+
+def get_order_by_code(order_code: str) -> Optional[Dict[str, Any]]:
+    code = (order_code or "").strip().upper()
+    if not code:
+        return None
+    with SessionLocal() as db:
+        row = db.query(Order).filter(Order.order_code == code).first()
+        if not row:
+            return None
+        if _is_order_expired(row):
+            row.status = "expired"
+            db.commit()
+            db.refresh(row)
+        return _order_to_dict(row)
+
+
+def mark_order_paid(
+    order_code: str,
+    received_amount: int,
+    provider: str = "webhook",
+    provider_tx_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    code = (order_code or "").strip().upper()
+    if not code:
+        return None
+    with SessionLocal() as db:
+        row = db.query(Order).filter(Order.order_code == code).first()
+        if not row:
+            return None
+        if row.status == "paid":
+            return _order_to_dict(row)
+        if int(received_amount) < int(row.amount):
+            return None
+        row.status = "paid"
+        row.payment_provider = provider[:32]
+        row.provider_tx_id = (provider_tx_id or "")[:128]
+        row.paid_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _order_to_dict(row)
+
+
+def has_paid_order(user_id: str, frame_id: str, session_id: Optional[str] = None, order_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Strictly check whether a user has a PAID order unlocking `frame_id`
+    (matching either specific order_code, or (user_id + frame_id + session_id), or (user_id + frame_id) paid recently).
+    """
+    uid = str(user_id or "").strip()
+    fid = str(frame_id or "").strip()
+    if not uid or not fid:
+        return None
+    with SessionLocal() as db:
+        q = db.query(Order).filter(
+            Order.user_id == uid,
+            Order.frame_id == fid,
+            Order.status == "paid",
+        )
+        if order_code:
+            match = q.filter(Order.order_code == order_code.strip().upper()).first()
+            if match:
+                return _order_to_dict(match)
+        if session_id:
+            match = q.filter(Order.session_id == session_id).order_by(Order.paid_at.desc()).first()
+            if match:
+                return _order_to_dict(match)
+        # Also allow reusing a paid unlock for the same user+frame if paid within last 24h (e.g. student re-uploads photos for same paid frame)
+        latest = q.order_by(Order.paid_at.desc()).first()
+        if latest and latest.paid_at:
+            pt = latest.paid_at if latest.paid_at.tzinfo else latest.paid_at.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - pt).total_seconds() <= 86400:
+                return _order_to_dict(latest)
+        return None
+
+
+def list_user_unlocked_frame_ids(user_id: str) -> List[str]:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    with SessionLocal() as db:
+        rows = db.query(Order).filter(Order.user_id == uid, Order.status == "paid").all()
+        now = datetime.now(timezone.utc)
+        unlocked = set()
+        for r in rows:
+            if not r.paid_at:
+                continue
+            pt = r.paid_at if r.paid_at.tzinfo else r.paid_at.replace(tzinfo=timezone.utc)
+            if (now - pt).total_seconds() <= 86400:
+                unlocked.add(r.frame_id)
+        return sorted(unlocked)

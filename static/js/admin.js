@@ -53,11 +53,14 @@
   const uploadFileName = document.getElementById("uploadFileName");
   const frameBgColor = document.getElementById("frameBgColor");
   const frameBgColorText = document.getElementById("frameBgColorText");
+  const framePriceInput = document.getElementById("framePriceInput");
+  const chkFrameIncludesVideo = document.getElementById("chkFrameIncludesVideo");
 
   const btnNewFrame = document.getElementById("btnNewFrame");
   const btnAddSlot = document.getElementById("btnAddSlot");
   const btnDuplicateSlot = document.getElementById("btnDuplicateSlot");
   const btnPreset4Slots = document.getElementById("btnPreset4Slots");
+  const btnPreset6Slots = document.getElementById("btnPreset6Slots");
   const btnDeleteSlot = document.getElementById("btnDeleteSlot");
   const btnSaveFrame = document.getElementById("btnSaveFrame");
 
@@ -84,7 +87,11 @@
   const settingPublicUrl = document.getElementById("settingPublicUrl");
   const btnSaveSettings = document.getElementById("btnSaveSettings");
 
-  // DOM: Camera Tether Mode
+  // DOM: Camera Tether Mode & Online Mode
+  const chkOnlineMode = document.getElementById("chkOnlineMode");
+  const onlineModeHeroBox = document.getElementById("onlineModeHeroBox");
+  const onlineModeHeadline = document.getElementById("onlineModeHeadline");
+  const onlineModeSwitchLabel = document.getElementById("onlineModeSwitchLabel");
   const chkTetherMode = document.getElementById("chkTetherMode");
   const tetherHeroBox = document.getElementById("tetherHeroBox");
   const tetherModeHeadline = document.getElementById("tetherModeHeadline");
@@ -93,6 +100,7 @@
   const tetherConnVal = document.getElementById("tetherConnVal");
   const tetherPhotoProgress = document.getElementById("tetherPhotoProgress");
   const tetherVideoStatus = document.getElementById("tetherVideoStatus");
+  const tetherFrameSelect = document.getElementById("tetherFrameSelect");
   const tetherLabelInput = document.getElementById("tetherLabelInput");
   const tetherLimitInput = document.getElementById("tetherLimitInput");
   const btnNewTetherSession = document.getElementById("btnNewTetherSession");
@@ -548,6 +556,20 @@
     showToast("⚡ Đã tạo nhanh 4 ô chuẩn 2×2 — bạn có thể kéo chỉnh thêm bằng chuột!");
   });
 
+  btnPreset6Slots.addEventListener("click", () => {
+    state.slots = [
+      { x: 70 / OUT_W, y: 75 / OUT_H, w: 505 / OUT_W, h: 455 / OUT_H, border_radius: 0 },
+      { x: 625 / OUT_W, y: 75 / OUT_H, w: 505 / OUT_W, h: 455 / OUT_H, border_radius: 0 },
+      { x: 70 / OUT_W, y: 565 / OUT_H, w: 505 / OUT_W, h: 455 / OUT_H, border_radius: 0 },
+      { x: 625 / OUT_W, y: 565 / OUT_H, w: 505 / OUT_W, h: 455 / OUT_H, border_radius: 0 },
+      { x: 70 / OUT_W, y: 1055 / OUT_H, w: 505 / OUT_W, h: 455 / OUT_H, border_radius: 0 },
+      { x: 625 / OUT_W, y: 1055 / OUT_H, w: 505 / OUT_W, h: 455 / OUT_H, border_radius: 0 },
+    ];
+    state.selectedSlotIdx = 0;
+    renderStage();
+    showToast("⚡ Đã tạo nhanh 6 ô chuẩn 2×3!");
+  });
+
   btnDeleteSlot.addEventListener("click", () => {
     if (state.selectedSlotIdx < 0) return;
     state.slots.splice(state.selectedSlotIdx, 1);
@@ -568,6 +590,8 @@
     frameNameInput.value = "";
     frameBgColor.value = "#ffffff";
     frameBgColorText.textContent = "#ffffff";
+    framePriceInput.value = "0";
+    chkFrameIncludesVideo.checked = false;
     uploadFileName.textContent = "Chấp nhận file .PNG nền trong suốt ở các ô ảnh";
     pngFileInput.value = "";
     renderStage();
@@ -595,6 +619,8 @@
     frameNameInput.value = fr.name;
     frameBgColor.value = state.bgColor;
     frameBgColorText.textContent = state.bgColor;
+    framePriceInput.value = String(fr.price || 0);
+    chkFrameIncludesVideo.checked = Boolean(fr.includes_video);
     const srcLabel = fr.storage === "cloudinary" ? "Cloudinary Cloud" : (fr.filename || "Khung hiện tại");
     uploadFileName.textContent = `Đang dùng ảnh hiện tại (${srcLabel}) — bấm nếu muốn đổi PNG khác`;
     pngFileInput.value = "";
@@ -620,10 +646,14 @@
       return;
     }
 
+    const priceNum = Math.max(0, Number(framePriceInput.value) || 0);
     const fd = new FormData();
     fd.append("name", name);
     fd.append("bg_color", state.bgColor);
     fd.append("slots", JSON.stringify(state.slots));
+    fd.append("price", String(priceNum));
+    fd.append("is_premium", priceNum > 0 ? "true" : "false");
+    fd.append("includes_video", chkFrameIncludesVideo.checked ? "true" : "false");
     if (state.uploadedFile) {
       fd.append("file", state.uploadedFile);
     }
@@ -709,7 +739,9 @@
 
       const sub = document.createElement("div");
       sub.className = "frame-card-sub";
-      sub.textContent = `${(fr.slots || []).length} ô ảnh • ${badge}`;
+      const priceLabel = (fr.price || 0) > 0 ? `${Number(fr.price).toLocaleString("vi-VN")}đ` : "0đ (Free)";
+      const vidLabel = fr.includes_video ? " • +MP4" : "";
+      sub.textContent = `${(fr.slots || []).length} ô • ${priceLabel}${vidLabel} • ${badge}`;
 
       const actions = document.createElement("div");
       actions.className = "saved-frame-actions";
@@ -892,8 +924,38 @@
   // ---------- Camera Tether Mode (Admin Only) ----------
   let tetherPollTimer = null;
 
+  function populateTetherFrameSelect(selectedId) {
+    const prev = selectedId !== undefined ? selectedId : tetherFrameSelect.value;
+    tetherFrameSelect.replaceChildren();
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "-- Không tự ghép khung (chỉ nhận ảnh + MP4) --";
+    tetherFrameSelect.appendChild(noneOpt);
+    state.frames.forEach((fr) => {
+      const opt = document.createElement("option");
+      opt.value = fr.id;
+      opt.textContent = `${fr.name} (${(fr.slots || []).length} ô)`;
+      tetherFrameSelect.appendChild(opt);
+    });
+    if (prev && state.frames.some((f) => f.id === prev)) {
+      tetherFrameSelect.value = prev;
+    }
+  }
+
   function renderTetherSnapshot(data) {
     if (!data) return;
+
+    // Online Self-Service Mode Toggle
+    const onlineOn = Boolean(data.online_mode);
+    chkOnlineMode.checked = onlineOn;
+    onlineModeHeroBox.classList.toggle("active", onlineOn);
+    onlineModeSwitchLabel.textContent = onlineOn ? "ĐANG BẬT" : "TẮT";
+    onlineModeHeadline.textContent = onlineOn
+      ? "🟢 Chế độ Online tự phục vụ & VietQR đang BẬT"
+      : "Chế độ Online tự phục vụ & Thanh toán VietQR đang TẮT";
+
+    populateTetherFrameSelect(data.active_frame_id || "");
+
     const on = Boolean(data.camera_tether_mode);
     chkTetherMode.checked = on;
     tetherHeroBox.classList.toggle("active", on);
@@ -976,15 +1038,59 @@
     }
   }
 
+  chkOnlineMode.addEventListener("change", async () => {
+    const enabled = chkOnlineMode.checked;
+    chkOnlineMode.disabled = true;
+    try {
+      const res = await fetch("/api/admin/online-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể đổi Online Mode");
+      await fetchTetherStatus();
+      showToast(enabled ? "🟢 Đã BẬT Chế độ Online & Thanh toán VietQR!" : "⚪ Đã TẮT Chế độ Online.");
+    } catch (err) {
+      chkOnlineMode.checked = !enabled;
+      showToast("❌ " + err.message);
+    } finally {
+      chkOnlineMode.disabled = false;
+    }
+  });
+
+  tetherFrameSelect.addEventListener("change", async () => {
+    const fid = tetherFrameSelect.value;
+    const fr = state.frames.find((x) => x.id === fid);
+    if (fr && fr.slots && fr.slots.length) {
+      tetherLimitInput.value = String(fr.slots.length);
+    }
+    if (chkTetherMode.checked) {
+      await fetch("/api/admin/tether-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          frame_id: fid,
+          photo_limit: Number(tetherLimitInput.value) || 6,
+        }),
+      });
+      await fetchTetherStatus();
+      showToast("🖼️ Đã cập nhật khung hình cho Chế độ Máy ảnh!");
+    }
+  });
+
   chkTetherMode.addEventListener("change", async () => {
     const enabled = chkTetherMode.checked;
     const limit = Number(tetherLimitInput.value) || 6;
+    const fid = tetherFrameSelect.value || "";
     chkTetherMode.disabled = true;
     try {
       const res = await fetch("/api/admin/tether-mode", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, photo_limit: limit }),
+        body: JSON.stringify({ enabled, photo_limit: limit, frame_id: fid }),
       });
       if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
@@ -1008,6 +1114,7 @@
         body: JSON.stringify({
           label: tetherLabelInput.value.trim(),
           photo_limit: Number(tetherLimitInput.value) || 6,
+          frame_id: tetherFrameSelect.value || "",
         }),
       });
       if (handleAdminAuthError(res.status)) return;

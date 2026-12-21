@@ -128,8 +128,38 @@
           const data = await res.json();
 
           titleEl.textContent = `📸 ${data.label || "Album Chụp Máy Ảnh"}`;
-          metaEl.textContent = `Đã có ${(data.photos || []).length} / ${data.photo_limit || 6} ảnh${data.video_url ? " • 🎞️ Đã có Video MP4 3 vòng" : " • Đang cập nhật tự động..."}`;
+          metaEl.textContent = `Đã có ${(data.photos || []).length} / ${data.photo_limit || 6} ảnh${data.composed_url ? " • 🖼️ Ảnh ghép khung" : ""}${data.video_url ? " • 🎞️ Video MP4 3 vòng" : " • Đang cập nhật tự động..."}`;
           content.replaceChildren();
+
+          if (data.composed_url) {
+            const cBox = document.createElement("div");
+            cBox.className = "video-box";
+
+            const cTitle = document.createElement("div");
+            cTitle.style.fontWeight = "800";
+            cTitle.style.marginBottom = "10px";
+            cTitle.textContent = "🖼️ Ảnh Ghép Khung (300 DPI)";
+            cBox.appendChild(cTitle);
+
+            const cImg = document.createElement("img");
+            cImg.src = safeUrl(data.composed_url);
+            cImg.alt = "Ảnh ghép khung Photobooth";
+            cImg.style.maxWidth = "100%";
+            cImg.style.maxHeight = "480px";
+            cImg.style.borderRadius = "12px";
+            cImg.style.display = "block";
+            cImg.style.margin = "0 auto 12px";
+            cBox.appendChild(cImg);
+
+            const cDl = document.createElement("a");
+            cDl.className = "btn btn-primary";
+            cDl.href = safeUrl(data.composed_url);
+            cDl.setAttribute("download", `Photobooth_Framed_${sid}.jpg`);
+            cDl.textContent = "⬇️ TẢI ẢNH GHÉP KHUNG NÉT CAO";
+            cBox.appendChild(cDl);
+
+            content.appendChild(cBox);
+          }
 
           if (data.video_url) {
             const vBox = document.createElement("div");

@@ -36,8 +36,12 @@ from watchdog.observers import Observer
 
 # ---------- Cấu hình mặc định (có thể ghi đè qua biến môi trường hoặc tham số CLI) ----------
 DEFAULT_SERVER_URL = os.environ.get("PHOTOBOOTH_SERVER_URL", "http://localhost:8000").strip().rstrip("/")
-DEFAULT_TETHER_TOKEN = os.environ.get("TETHER_API_KEY", "").strip()
+DEFAULT_TETHER_TOKEN = (
+    os.environ.get("WATCHER_API_KEY", "").strip()
+    or os.environ.get("TETHER_API_KEY", "").strip()
+)
 DEFAULT_HOT_FOLDER = os.environ.get("PHOTOBOOTH_HOT_FOLDER", r"C:\Photobooth_HotFolder")
+DEFAULT_BACKUP_FOLDER = os.environ.get("PHOTOBOOTH_BACKUP_FOLDER", r"C:\Photobooth_Backup")
 DEFAULT_POLL_INTERVAL = float(os.environ.get("TETHER_POLL_INTERVAL", "2.0"))
 DEFAULT_FFMPEG_BIN = os.environ.get("FFMPEG_PATH", "ffmpeg")
 
@@ -240,7 +244,7 @@ def poll_server_loop(
     stop_event: threading.Event,
     interval: float,
 ) -> None:
-    headers = {"X-Tether-Token": token}
+    headers = {"X-Watcher-Key": token, "X-Tether-Token": token}
     url = f"{server_url}/api/tether/status"
     warned_error = False
 
@@ -284,7 +288,7 @@ def upload_worker_loop(
     work_queue: queue.Queue,
     stop_event: threading.Event,
 ) -> None:
-    headers = {"X-Tether-Token": token}
+    headers = {"X-Watcher-Key": token, "X-Tether-Token": token}
     photo_url = f"{server_url}/api/tether/upload-photo"
     video_url = f"{server_url}/api/tether/upload-video"
 
@@ -305,8 +309,10 @@ def upload_worker_loop(
                     log(f"⚠️ Không đọc được file {src_path.name} (file bị xóa hoặc chưa phải JPEG hợp lệ)")
                     continue
 
-                # 1. Lưu bản backup cục bộ trên laptop theo từng lượt chụp
-                session_backup_dir = backup_dir / active_sid
+                # 1. Lưu bản sao dự phòng cục bộ trên laptop theo ngày và session_id:
+                #    C:\Photobooth_Backup\YYYY-MM-DD\{session_id}\
+                date_str = time.strftime("%Y-%m-%d")
+                session_backup_dir = backup_dir / date_str / active_sid
                 session_backup_dir.mkdir(parents=True, exist_ok=True)
                 backup_path = session_backup_dir / src_path.name
                 if backup_path.exists():
@@ -380,8 +386,9 @@ def upload_worker_loop(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Photobooth Windows DSLR Tether Watcher")
     parser.add_argument("--server", default=DEFAULT_SERVER_URL, help="URL server Photobooth (VD: https://xxx.onrender.com)")
-    parser.add_argument("--token", default=DEFAULT_TETHER_TOKEN, help="Tether API Token lấy từ trang /admin")
+    parser.add_argument("--token", default=DEFAULT_TETHER_TOKEN, help="WATCHER_API_KEY / Tether Token lấy từ /admin")
     parser.add_argument("--folder", default=DEFAULT_HOT_FOLDER, help=r"Thư mục hot-folder (mặc định C:\Photobooth_HotFolder)")
+    parser.add_argument("--backup", default=DEFAULT_BACKUP_FOLDER, help=r"Thư mục backup theo ngày (mặc định C:\Photobooth_Backup)")
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG_BIN, help="Đường dẫn tới ffmpeg.exe (mặc định: ffmpeg trong PATH)")
     parser.add_argument("--poll", type=float, default=DEFAULT_POLL_INTERVAL, help="Chu kỳ kiểm tra trạng thái server (giây)")
     args = parser.parse_args()
@@ -389,10 +396,10 @@ def main() -> None:
     server_url = args.server.strip().rstrip("/")
     token = args.token.strip()
     hot_folder = Path(args.folder)
-    backup_dir = hot_folder / "backup"
+    backup_dir = Path(args.backup)
 
     if not token:
-        print("❌ Thiếu Tether API Token! Hãy truyền --token <TOKEN> hoặc đặt biến môi trường TETHER_API_KEY.")
+        print("❌ Thiếu WATCHER_API_KEY! Hãy truyền --token <KEY> hoặc đặt biến môi trường WATCHER_API_KEY.")
         print("   Lấy Token tại trang Quản Trị (/admin) -> tab 'Máy Ảnh (Tether Mode)'.")
         sys.exit(1)
 

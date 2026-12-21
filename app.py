@@ -27,9 +27,11 @@ from services.cloudinary_storage import (
     delete_frame_asset,
     is_cloudinary_configured,
     upload_frame_png,
+    upload_video_mp4_to_cloudinary,
 )
 from services.compositor import (
     compose_boomerang_gif,
+    compose_loop_mp4_if_ffmpeg,
     compose_photobooth_image,
     generate_qr_data_uri,
 )
@@ -38,28 +40,44 @@ from services.database import (
     authenticate_admin_user,
     authenticate_local_user,
     create_db_frame,
+    create_payment_order,
     create_tether_session,
     delete_db_frame,
+    get_active_tether_frame_id,
     get_active_tether_session_id,
     get_camera_tether_mode,
     get_db_frame,
+    get_env_watcher_api_key,
+    get_online_mode,
     get_or_create_tether_token,
+    get_order_by_code,
     get_tether_photo_limit,
     get_tether_session,
+    has_paid_order,
     init_db,
     is_admin_env_configured,
     list_db_frames,
     list_tether_sessions,
+    list_user_unlocked_frame_ids,
+    mark_order_paid,
     register_local_user,
     rotate_tether_token,
     seed_admin_from_env,
+    set_active_tether_frame_id,
     set_camera_tether_mode,
+    set_online_mode,
     set_tether_photo_limit,
+    set_tether_session_composed,
     set_tether_session_video,
     update_db_frame,
+    update_tether_session_frame,
     upsert_google_user,
 )
 from services.mock_camera import ensure_default_frames, generate_mock_session
+from services.payments import (
+    build_vietqr_payment_info,
+    verify_and_parse_payment_webhook,
+)
 from services.rate_limit import rate_limiter
 from services.storage import (
     BASE_DIR,
@@ -342,23 +360,27 @@ def require_admin_user(request: Request) -> Dict[str, Any]:
 
 def require_tether_or_admin(request: Request) -> Dict[str, Any]:
     """
-    Authenticate requests from the laptop watcher.py script (via X-Tether-Token header)
+    Authenticate requests from the laptop watcher.py script (via X-Watcher-Key or X-Tether-Token header)
     or from a logged-in Admin session. Constant-time comparison prevents timing attacks.
     """
     admin = _get_session_admin(request)
     if admin:
         return admin
 
-    provided = (request.headers.get("x-tether-token") or "").strip()
+    provided = (
+        request.headers.get("x-watcher-key")
+        or request.headers.get("x-tether-token")
+        or ""
+    ).strip()
     if provided:
         expected = get_or_create_tether_token()
         if expected and hmac.compare_digest(provided, expected):
-            return {"id": "tether_watcher", "role": "admin", "provider": "tether_token"}
-        raise HTTPException(status_code=401, detail="Tether API Token không hợp lệ.")
+            return {"id": "tether_watcher", "role": "admin", "provider": "watcher_key"}
+        raise HTTPException(status_code=401, detail="WATCHER_API_KEY / Tether Token không hợp lệ.")
 
     if _get_session_user(request):
         raise HTTPException(status_code=403, detail="Chỉ Admin hoặc Tether Watcher được phép truy cập.")
-    raise HTTPException(status_code=401, detail="Thiếu X-Tether-Token hoặc phiên đăng nhập Admin.")
+    raise HTTPException(status_code=401, detail="Thiếu X-Watcher-Key / X-Tether-Token hoặc phiên đăng nhập Admin.")
 
 
 class AdminLoginPayload(BaseModel):
@@ -566,6 +588,11 @@ async def page_tether_album(session_id: str):
     return FileResponse(STATIC_DIR / "tether_album.html")
 
 
+@app.get("/album/{session_id}", response_class=HTMLResponse)
+async def page_public_album(session_id: str):
+    return FileResponse(STATIC_DIR / "tether_album.html")
+
+
 # ---------- Live SSE Stream ----------
 
 @app.get("/api/events")
@@ -608,6 +635,7 @@ class SettingsPayload(BaseModel):
     public_base_url: Optional[str] = None
     studio_name: Optional[str] = None
     camera_tether_mode: Optional[bool] = None
+    online_mode: Optional[bool] = None
     tether_photo_limit: Optional[int] = None
 
 
@@ -644,14 +672,46 @@ async def api_save_settings(
     data = payload.model_dump(exclude_none=True)
     if "camera_tether_mode" in data:
         set_camera_tether_mode(bool(data.pop("camera_tether_mode")))
+    if "online_mode" in data:
+        set_online_mode(bool(data.pop("online_mode")))
     if "tether_photo_limit" in data:
         set_tether_photo_limit(int(data.pop("tether_photo_limit")))
     updated = save_settings(data)
     updated["camera_tether_mode"] = get_camera_tether_mode()
+    updated["online_mode"] = get_online_mode()
     updated["tether_photo_limit"] = get_tether_photo_limit()
     _broadcast_event("settings_updated")
     _broadcast_event("tether_updated")
     return {"ok": True, "settings": updated}
+
+
+# ---------- Public / User Operating Modes Snapshot ----------
+
+@app.get("/api/modes")
+async def api_modes(request: Request):
+    user = _get_session_user(request)
+    unlocked = list_user_unlocked_frame_ids(user["id"]) if user else []
+    return {
+        "online_mode": get_online_mode(),
+        "camera_tether_mode": get_camera_tether_mode(),
+        "unlocked_frame_ids": unlocked,
+    }
+
+
+class OnlineModePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+@app.post("/api/admin/online-mode")
+async def api_admin_set_online_mode(
+    payload: OnlineModePayload,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    set_online_mode(payload.enabled)
+    _broadcast_event("settings_updated")
+    return {"ok": True, "online_mode": get_online_mode()}
 
 
 # ---------- Camera Tether Mode (Admin-Only Control + Watcher Upload APIs) ----------
@@ -679,10 +739,36 @@ def _get_tether_session_photos(session_id: str) -> List[Dict[str, Any]]:
     ]
 
 
+def _resolve_tether_video_url(meta: Dict[str, Any]) -> Optional[str]:
+    if not meta:
+        return None
+    vurl = (meta.get("video_url") or "").strip()
+    if vurl.startswith("http://") or vurl.startswith("https://"):
+        return vurl
+    vf = meta.get("video_filename") or ""
+    if vf and (EXPORTS_DIR / vf).exists():
+        return f"/api/tether/album/{quote(meta['id'])}/video"
+    return None
+
+
+def _resolve_tether_composed_url(meta: Dict[str, Any]) -> Optional[str]:
+    if not meta:
+        return None
+    curl = (meta.get("composed_url") or "").strip()
+    if curl.startswith("http://") or curl.startswith("https://"):
+        return curl
+    cf = meta.get("composed_filename") or ""
+    if cf and (EXPORTS_DIR / cf).exists():
+        return f"/exports/{cf}"
+    return None
+
+
 def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
     enabled = get_camera_tether_mode()
+    online_enabled = get_online_mode()
     photo_limit = get_tether_photo_limit()
     active_sid = get_active_tether_session_id()
+    active_frame_id = get_active_tether_frame_id()
     active_meta = get_tether_session(active_sid) if active_sid else None
 
     settings = get_settings()
@@ -693,41 +779,45 @@ def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
     watcher_connected = bool(last_seen_sec is not None and last_seen_sec <= 12)
 
     active_photos = _get_tether_session_photos(active_sid) if active_meta else []
-    video_fname = (active_meta or {}).get("video_filename") or ""
-    has_video = bool(video_fname and (EXPORTS_DIR / video_fname).exists())
+    video_url = _resolve_tether_video_url(active_meta) if active_meta else None
+    composed_url = _resolve_tether_composed_url(active_meta) if active_meta else None
 
-    qr_url = f"{base_url}/tether/{active_sid}" if active_meta else ""
+    qr_url = f"{base_url}/album/{active_sid}" if active_meta else ""
     qr_data_uri = generate_qr_data_uri(qr_url) if qr_url else ""
 
     recent = []
     for item in list_tether_sessions(limit=10):
         p_list = _get_tether_session_photos(item["id"])
-        vf = item.get("video_filename") or ""
         recent.append({
             **item,
             "photo_count": len(p_list),
-            "has_video": bool(vf and (EXPORTS_DIR / vf).exists()),
-            "qr_url": f"{base_url}/tether/{item['id']}",
+            "has_video": bool(_resolve_tether_video_url(item)),
+            "has_composed": bool(_resolve_tether_composed_url(item)),
+            "qr_url": f"{base_url}/album/{item['id']}",
         })
 
     return {
         "ok": True,
         "camera_tether_mode": enabled,
+        "online_mode": online_enabled,
         "tether_photo_limit": photo_limit,
+        "active_frame_id": (active_meta or {}).get("frame_id") or active_frame_id,
         "active_session_id": active_sid if active_meta else "",
         "active_session": {
             **(active_meta or {}),
             "photo_count": len(active_photos),
             "photos": active_photos,
-            "has_video": has_video,
-            "video_url": f"/api/tether/album/{quote(active_sid)}/video" if (active_meta and has_video) else None,
+            "has_video": bool(video_url),
+            "video_url": video_url,
+            "has_composed": bool(composed_url),
+            "composed_url": composed_url,
             "qr_url": qr_url,
             "qr_data_uri": qr_data_uri,
         } if active_meta else None,
         "watcher_connected": watcher_connected,
         "watcher_last_seen_seconds": last_seen_sec,
         "tether_token": get_or_create_tether_token(),
-        "tether_token_from_env": bool(os.environ.get("TETHER_API_KEY", "").strip()),
+        "tether_token_from_env": bool(get_env_watcher_api_key()),
         "server_base_url": base_url,
         "recent_sessions": recent,
     }
@@ -737,12 +827,14 @@ class TetherModePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool
     photo_limit: Optional[int] = None
+    frame_id: Optional[str] = None
 
 
 class NewTetherSessionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     label: str = ""
     photo_limit: Optional[int] = None
+    frame_id: Optional[str] = None
 
 
 @app.get("/api/admin/tether")
@@ -759,16 +851,26 @@ async def api_admin_set_tether_mode(
     request: Request,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
+    if payload.frame_id is not None:
+        set_active_tether_frame_id(payload.frame_id)
+        fr = get_db_frame(payload.frame_id) if payload.frame_id else None
+        if fr and payload.photo_limit is None:
+            set_tether_photo_limit(fr.get("slot_count") or len(fr.get("slots", [])) or 6)
     if payload.photo_limit is not None:
         set_tether_photo_limit(payload.photo_limit)
     set_camera_tether_mode(payload.enabled)
 
     # Auto-create an active tether session when turning ON if none exists yet
+    active_sid = get_active_tether_session_id()
     if payload.enabled:
-        active_sid = get_active_tether_session_id()
         if not active_sid or not get_tether_session(active_sid):
-            created = create_tether_session(photo_limit=get_tether_photo_limit())
+            created = create_tether_session(
+                photo_limit=get_tether_photo_limit(),
+                frame_id=get_active_tether_frame_id(),
+            )
             (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
+        elif payload.frame_id is not None:
+            update_tether_session_frame(active_sid, payload.frame_id, get_tether_photo_limit())
 
     _broadcast_event("tether_updated")
     _broadcast_event("sessions_updated")
@@ -781,11 +883,16 @@ async def api_admin_new_tether_session(
     payload: Optional[NewTetherSessionPayload] = None,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    limit = payload.photo_limit if (payload and payload.photo_limit is not None) else get_tether_photo_limit()
-    if payload and payload.photo_limit is not None:
-        set_tether_photo_limit(limit)
+    fid = (payload.frame_id if (payload and payload.frame_id is not None) else get_active_tether_frame_id()) or ""
+    if fid:
+        set_active_tether_frame_id(fid)
+    fr = get_db_frame(fid) if fid else None
+    default_limit = (fr.get("slot_count") or len(fr.get("slots", [])) or 6) if fr else get_tether_photo_limit()
+    limit = payload.photo_limit if (payload and payload.photo_limit is not None) else default_limit
+    set_tether_photo_limit(limit)
+
     label = payload.label if payload else ""
-    created = create_tether_session(label=label, photo_limit=limit)
+    created = create_tether_session(label=label, photo_limit=limit, frame_id=fid)
     (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
     _broadcast_event("tether_updated")
     _broadcast_event("sessions_updated")
@@ -870,6 +977,33 @@ async def api_tether_upload_photo(
         raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh DSLR: {exc}")
 
     total_now = len(_get_tether_session_photos(target_sid))
+
+    # Auto-compose framed photobooth print once enough DSLR shots arrive for the selected tether frame
+    composed_url = _resolve_tether_composed_url(meta)
+    chosen_fid = meta.get("frame_id") or get_active_tether_frame_id()
+    if chosen_fid:
+        fr = get_db_frame(chosen_fid)
+        needed = len(fr.get("slots", [])) if fr else 0
+        if fr and needed > 0 and total_now >= needed and not composed_url:
+            all_p = _get_tether_session_photos(target_sid)
+            p_paths = [resolve_photo_path(target_sid, item["filename"]) for item in all_p[:needed]]
+            p_paths = [p for p in p_paths if p is not None]
+            if len(p_paths) >= needed:
+                try:
+                    _, out_path = compose_photobooth_image(
+                        photo_paths=p_paths,
+                        frame=fr,
+                        photo_filter="original",
+                        target_width=1200,
+                        target_height=1800,
+                        dpi=300,
+                        export_id=f"tether_{target_sid}",
+                    )
+                    set_tether_session_composed(target_sid, composed_filename=out_path.name, composed_url=f"/exports/{out_path.name}")
+                    composed_url = f"/exports/{out_path.name}"
+                except Exception:
+                    pass
+
     _broadcast_event("sessions_updated", {"session_id": target_sid})
     _broadcast_event("tether_updated", {"session_id": target_sid})
     return {
@@ -878,6 +1012,7 @@ async def api_tether_upload_photo(
         "filename": fname,
         "current_photo_count": total_now,
         "photo_limit": meta["photo_limit"],
+        "composed_url": composed_url,
     }
 
 
@@ -887,7 +1022,10 @@ async def api_tether_upload_video(
     session_id: Optional[str] = Form(None),
     caller: Dict[str, Any] = Depends(require_tether_or_admin),
 ):
-    """Receive auto-generated 3-loop H.264 MP4 video from Windows watcher.py for a tether session."""
+    """
+    Receive auto-generated 3-loop H.264 MP4 video from Windows watcher.py.
+    Uploads to Cloudinary (resource_type='video') when configured, else stores locally in exports/.
+    """
     global _watcher_last_heartbeat
     _watcher_last_heartbeat = time.monotonic()
 
@@ -900,19 +1038,36 @@ async def api_tether_upload_video(
     if len(raw) < 16 or b"ftyp" not in raw[:32]:
         raise HTTPException(status_code=400, detail="File video không đúng định dạng MP4 hợp lệ.")
 
-    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    video_fname = f"tether_video_{target_sid}.mp4"
-    dest = (EXPORTS_DIR / video_fname).resolve()
-    if dest.parent != EXPORTS_DIR.resolve():
-        raise HTTPException(status_code=400, detail="Tên file video không hợp lệ")
-    dest.write_bytes(raw)
-    set_tether_session_video(target_sid, video_fname)
+    # Upload to Cloudinary permanently when configured
+    cloud_vid = None
+    try:
+        cloud_vid = upload_video_mp4_to_cloudinary(raw, target_sid)
+    except Exception:
+        cloud_vid = None
+
+    if cloud_vid and cloud_vid.get("secure_url"):
+        set_tether_session_video(
+            target_sid,
+            video_filename="",
+            video_url=cloud_vid["secure_url"],
+            video_public_id=cloud_vid.get("public_id", ""),
+        )
+        final_video_url = cloud_vid["secure_url"]
+    else:
+        EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        video_fname = f"tether_video_{target_sid}.mp4"
+        dest = (EXPORTS_DIR / video_fname).resolve()
+        if dest.parent != EXPORTS_DIR.resolve():
+            raise HTTPException(status_code=400, detail="Tên file video không hợp lệ")
+        dest.write_bytes(raw)
+        set_tether_session_video(target_sid, video_filename=video_fname, video_url="")
+        final_video_url = f"/api/tether/album/{quote(target_sid)}/video"
 
     _broadcast_event("tether_updated", {"session_id": target_sid})
     return {
         "ok": True,
         "session_id": target_sid,
-        "video_url": f"/api/tether/album/{quote(target_sid)}/video",
+        "video_url": final_video_url,
     }
 
 
@@ -924,14 +1079,15 @@ async def api_public_tether_album(session_id: str):
     if not meta:
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh này.")
     photos = _get_tether_session_photos(session_id)
-    vf = meta.get("video_filename") or ""
-    has_video = bool(vf and (EXPORTS_DIR / vf).exists())
+    video_url = _resolve_tether_video_url(meta)
+    composed_url = _resolve_tether_composed_url(meta)
     return {
         "ok": True,
         "session_id": meta["id"],
         "label": meta["label"],
         "photo_limit": meta["photo_limit"],
         "created_at": meta["created_at"],
+        "composed_url": composed_url,
         "photos": [
             {
                 "filename": p["filename"],
@@ -939,7 +1095,7 @@ async def api_public_tether_album(session_id: str):
             }
             for p in photos
         ],
-        "video_url": f"/api/tether/album/{quote(session_id)}/video" if has_video else None,
+        "video_url": video_url,
     }
 
 
@@ -1295,6 +1451,9 @@ async def api_create_frame(
     name: str = Form(...),
     slots: str = Form(...),
     bg_color: str = Form("#ffffff"),
+    price: int = Form(0),
+    is_premium: Optional[bool] = Form(None),
+    includes_video: bool = Form(False),
     file: UploadFile = File(...),
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
@@ -1309,6 +1468,9 @@ async def api_create_frame(
         bg_color=bg_color,
         width=1200,
         height=1800,
+        price=max(0, int(price)),
+        is_premium=is_premium,
+        includes_video=bool(includes_video),
     )
     _broadcast_event("frames_updated")
     return {"ok": True, "frame": record}
@@ -1320,6 +1482,9 @@ async def _handle_update_frame(
     slots: str,
     bg_color: str,
     file: Optional[UploadFile],
+    price: Optional[int] = None,
+    is_premium: Optional[bool] = None,
+    includes_video: Optional[bool] = None,
 ):
     existing = get_db_frame(frame_id)
     if not existing:
@@ -1349,6 +1514,9 @@ async def _handle_update_frame(
         image_url=new_url,
         cloudinary_public_id=new_pub_id,
         filename=new_filename,
+        price=price,
+        is_premium=is_premium,
+        includes_video=includes_video,
     )
     _broadcast_event("frames_updated")
     return {"ok": True, "frame": updated}
@@ -1360,10 +1528,13 @@ async def api_update_frame_put(
     name: str = Form(...),
     slots: str = Form(...),
     bg_color: str = Form("#ffffff"),
+    price: Optional[int] = Form(None),
+    is_premium: Optional[bool] = Form(None),
+    includes_video: Optional[bool] = Form(None),
     file: Optional[UploadFile] = File(None),
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    return await _handle_update_frame(frame_id, name, slots, bg_color, file)
+    return await _handle_update_frame(frame_id, name, slots, bg_color, file, price, is_premium, includes_video)
 
 
 @app.patch("/api/frames/{frame_id}")
@@ -1372,10 +1543,13 @@ async def api_update_frame_patch(
     name: str = Form(...),
     slots: str = Form(...),
     bg_color: str = Form("#ffffff"),
+    price: Optional[int] = Form(None),
+    is_premium: Optional[bool] = Form(None),
+    includes_video: Optional[bool] = Form(None),
     file: Optional[UploadFile] = File(None),
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    return await _handle_update_frame(frame_id, name, slots, bg_color, file)
+    return await _handle_update_frame(frame_id, name, slots, bg_color, file, price, is_premium, includes_video)
 
 
 @app.delete("/api/frames/{frame_id}")
@@ -1395,13 +1569,139 @@ async def api_delete_frame(
     return {"ok": True}
 
 
-# ---------- Export 300 DPI + Boomerang GIF + QR (Requires Google Login -> 401) ----------
+# ---------- VietQR Orders & Payment Webhooks (PayOS / SePay) ----------
+
+class CreateOrderPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    frame_id: str
+    session_id: str = "online_session"
+
+
+@app.post("/api/orders/create")
+async def api_create_order(
+    payload: CreateOrderPayload,
+    request: Request,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    client_ip = rate_limiter.get_client_ip(request)
+    rate_limiter.check_and_record(
+        bucket="order_create",
+        key=client_ip,
+        max_attempts=20,
+        window_seconds=900,
+        error_message="Quá nhiều yêu cầu tạo đơn thanh toán.",
+    )
+
+    frame = get_db_frame(payload.frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung.")
+
+    amount = max(0, int(frame.get("price") or 0))
+    if amount <= 0:
+        return {"ok": True, "free": True, "unlocked": True, "frame_id": frame["id"]}
+
+    paid_existing = has_paid_order(user["id"], frame["id"], payload.session_id)
+    if paid_existing:
+        return {
+            "ok": True,
+            "already_paid": True,
+            "unlocked": True,
+            "order": paid_existing,
+        }
+
+    order = create_payment_order(
+        user_id=user["id"],
+        frame_id=frame["id"],
+        session_id=payload.session_id or "online_session",
+        amount=amount,
+    )
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
+
+    return {
+        "ok": True,
+        "unlocked": False,
+        "order": order,
+        "payment": qr_info,
+        "frame_name": frame["name"],
+    }
+
+
+@app.get("/api/orders/{order_code}/status")
+async def api_order_status(
+    order_code: str,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    order = get_order_by_code(order_code)
+    if not order:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn thanh toán.")
+    if order.get("user_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xem đơn thanh toán này.")
+    return {"ok": True, "order": order, "unlocked": order["status"] == "paid"}
+
+
+@app.post("/api/webhooks/payment")
+async def api_payment_webhook(request: Request):
+    """
+    Verified Payment Webhook for PayOS (HMAC-SHA256) and SePay (Apikey header).
+    Never trusts unverified payloads; checks received_amount >= order.amount before unlocking.
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON không hợp lệ.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload phải là JSON object.")
+
+    try:
+        provider, order_code, received_amount, tx_id = verify_and_parse_payment_webhook(
+            dict(request.headers),
+            payload,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    order = get_order_by_code(order_code)
+    if not order:
+        return {"ok": True, "matched": False, "detail": "Không khớp đơn hàng nào."}
+
+    if received_amount < order["amount"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Số tiền chuyển ({received_amount}đ) nhỏ hơn giá trị đơn ({order['amount']}đ).",
+        )
+
+    updated = mark_order_paid(
+        order_code=order_code,
+        received_amount=received_amount,
+        provider=provider,
+        provider_tx_id=tx_id,
+    )
+    if not updated:
+        raise HTTPException(status_code=400, detail="Không thể xác nhận thanh toán cho đơn hàng.")
+
+    _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
+    return {"ok": True, "matched": True, "order_code": updated["order_code"], "status": updated["status"]}
+
+
+# ---------- Export 300 DPI + Boomerang GIF / MP4 + QR (Requires Login + Payment Check) ----------
 
 class StickerItem(BaseModel):
     type: str
     x: float
     y: float
     size: float = 0.11
+
+
+class SlotCropItem(BaseModel):
+    zoom: float = 1.0
+    offset_x: float = 0.0
+    offset_y: float = 0.0
 
 
 class ExportPayload(BaseModel):
@@ -1412,6 +1712,8 @@ class ExportPayload(BaseModel):
     footer_text: str = ""
     footer_color: str = "auto"
     stickers: List[StickerItem] = []
+    slot_crops: List[SlotCropItem] = []
+    order_code: Optional[str] = None
 
 
 def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, Any]:
@@ -1421,6 +1723,8 @@ def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, 
     download_page_url = f"{base_url}/d/{eid}"
     gif_name = rec.get("gif_filename") or ""
     has_gif = bool(gif_name and (EXPORTS_DIR / gif_name).exists())
+    mp4_name = rec.get("mp4_filename") or ""
+    has_mp4 = bool(mp4_name and (EXPORTS_DIR / mp4_name).exists())
     return {
         "export_id": eid,
         "frame_name": rec.get("frame_name", ""),
@@ -1430,6 +1734,8 @@ def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, 
         "download_url": f"/api/exports/{eid}/download",
         "gif_url": f"/exports/{gif_name}" if has_gif else None,
         "gif_download_url": f"/api/exports/{eid}/gif" if has_gif else None,
+        "mp4_url": f"/api/exports/{eid}/mp4" if has_mp4 else None,
+        "mp4_download_url": f"/api/exports/{eid}/mp4" if has_mp4 else None,
         "qr_url": download_page_url,
         "qr_data_uri": generate_qr_data_uri(download_page_url),
         "width": 1200,
@@ -1450,6 +1756,21 @@ async def api_export(
     frame = get_db_frame(payload.frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")
+
+    # Strict server-side payment gate when Online Self-Service Mode is active
+    online_on = get_online_mode()
+    frame_price = max(0, int(frame.get("price") or 0))
+    add_watermark = False
+    if online_on:
+        if frame_price > 0:
+            paid = has_paid_order(user["id"], frame["id"], payload.session_id, payload.order_code)
+            if not paid:
+                raise HTTPException(
+                    status_code=402,
+                    detail="Khung trả phí này chưa được thanh toán. Vui lòng quét mã VietQR để mở khóa!",
+                )
+        elif not frame.get("is_premium"):
+            add_watermark = True
 
     needed = len(frame.get("slots", []))
     if len(payload.photos) < needed:
@@ -1473,6 +1794,8 @@ async def api_export(
         footer_text=payload.footer_text,
         footer_color=payload.footer_color,
         stickers=[s.model_dump() for s in payload.stickers],
+        slot_crops=[c.model_dump() for c in payload.slot_crops],
+        add_watermark=add_watermark,
         target_width=1200,
         target_height=1800,
         dpi=300,
@@ -1487,10 +1810,20 @@ async def api_export(
         frame_name=frame.get("name", "PHOTOBOOTH"),
     )
 
+    mp4_path = None
+    if frame.get("includes_video") or not online_on:
+        if frame.get("includes_video"):
+            mp4_path = compose_loop_mp4_if_ffmpeg(
+                photo_paths=photo_paths,
+                export_id=export_id,
+                photo_filter=payload.filter,
+            )
+
     rec = register_export(
         export_id=export_id,
         filename=output_path.name,
         gif_filename=gif_path.name if gif_path else None,
+        mp4_filename=mp4_path.name if mp4_path else None,
         frame_name=frame["name"],
         session_id=payload.session_id,
         user_id=user["id"],
@@ -1586,6 +1919,22 @@ async def api_download_export_gif(export_id: str):
         media_type="image/gif",
         filename=f"Photobooth_Boomerang_{export_id}.gif",
         headers={"Content-Disposition": f'attachment; filename="Photobooth_Boomerang_{export_id}.gif"'},
+    )
+
+
+@app.get("/api/exports/{export_id}/mp4")
+async def api_download_export_mp4(export_id: str):
+    rec = get_export(export_id)
+    if not rec or not rec.get("mp4_filename"):
+        raise HTTPException(status_code=404, detail="Không tìm thấy file Video MP4")
+    mp4_path = EXPORTS_DIR / rec["mp4_filename"]
+    if not mp4_path.exists():
+        raise HTTPException(status_code=404, detail="File Video MP4 không tồn tại")
+    return FileResponse(
+        mp4_path,
+        media_type="video/mp4",
+        filename=f"Photobooth_CapCut_{export_id}.mp4",
+        headers={"Content-Disposition": f'attachment; filename="Photobooth_CapCut_{export_id}.mp4"'},
     )
 
 

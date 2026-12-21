@@ -91,13 +91,16 @@ def ensure_default_frames() -> None:
         f1.save(FRAMES_DIR / f1_name, "PNG")
     upsert_default_frame(
         frame_id="starter_classic_white",
-        name="Classic White 4 Ô",
+        name="Classic White 4 Ô (Miễn phí)",
         filename=f1_name,
         slots=slots_2x2_norm,
         bg_color="#ffffff",
+        price=0,
+        is_premium=False,
+        includes_video=False,
     )
 
-    # --- Frame 2: Neon Party Night ---
+    # --- Frame 2: Neon Party Night (5.000đ Basic 4 ảnh) ---
     f2_name = "starter_neon_party.png"
     if not (FRAMES_DIR / f2_name).exists():
         f2 = _draw_gradient((W, H), (15, 23, 42), (49, 16, 82))
@@ -122,9 +125,12 @@ def ensure_default_frames() -> None:
         filename=f2_name,
         slots=slots_2x2_norm,
         bg_color="#0f172a",
+        price=5000,
+        is_premium=True,
+        includes_video=False,
     )
 
-    # --- Frame 3: Vintage Film Strip (4 stacked horizontal/wide shots) ---
+    # --- Frame 3: Vintage Film Strip (10.000đ Khung Trend 4 ảnh) ---
     slots_film_px = [
         (140, 80, 920, 355),
         (140, 465, 920, 355),
@@ -148,10 +154,45 @@ def ensure_default_frames() -> None:
         f3.save(FRAMES_DIR / f3_name, "PNG")
     upsert_default_frame(
         frame_id="starter_vintage_film",
-        name="Film 35mm 4 Ô Dọc",
+        name="Film 35mm Trend 4 Ô",
         filename=f3_name,
         slots=slots_film_norm,
         bg_color="#18181b",
+        price=10000,
+        is_premium=True,
+        includes_video=False,
+    )
+
+    # --- Frame 4: Full Combo 6 Ô + Video lặp CapCut (15.000đ) ---
+    slots_6_px = [
+        (70, 75, 505, 455),
+        (625, 75, 505, 455),
+        (70, 565, 505, 455),
+        (625, 565, 505, 455),
+        (70, 1055, 505, 455),
+        (625, 1055, 505, 455),
+    ]
+    slots_6_norm = [
+        {"x": x / W, "y": y / H, "w": w / W, "h": h / H, "border_radius": 0}
+        for (x, y, w, h) in slots_6_px
+    ]
+    f4_name = "starter_combo_6slot.png"
+    if not (FRAMES_DIR / f4_name).exists():
+        f4 = _draw_gradient((W, H), (253, 242, 248), (238, 242, 255))
+        _cut_transparent_slots(f4, slots_6_px, border_color=(236, 72, 153, 220), border_w=5)
+        d4 = ImageDraw.Draw(f4)
+        d4.text((W // 2, 1615), "FULL COMBO 6 SHOTS", fill=(190, 24, 93, 255), font=font_title, anchor="mm")
+        d4.text((W // 2, 1682), "PREMIUM EDITION  •  6 PHOTOS + CAPCUT VIDEO", fill=(79, 70, 229, 255), font=font_sub, anchor="mm")
+        f4.save(FRAMES_DIR / f4_name, "PNG")
+    upsert_default_frame(
+        frame_id="starter_combo_6slot",
+        name="Full Combo 6 Ô + Video",
+        filename=f4_name,
+        slots=slots_6_norm,
+        bg_color="#fdf2f8",
+        price=15000,
+        is_premium=True,
+        includes_video=True,
     )
 
 

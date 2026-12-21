@@ -142,3 +142,27 @@ def delete_frame_asset(
                 local_path.unlink()
             except OSError:
                 pass
+
+
+def upload_video_mp4_to_cloudinary(raw_bytes: bytes, session_id: str) -> Optional[Dict[str, str]]:
+    """
+    Upload an H.264 .mp4 file to Cloudinary (resource_type='video') when configured.
+    Returns {'secure_url': ..., 'public_id': ...} or None if Cloudinary is not configured.
+    """
+    if not is_cloudinary_configured():
+        return None
+    _configure_cloudinary()
+    safe_slug = f"tether_{session_id}_{uuid.uuid4().hex[:6]}"
+    result = cloudinary.uploader.upload(
+        BytesIO(raw_bytes),
+        folder="photobooth_videos",
+        public_id=safe_slug,
+        resource_type="video",
+        format="mp4",
+        overwrite=True,
+    )
+    secure_url = result.get("secure_url")
+    public_id = result.get("public_id")
+    if not secure_url:
+        return None
+    return {"secure_url": secure_url, "public_id": public_id or ""}

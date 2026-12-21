@@ -2,6 +2,9 @@ import base64
 import hashlib
 import io
 import math
+import shutil
+import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -273,6 +276,71 @@ def _load_frame_overlay_image(frame: Dict[str, Any]) -> Optional[Image.Image]:
     return None
 
 
+def _crop_with_pan_zoom(
+    img: Image.Image,
+    target_w: int,
+    target_h: int,
+    zoom: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+) -> Image.Image:
+    """
+    Center-crop (cover) with optional user zoom (1.0..3.0) and pan offset (-1.0..1.0)
+    so Pillow output matches the interactive HTML5 Canvas zoom/drag preview 1:1.
+    """
+    z = max(1.0, min(3.0, float(zoom or 1.0)))
+    ox = max(-1.0, min(1.0, float(offset_x or 0.0)))
+    oy = max(-1.0, min(1.0, float(offset_y or 0.0)))
+
+    iw, ih = img.size
+    img_ratio = iw / max(1, ih)
+    slot_ratio = target_w / max(1, target_h)
+
+    if img_ratio > slot_ratio:
+        base_sw = ih * slot_ratio
+        base_sh = float(ih)
+    else:
+        base_sw = float(iw)
+        base_sh = iw / slot_ratio
+
+    sw = max(2.0, base_sw / z)
+    sh = max(2.0, base_sh / z)
+
+    max_pan_x = max(0.0, (iw - sw) / 2.0)
+    max_pan_y = max(0.0, (ih - sh) / 2.0)
+
+    cx = (iw / 2.0) - (ox * max_pan_x)
+    cy = (ih / 2.0) - (oy * max_pan_y)
+
+    left = max(0.0, min(iw - sw, cx - sw / 2.0))
+    top = max(0.0, min(ih - sh, cy - sh / 2.0))
+
+    cropped = img.crop((left, top, left + sw, top + sh))
+    return cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+
+def _draw_free_watermark(canvas: Image.Image, text: str = "PHOTOBOOTH STUDIO • FREE") -> None:
+    """Stamp a subtle diagonal/corner watermark on free (0đ) exports when online_mode is active."""
+    w_out, h_out = canvas.size
+    overlay = Image.new("RGBA", (w_out, h_out), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font_sm = _load_font(max(24, round(w_out * 0.024)), bold=True)
+    font_mid = _load_font(max(36, round(w_out * 0.036)), bold=True)
+
+    # Subtle translucent center stamp + corner badge
+    draw.text((w_out // 2, h_out // 2), text, fill=(255, 255, 255, 95), font=font_mid, anchor="mm")
+    draw.text((w_out // 2 + 2, h_out // 2 + 2), text, fill=(15, 23, 42, 65), font=font_mid, anchor="mm")
+
+    bbox = draw.textbbox((w_out - 36, 36), text, font=font_sm, anchor="rt")
+    draw.rounded_rectangle(
+        [bbox[0] - 16, bbox[1] - 8, bbox[2] + 16, bbox[3] + 8],
+        radius=16,
+        fill=(15, 23, 42, 135),
+    )
+    draw.text((w_out - 36, 36), text, fill=(255, 255, 255, 225), font=font_sm, anchor="rt")
+    canvas.alpha_composite(overlay)
+
+
 def compose_photobooth_image(
     photo_paths: List[Path],
     frame: Dict[str, Any],
@@ -280,6 +348,8 @@ def compose_photobooth_image(
     footer_text: str = "",
     footer_color: str = "auto",
     stickers: Optional[List[Dict[str, Any]]] = None,
+    slot_crops: Optional[List[Dict[str, Any]]] = None,
+    add_watermark: bool = False,
     target_width: int = 1200,
     target_height: int = 1800,
     dpi: int = 300,
@@ -287,7 +357,7 @@ def compose_photobooth_image(
 ) -> Tuple[str, Path]:
     """
     Composite selected photos into the transparent PNG frame at exact 1200x1800px, 300 DPI.
-    Supports color filter, footer caption, and placed vector stickers.
+    Supports color filter, per-slot pan/zoom crop, footer caption, vector stickers, and optional watermark.
     """
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     w_out = int(frame.get("output_width") or target_width or 1200)
@@ -298,6 +368,7 @@ def compose_photobooth_image(
     canvas = Image.new("RGBA", (w_out, h_out), bg_rgba)
 
     slots = frame.get("slots", [])
+    crops_list = slot_crops or []
     for idx, slot in enumerate(slots):
         if idx >= len(photo_paths):
             break
@@ -310,14 +381,17 @@ def compose_photobooth_image(
         sw = max(1, round(float(slot["w"]) * w_out))
         sh = max(1, round(float(slot["h"]) * h_out))
         radius = int(slot.get("border_radius", 0))
+        crop_cfg = crops_list[idx] if idx < len(crops_list) and isinstance(crops_list[idx], dict) else {}
 
         with Image.open(p_path) as raw_img:
             img = ImageOps.exif_transpose(raw_img).convert("RGB")
-            cropped = ImageOps.fit(
+            cropped = _crop_with_pan_zoom(
                 img,
-                (sw, sh),
-                method=Image.Resampling.LANCZOS,
-                centering=(0.5, 0.5),
+                sw,
+                sh,
+                zoom=float(crop_cfg.get("zoom", 1.0)),
+                offset_x=float(crop_cfg.get("offset_x", 0.0)),
+                offset_y=float(crop_cfg.get("offset_y", 0.0)),
             )
             cropped = apply_photo_filter(cropped, photo_filter)
 
@@ -352,6 +426,9 @@ def compose_photobooth_image(
         px_y = round(ny * h_out - px_size / 2)
         canvas.alpha_composite(sticker_img, dest=(px_x, px_y))
 
+    if add_watermark:
+        _draw_free_watermark(canvas)
+
     final_rgb = canvas.convert("RGB")
     eid = export_id or uuid.uuid4().hex[:10]
     filename = f"photobooth_{eid}.jpg"
@@ -366,6 +443,58 @@ def compose_photobooth_image(
         optimize=True,
     )
     return eid, output_path
+
+
+def compose_loop_mp4_if_ffmpeg(
+    photo_paths: List[Path],
+    export_id: str,
+    photo_filter: str = "original",
+    seconds_per_photo: float = 0.4,
+    loops: int = 3,
+) -> Optional[Path]:
+    """
+    Generate a 3-loop silent H.264 yuv420p .mp4 (ideal for CapCut editing) if FFmpeg is installed on server.
+    Returns Path to .mp4 or None if FFmpeg binary is unavailable.
+    """
+    ffmpeg_exe = shutil.which("ffmpeg")
+    valid_paths = [p for p in photo_paths if p and p.exists()]
+    if not ffmpeg_exe or not valid_paths:
+        return None
+
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_mp4 = EXPORTS_DIR / f"capcut_{export_id}.mp4"
+
+    with tempfile.TemporaryDirectory(prefix="pb_srv_mp4_") as tmpdir:
+        tmp = Path(tmpdir)
+        prepared: List[Path] = []
+        for idx, p_path in enumerate(valid_paths):
+            with Image.open(p_path) as raw_img:
+                img = ImageOps.exif_transpose(raw_img).convert("RGB")
+                fitted = ImageOps.fit(img, (1080, 1440), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+                fitted = apply_photo_filter(fitted, photo_filter)
+                fp = tmp / f"f_{idx:02d}.jpg"
+                fitted.save(fp, "JPEG", quality=92)
+                prepared.append(fp)
+
+        seq = prepared * max(1, loops)
+        concat_txt = tmp / "list.txt"
+        lines = []
+        for fp in seq:
+            esc = fp.resolve().as_posix().replace("'", "'\\''")
+            lines.append(f"file '{esc}'")
+            lines.append(f"duration {seconds_per_photo:.3f}")
+        lines.append(f"file '{seq[-1].resolve().as_posix()}'")
+        concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        cmd = [
+            ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+            "-vf", "fps=25", "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(out_mp4),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not out_mp4.exists():
+            return None
+    return out_mp4
 
 
 def compose_boomerang_gif(

@@ -31,5 +31,19 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
-      - key: TETHER_API_KEY
+      - key: WATCHER_API_KEY
+        sync: false
+      - key: BANK_ID
+        sync: false
+      - key: BANK_ACCOUNT_NO
+        sync: false
+      - key: BANK_ACCOUNT_NAME
+        sync: false
+      - key: SEPAY_API_KEY
+        sync: false
+      - key: PAYOS_CLIENT_ID
+        sync: false
+      - key: PAYOS_API_KEY
+        sync: false
+      - key: PAYOS_CHECKSUM_KEY
         sync: false
