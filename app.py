@@ -54,11 +54,15 @@ from services.database import (
     count_pending_print_jobs,
     create_booth_session,
     create_db_frame,
+    create_db_package,
+    create_db_print_package,
     create_payment_order,
     create_print_job,
     create_tether_session,
     delete_db_export,
     delete_db_frame,
+    delete_db_package,
+    delete_db_print_package,
     finish_booth_session_capture,
     get_active_tether_frame_id,
     get_active_tether_session_id,
@@ -69,6 +73,7 @@ from services.database import (
     get_db_export,
     get_db_frame,
     get_db_package,
+    get_db_print_package,
     get_env_watcher_api_key,
     get_free_watermark_enabled,
     get_latest_print_job_for_session,
@@ -89,6 +94,7 @@ from services.database import (
     list_booth_sessions,
     list_db_frames,
     list_db_packages,
+    list_db_print_packages,
     list_db_user_exports,
     list_print_jobs,
     list_tether_sessions,
@@ -102,6 +108,7 @@ from services.database import (
     save_db_export,
     seed_admin_from_env,
     seed_default_packages,
+    seed_default_print_packages,
     set_active_tether_frame_id,
     set_camera_tether_mode,
     set_free_watermark_enabled,
@@ -113,6 +120,7 @@ from services.database import (
     update_booth_session_package,
     update_db_frame,
     update_db_package,
+    update_db_print_package,
     update_tether_session_frame,
     upsert_google_user,
 )
@@ -242,6 +250,7 @@ async def lifespan(app: FastAPI):
     init_db()
     seed_admin_from_env()
     seed_default_packages()
+    seed_default_print_packages()
     ensure_default_frames()
     generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)
     if not scan_sessions():
@@ -1883,17 +1892,52 @@ async def api_delete_frame(
     return {"ok": True}
 
 
-# ---------- Shoot Packages CRUD (6 Default Packages + Paid Mode Sync) ----------
+# ---------- Shoot Packages & Print Packages CRUD (Real-time DB Pricing + Paid Mode Sync) ----------
+
+class CreatePackagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    price: int = 15000
+    shot_count: Optional[int] = None
+    shots: Optional[int] = None
+    countdown_per_shot_sec: int = 7
+    shoot_duration_sec: int = 90
+    description: str = ""
+    is_active: bool = True
+    sort_order: Optional[int] = None
+
 
 class UpdatePackagePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Optional[str] = None
     price: Optional[int] = None
     shot_count: Optional[int] = None
+    shots: Optional[int] = None
     countdown_per_shot_sec: Optional[int] = None
     shoot_duration_sec: Optional[int] = None
     description: Optional[str] = None
     is_active: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+
+class CreatePrintPackagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    copies: int = 1
+    price: int = 10000
+    description: str = ""
+    is_active: bool = True
+    sort_order: Optional[int] = None
+
+
+class UpdatePrintPackagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = None
+    copies: Optional[int] = None
+    price: Optional[int] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
+    sort_order: Optional[int] = None
 
 
 def _decorate_packages(raw_packages: List[Dict[str, Any]], pricing_on: bool) -> List[Dict[str, Any]]:
@@ -1909,12 +1953,10 @@ def _decorate_packages(raw_packages: List[Dict[str, Any]], pricing_on: bool) -> 
 
 @app.get("/api/packages")
 async def api_list_packages(request: Request):
+    """Public/customer endpoint: always returns active (`is_active=True`) shoot packages from DB."""
     pricing_on = get_pricing_enabled()
-    is_admin = _get_session_admin(request) is not None
     user = _get_session_user(request)
-    raw = list_db_packages(include_inactive=is_admin)
-    if not raw:
-        raw = seed_default_packages()
+    raw = list_db_packages(include_inactive=False)
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
     return {
         "ok": True,
@@ -1924,21 +1966,65 @@ async def api_list_packages(request: Request):
     }
 
 
+@app.get("/api/admin/packages")
+async def api_admin_list_packages(
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin-only endpoint: returns ALL shoot packages (including inactive/hidden ones)."""
+    pricing_on = get_pricing_enabled()
+    raw = list_db_packages(include_inactive=True)
+    return {
+        "ok": True,
+        "packages": _decorate_packages(raw, pricing_on),
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.post("/api/admin/packages")
+async def api_admin_create_package(
+    payload: CreatePackagePayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    sc = payload.shot_count if payload.shot_count is not None else (payload.shots if payload.shots is not None else 4)
+    try:
+        created = create_db_package(
+            name=payload.name,
+            price=payload.price,
+            shot_count=sc,
+            countdown_per_shot_sec=payload.countdown_per_shot_sec,
+            shoot_duration_sec=payload.shoot_duration_sec,
+            description=payload.description,
+            is_active=payload.is_active,
+            sort_order=payload.sort_order,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    pricing_on = get_pricing_enabled()
+    _broadcast_event("packages_updated")
+    return {
+        "ok": True,
+        "package": _decorate_packages([created], pricing_on)[0],
+        "pricing_enabled": pricing_on,
+    }
+
+
 @app.put("/api/admin/packages/{package_id}")
 async def api_admin_update_package(
     package_id: str,
     payload: UpdatePackagePayload,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
+    sc = payload.shot_count if payload.shot_count is not None else payload.shots
     updated = update_db_package(
         package_id=package_id,
         name=payload.name,
         price=payload.price,
-        shot_count=payload.shot_count,
+        shot_count=sc,
         countdown_per_shot_sec=payload.countdown_per_shot_sec,
         shoot_duration_sec=payload.shoot_duration_sec,
         description=payload.description,
         is_active=payload.is_active,
+        sort_order=payload.sort_order,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp này.")
@@ -1949,6 +2035,18 @@ async def api_admin_update_package(
         "package": _decorate_packages([updated], pricing_on)[0],
         "pricing_enabled": pricing_on,
     }
+
+
+@app.delete("/api/admin/packages/{package_id}")
+async def api_admin_delete_package(
+    package_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    deleted = delete_db_package(package_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp này.")
+    _broadcast_event("packages_updated")
+    return {"ok": True, "deleted": deleted}
 
 
 @app.post("/api/admin/packages/reset-defaults")
@@ -1965,12 +2063,122 @@ async def api_admin_reset_packages(
     }
 
 
+# ---------- Print Packages CRUD (`print_packages` — Separated Hardcopy Printing) ----------
+
+@app.get("/api/print-packages")
+async def api_list_print_packages():
+    """Public endpoint for customer page & `/d/{token}`: returns active print packages from DB."""
+    pricing_on = get_pricing_enabled()
+    raw = list_db_print_packages(include_inactive=False)
+    return {
+        "ok": True,
+        "print_packages": _decorate_packages(raw, pricing_on),
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.get("/api/admin/print-packages")
+async def api_admin_list_print_packages(
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin-only endpoint: returns ALL print packages (including inactive/hidden ones)."""
+    pricing_on = get_pricing_enabled()
+    raw = list_db_print_packages(include_inactive=True)
+    return {
+        "ok": True,
+        "print_packages": _decorate_packages(raw, pricing_on),
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.post("/api/admin/print-packages")
+async def api_admin_create_print_package(
+    payload: CreatePrintPackagePayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    try:
+        created = create_db_print_package(
+            name=payload.name,
+            copies=payload.copies,
+            price=payload.price,
+            description=payload.description,
+            is_active=payload.is_active,
+            sort_order=payload.sort_order,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    pricing_on = get_pricing_enabled()
+    _broadcast_event("print_packages_updated")
+    _broadcast_event("packages_updated")
+    return {
+        "ok": True,
+        "print_package": _decorate_packages([created], pricing_on)[0],
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.put("/api/admin/print-packages/{print_package_id}")
+async def api_admin_update_print_package(
+    print_package_id: str,
+    payload: UpdatePrintPackagePayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    updated = update_db_print_package(
+        print_package_id=print_package_id,
+        name=payload.name,
+        copies=payload.copies,
+        price=payload.price,
+        description=payload.description,
+        is_active=payload.is_active,
+        sort_order=payload.sort_order,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy gói in này.")
+    pricing_on = get_pricing_enabled()
+    _broadcast_event("print_packages_updated")
+    _broadcast_event("packages_updated")
+    return {
+        "ok": True,
+        "print_package": _decorate_packages([updated], pricing_on)[0],
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.delete("/api/admin/print-packages/{print_package_id}")
+async def api_admin_delete_print_package(
+    print_package_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    deleted = delete_db_print_package(print_package_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Không tìm thấy gói in này.")
+    _broadcast_event("print_packages_updated")
+    _broadcast_event("packages_updated")
+    return {"ok": True, "deleted": deleted}
+
+
+@app.post("/api/admin/print-packages/reset-defaults")
+async def api_admin_reset_print_packages(
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    reset_list = seed_default_print_packages(force_reset=True)
+    pricing_on = get_pricing_enabled()
+    _broadcast_event("print_packages_updated")
+    _broadcast_event("packages_updated")
+    return {
+        "ok": True,
+        "print_packages": _decorate_packages(reset_list, pricing_on),
+        "pricing_enabled": pricing_on,
+    }
+
+
 # ---------- VietQR Orders & Payment Webhooks (PayOS / SePay) ----------
 
 class CreateOrderPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     frame_id: Optional[str] = None
     package_id: Optional[str] = None
+    print_package_id: Optional[str] = None
     session_id: str = "online_session"
 
 
@@ -1993,17 +2201,34 @@ async def api_create_order(
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
 
-    # Branch A: Shoot Package VietQR payment
+    # Branch A: Shoot Package (+ optional Print Package) VietQR payment — ALWAYS queries latest DB price!
     if payload.package_id:
         pkg = get_db_package(payload.package_id)
-        if not pkg:
-            raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp.")
+        if not pkg or not pkg.get("is_active", True):
+            raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp hợp lệ.")
 
-        amount = max(0, int(pkg.get("price") or 0)) if pricing_on else 0
+        print_pkg = None
+        if payload.print_package_id:
+            print_pkg = get_db_print_package(payload.print_package_id)
+            if not print_pkg or not print_pkg.get("is_active", True):
+                raise HTTPException(status_code=404, detail="Không tìm thấy gói in ảnh hợp lệ.")
+
+        shoot_price = max(0, int(pkg.get("price") or 0))
+        print_price = max(0, int(print_pkg.get("price") or 0)) if print_pkg else 0
+        amount = (shoot_price + print_price) if pricing_on else 0
         if amount <= 0:
-            return {"ok": True, "free": True, "unlocked": True, "package_id": pkg["id"]}
+            return {
+                "ok": True,
+                "free": True,
+                "unlocked": True,
+                "package_id": pkg["id"],
+                "print_package_id": print_pkg["id"] if print_pkg else "",
+                "shoot_price": 0,
+                "print_price": 0,
+                "total_amount": 0,
+            }
 
-        paid_existing = has_paid_package_order(user["id"], pkg["id"], payload.session_id)
+        paid_existing = None if print_pkg else has_paid_package_order(user["id"], pkg["id"], payload.session_id)
         if paid_existing:
             return {
                 "ok": True,
@@ -2013,9 +2238,11 @@ async def api_create_order(
                 "order": paid_existing,
             }
 
+        item_key = f"pkg:{pkg['id']}+{print_pkg['id']}" if print_pkg else f"pkg:{pkg['id']}"
+        item_label = f"{pkg['name']} + {print_pkg['name']}" if print_pkg else pkg["name"]
         order = create_payment_order(
             user_id=user["id"],
-            frame_id=f"pkg:{pkg['id']}",
+            frame_id=item_key,
             package_id=pkg["id"],
             session_id=payload.session_id or "online_session",
             amount=amount,
@@ -2027,7 +2254,38 @@ async def api_create_order(
             "order": order,
             "payment": qr_info,
             "package_id": pkg["id"],
-            "frame_name": pkg["name"],
+            "print_package_id": print_pkg["id"] if print_pkg else "",
+            "shoot_price": shoot_price,
+            "print_price": print_price,
+            "total_amount": amount,
+            "frame_name": item_label,
+        }
+
+    # Branch A2: Standalone Print Package VietQR order
+    if payload.print_package_id:
+        print_pkg = get_db_print_package(payload.print_package_id)
+        if not print_pkg or not print_pkg.get("is_active", True):
+            raise HTTPException(status_code=404, detail="Không tìm thấy gói in ảnh hợp lệ.")
+        amount = max(0, int(print_pkg.get("price") or 0)) if pricing_on else 0
+        if amount <= 0:
+            return {"ok": True, "free": True, "unlocked": True, "print_package_id": print_pkg["id"], "total_amount": 0}
+        order = create_payment_order(
+            user_id=user["id"],
+            frame_id=f"print:{print_pkg['id']}",
+            package_id=print_pkg["id"],
+            session_id=payload.session_id or "online_session",
+            amount=amount,
+        )
+        qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
+        return {
+            "ok": True,
+            "unlocked": False,
+            "order": order,
+            "payment": qr_info,
+            "print_package_id": print_pkg["id"],
+            "print_price": amount,
+            "total_amount": amount,
+            "frame_name": print_pkg["name"],
         }
 
     # Branch B: Frame VietQR payment (existing logic)
@@ -2462,6 +2720,7 @@ async def api_delete_album_item(
 class SelectSessionPackagePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     package_id: str
+    print_package_id: Optional[str] = None
 
 
 class CompleteSessionPayload(BaseModel):
@@ -2479,7 +2738,8 @@ class CompleteSessionPayload(BaseModel):
 
 class RequestPrintPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    copies: int = 1
+    print_package_id: Optional[str] = None
+    copies: Optional[int] = None
 
 
 class PrintQueueIdsPayload(BaseModel):
@@ -2512,16 +2772,25 @@ def _list_folder_photos_for_booth(folder_id: str) -> List[Dict[str, str]]:
 
 def _enrich_booth_session(bs: Dict[str, Any], base_url: str) -> Dict[str, Any]:
     pkg = get_db_package(bs["package_id"]) if bs.get("package_id") else None
+    print_pkg = get_db_print_package(bs["print_package_id"]) if bs.get("print_package_id") else None
     photos = _list_folder_photos_for_booth(bs.get("photo_folder_id") or "")
     pj = get_latest_print_job_for_session(bs["session_token"])
     pricing_on = get_pricing_enabled()
     pkg_price = int(pkg.get("price") or 0) if pkg else 0
+    print_price = int(print_pkg.get("price") or 0) if print_pkg else 0
+    total_price = pkg_price + print_price
     return {
         **bs,
         "package_name": pkg["name"] if pkg else "",
         "package_price": pkg_price,
         "package_effective_price": pkg_price if pricing_on else 0,
         "package_shot_count": int(pkg.get("shot_count") or 0) if pkg else 0,
+        "print_package_name": print_pkg["name"] if print_pkg else "",
+        "print_package_copies": int(print_pkg.get("copies") or 0) if print_pkg else 0,
+        "print_package_price": print_price,
+        "print_package_effective_price": print_price if pricing_on else 0,
+        "total_price": total_price,
+        "total_effective_price": total_price if pricing_on else 0,
         "photo_count": len(photos),
         "print_job": pj,
         "kiosk_url": f"{base_url}/?booth={bs['session_token']}",
@@ -2627,20 +2896,30 @@ async def api_select_booth_session_package(
         raise HTTPException(status_code=409, detail="Phiên chụp đã kết thúc, không thể đổi gói chụp.")
 
     pkg = get_db_package(payload.package_id)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp đã chọn.")
+    if not pkg or not pkg.get("is_active", True):
+        raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp đã chọn hoặc gói đã ẩn.")
 
+    print_pkg = None
+    if payload.print_package_id:
+        print_pkg = get_db_print_package(payload.print_package_id)
+        if not print_pkg or not print_pkg.get("is_active", True):
+            raise HTTPException(status_code=404, detail="Không tìm thấy gói in đã chọn hoặc gói đã ẩn.")
+
+    # ALWAYS calculate total from real-time DB prices (never trust frontend amounts!)
     pricing_on = get_pricing_enabled()
-    orig_price = max(0, int(pkg.get("price") or 0))
-    effective_price = orig_price if pricing_on else 0
+    shoot_price = max(0, int(pkg.get("price") or 0))
+    print_price = max(0, int(print_pkg.get("price") or 0)) if print_pkg else 0
+    effective_price = (shoot_price + print_price) if pricing_on else 0
     actor_uid = str((user or admin)["id"])
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    chosen_print_id = print_pkg["id"] if print_pkg else ""
 
     if effective_price <= 0:
         updated = update_booth_session_package(
             session_token=token,
             package_id=pkg["id"],
+            print_package_id=chosen_print_id,
             auto_paid=True,
             user_id=user["id"] if user else None,
         )
@@ -2649,19 +2928,25 @@ async def api_select_booth_session_package(
             "ok": True,
             "free": True,
             "unlocked": True,
+            "shoot_price": 0,
+            "print_price": 0,
+            "total_amount": 0,
             "session": _enrich_booth_session(updated, base_url),
             "package": _decorate_packages([pkg], pricing_on)[0],
+            "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
         }
 
-    # Check if already paid for this session & package
+    # Check if already paid for this exact session, package & print_package combination
     already_paid = (
         bs["status"] in ("paid", "capturing")
         and bs.get("package_id") == pkg["id"]
-    ) or bool(has_paid_package_order(actor_uid, pkg["id"], bs["photo_folder_id"]))
+        and (bs.get("print_package_id") or "") == chosen_print_id
+    ) or (not chosen_print_id and bool(has_paid_package_order(actor_uid, pkg["id"], bs["photo_folder_id"])))
     if already_paid:
         updated = update_booth_session_package(
             session_token=token,
             package_id=pkg["id"],
+            print_package_id=chosen_print_id,
             auto_paid=True,
             user_id=user["id"] if user else None,
         )
@@ -2671,13 +2956,19 @@ async def api_select_booth_session_package(
             "free": False,
             "unlocked": True,
             "already_paid": True,
+            "shoot_price": shoot_price,
+            "print_price": print_price,
+            "total_amount": effective_price,
             "session": _enrich_booth_session(updated, base_url),
             "package": _decorate_packages([pkg], pricing_on)[0],
+            "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
         }
 
+    item_key = f"pkg:{pkg['id']}+{chosen_print_id}" if chosen_print_id else f"pkg:{pkg['id']}"
+    item_label = f"{pkg['name']} + {print_pkg['name']}" if print_pkg else pkg["name"]
     order = create_payment_order(
         user_id=actor_uid,
-        frame_id=f"pkg:{pkg['id']}",
+        frame_id=item_key,
         package_id=pkg["id"],
         session_id=bs["photo_folder_id"],
         amount=effective_price,
@@ -2685,6 +2976,7 @@ async def api_select_booth_session_package(
     updated = update_booth_session_package(
         session_token=token,
         package_id=pkg["id"],
+        print_package_id=chosen_print_id,
         order_code=order["order_code"],
         auto_paid=False,
         user_id=user["id"] if user else None,
@@ -2695,8 +2987,13 @@ async def api_select_booth_session_package(
         "ok": True,
         "free": False,
         "unlocked": False,
+        "shoot_price": shoot_price,
+        "print_price": print_price,
+        "total_amount": effective_price,
+        "item_label": item_label,
         "session": _enrich_booth_session(updated, base_url),
         "package": _decorate_packages([pkg], pricing_on)[0],
+        "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
         "order": order,
         "payment": qr_info,
     }
@@ -3011,7 +3308,10 @@ async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
 
 @app.post("/api/sessions/{token}/request-print")
 async def api_request_print_job(token: str, payload: RequestPrintPayload, request: Request):
-    """Customer requests physical printing from `/d/{session_token}` (1–3 copies, anti-spam)."""
+    """
+    Customer requests physical printing from `/d/{session_token}` using live DB `print_packages` (anti-spam).
+    Always queries latest `print_package` price & copies from DB on the server side.
+    """
     bs = get_booth_session(token)
     if not bs:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp để gửi yêu cầu in.")
@@ -3027,19 +3327,41 @@ async def api_request_print_job(token: str, payload: RequestPrintPayload, reques
             detail=f"Phiên này đã có đơn in #{existing_pending['print_code']} đang chờ xử lý.",
         )
 
-    copies = max(1, min(3, int(payload.copies or 1)))
+    pricing_on = get_pricing_enabled()
+    print_pkg = None
+    if payload.print_package_id:
+        print_pkg = get_db_print_package(payload.print_package_id)
+        if not print_pkg or not print_pkg.get("is_active", True):
+            raise HTTPException(status_code=404, detail="Không tìm thấy gói in ảnh hợp lệ.")
+        copies = max(1, min(20, int(print_pkg["copies"])))
+        prepaid = bool(bs.get("print_package_id") and bs["print_package_id"] == print_pkg["id"] and bs.get("paid_at"))
+        job_price = 0 if (not pricing_on or prepaid) else max(0, int(print_pkg["price"]))
+        chosen_pp_id = print_pkg["id"]
+    elif bs.get("print_package_id"):
+        print_pkg = get_db_print_package(bs["print_package_id"])
+        copies = max(1, min(20, int((print_pkg or {}).get("copies") or payload.copies or 1)))
+        job_price = 0  # already included in session upfront payment
+        chosen_pp_id = bs["print_package_id"]
+    else:
+        copies = max(1, min(20, int(payload.copies or 1)))
+        job_price = 0
+        chosen_pp_id = ""
+
     job = create_print_job(
         session_token=token,
         image_url=bs["result_image_url"],
         filename=bs.get("result_filename") or "",
         format_type=bs.get("format_type") or "sheet_4x6",
         copies=copies,
+        print_package_id=chosen_pp_id,
+        price=job_price,
     )
     _broadcast_event("print_queue_updated", {"print_code": job["print_code"]})
     return {
         "ok": True,
         "print_code": job["print_code"],
         "print_job": job,
+        "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
     }
 
 
@@ -3078,7 +3400,7 @@ async def api_admin_export_print_queue_zip(
             except Exception:
                 continue
             code = job["print_code"]
-            copies = max(1, min(3, int(job.get("copies") or 1)))
+            copies = max(1, min(20, int(job.get("copies") or 1)))
             if job.get("format_type") == "strip_2x6":
                 png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
                 entry_name = f"{code}_strip_paired_x{copies}.png"
@@ -3115,7 +3437,7 @@ async def api_admin_download_single_print_job(
         raise HTTPException(status_code=404, detail=f"Không thể tải ảnh gốc của đơn in: {exc}")
 
     code = job["print_code"]
-    copies = max(1, min(3, int(job.get("copies") or 1)))
+    copies = max(1, min(20, int(job.get("copies") or 1)))
     if job.get("format_type") == "strip_2x6":
         png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
         fname = f"{code}_strip_paired_x{copies}.png"
@@ -3194,6 +3516,8 @@ async def api_get_export(export_id: str):
         fr_meta = get_db_frame(bs["frame_id"]) if bs.get("frame_id") else None
         out_w = int(bs.get("result_width") or (fr_meta.get("width") if fr_meta else 1200) or 1200)
         out_h = int(bs.get("result_height") or (fr_meta.get("height") if fr_meta else 1800) or 1800)
+        pricing_on = get_pricing_enabled()
+        prepaid_pp = get_db_print_package(bs["print_package_id"]) if bs.get("print_package_id") else None
         return {
             "ok": True,
             "export_id": bs["session_token"],
@@ -3217,6 +3541,8 @@ async def api_get_export(export_id: str):
             "process_video_url": process_video_url,
             "process_video_download_url": process_video_dl,
             "print_job": get_latest_print_job_for_session(bs["session_token"]),
+            "prepaid_print_package": _decorate_packages([prepaid_pp], pricing_on)[0] if prepaid_pp else None,
+            "pricing_enabled": pricing_on,
             "can_request_print": True,
         }
 

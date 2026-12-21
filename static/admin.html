@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261221f" />
-  <link rel="stylesheet" href="/static/css/admin.css?v=20261221f" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222a" />
+  <link rel="stylesheet" href="/static/css/admin.css?v=20261222a" />
 </head>
 <body>
   <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
@@ -138,7 +138,7 @@
         <span class="tab-red-badge hidden" id="printQueuePendingBadge">0</span>
       </button>
       <button class="tab-btn" data-tab="sessions" type="button">🎫 Phiên Chụp &amp; Hot Folder</button>
-      <button class="tab-btn" data-tab="packages" type="button">📦 Gói Chụp &amp; Giá (6 Gói)</button>
+      <button class="tab-btn" data-tab="packages" type="button">💰 Gói Chụp &amp; Gói In (Chỉnh Giá)</button>
       <button class="tab-btn" data-tab="tether" type="button">📷 Máy Ảnh (Tether Mode)</button>
       <button class="tab-btn" data-tab="settings" type="button">⚙️ Cài Đặt Studio &amp; Mã QR</button>
     </div>
@@ -504,37 +504,136 @@
       </div>
     </section>
 
-    <!-- TAB: SHOOT PACKAGES MANAGER -->
+    <!-- TAB: SHOOT PACKAGES & PRINT PACKAGES PRICING MANAGER -->
     <section class="tab-panel hidden" id="tab-packages">
-      <div class="section-card">
+      <!-- TABLE 1: SHOOT PACKAGES (SOFT COPY + VIDEO QR) -->
+      <div class="section-card" style="margin-bottom:22px;">
         <div class="section-header">
           <h2 class="step-title">
-            <span class="step-badge">📦</span>
-            Quản lý 6 Gói Chụp &amp; Thời Gian Hẹn Giờ
+            <span class="step-badge">1</span>
+            Gói Chụp (File mềm + Video QR)
           </h2>
           <div class="btn-row">
             <span class="pill" id="adminPackagesCount">6 gói</span>
-            <button class="btn btn-sm" id="btnResetDefaultPackages" type="button">↺ Khôi phục 6 gói mặc định</button>
+            <button class="btn btn-primary btn-sm" id="btnToggleAddPackageForm" type="button">➕ Thêm gói chụp mới</button>
+            <button class="btn btn-sm" id="btnResetDefaultPackages" type="button">↺ Khôi phục mặc định</button>
           </div>
         </div>
 
         <div class="info-box" id="packagesPricingStatusNote" style="margin-bottom:16px;">
-          Đang áp dụng giá gốc từng gói khi tạo mã VietQR. Bạn có thể sửa trực tiếp Giá tiền, Số ảnh, Thời gian chụp và Đếm ngược từng tấm rồi bấm <strong>Lưu</strong>.
+          Đang áp dụng giá gốc từng gói khi tạo mã VietQR. Chỉnh sửa trực tiếp tên, giá, số ảnh, thời gian, bật/tắt hiển thị rồi bấm <strong>Lưu thay đổi</strong> — đồng bộ ngay sang trang khách hàng không cần deploy lại.
         </div>
+
+        <!-- Quick Add New Shoot Package Form -->
+        <form class="sub-panel hidden add-pkg-form" id="formAddShootPackage" style="margin-bottom:16px;">
+          <div style="font-weight:800; font-size:14px; margin-bottom:10px;">✨ Thêm Gói Chụp mới (File mềm + Video QR)</div>
+          <div class="add-pkg-grid">
+            <div>
+              <label class="form-label" for="newPkgName">Tên gói chụp *</label>
+              <input class="form-input" id="newPkgName" type="text" required placeholder="VD: Gói VIP (14 ảnh)" />
+            </div>
+            <div>
+              <label class="form-label" for="newPkgPrice">Giá tiền (VNĐ) *</label>
+              <input class="form-input" id="newPkgPrice" type="number" min="0" step="1000" value="20000" required />
+            </div>
+            <div>
+              <label class="form-label" for="newPkgShots">Số ảnh *</label>
+              <input class="form-input" id="newPkgShots" type="number" min="1" max="30" value="4" required />
+            </div>
+            <div>
+              <label class="form-label" for="newPkgDuration">Thời gian chụp (s)</label>
+              <input class="form-input" id="newPkgDuration" type="number" min="15" max="1800" step="5" value="90" required />
+            </div>
+            <div>
+              <label class="form-label" for="newPkgCountdown">Đếm ngược (s/tấm)</label>
+              <input class="form-input" id="newPkgCountdown" type="number" min="0" max="60" value="7" required />
+            </div>
+            <div>
+              <label class="form-label" for="newPkgDesc">Mô tả gợi ý</label>
+              <input class="form-input" id="newPkgDesc" type="text" placeholder="VD: 2–4 người, chụp thả ga" />
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button class="btn btn-success btn-sm" id="btnSubmitAddShootPackage" type="submit">💾 Tạo gói chụp</button>
+            <button class="btn btn-ghost btn-sm" id="btnCancelAddShootPackage" type="button">Hủy</button>
+          </div>
+        </form>
 
         <div class="pkg-table-wrap">
           <table class="pkg-table">
             <thead>
               <tr>
-                <th>Tên gói &amp; Mô tả gợi ý</th>
+                <th>Tên gói &amp; Mô tả</th>
                 <th>Giá tiền (VNĐ)</th>
                 <th>Số ảnh</th>
-                <th>Thời gian chụp (giây)</th>
-                <th>Đếm ngược mỗi tấm (giây)</th>
+                <th>Thời gian (s)</th>
+                <th>Đếm ngược (s)</th>
+                <th>Hiển thị</th>
                 <th>Thao tác</th>
               </tr>
             </thead>
             <tbody id="adminPackagesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TABLE 2: PRINT PACKAGES (HARDCOPY PRINTING — SEPARATED) -->
+      <div class="section-card">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">2</span>
+            Gói In (Ảnh cứng 300 DPI)
+          </h2>
+          <div class="btn-row">
+            <span class="pill" id="adminPrintPackagesCount">3 gói in</span>
+            <button class="btn btn-primary btn-sm" id="btnToggleAddPrintPackageForm" type="button">➕ Thêm gói in mới</button>
+            <button class="btn btn-sm" id="btnResetDefaultPrintPackages" type="button">↺ Khôi phục mặc định</button>
+          </div>
+        </div>
+
+        <div class="info-box" style="margin-bottom:16px;">
+          💡 Khách có thể chọn kèm <strong>Gói In</strong> ngay lúc chọn gói chụp (tổng tiền VietQR = Giá gói chụp + Giá gói in) hoặc đặt in thêm trực tiếp trên trang QR <code>/d/{token}</code>.
+        </div>
+
+        <!-- Quick Add New Print Package Form -->
+        <form class="sub-panel hidden add-pkg-form" id="formAddPrintPackage" style="margin-bottom:16px;">
+          <div style="font-weight:800; font-size:14px; margin-bottom:10px;">🖨️ Thêm Gói In ảnh cứng mới</div>
+          <div class="add-pkg-grid">
+            <div>
+              <label class="form-label" for="newPrintName">Tên gói in *</label>
+              <input class="form-input" id="newPrintName" type="text" required placeholder="VD: Combo 6 bản lớp" />
+            </div>
+            <div>
+              <label class="form-label" for="newPrintCopies">Số bản in *</label>
+              <input class="form-input" id="newPrintCopies" type="number" min="1" max="20" value="3" required />
+            </div>
+            <div>
+              <label class="form-label" for="newPrintPrice">Giá tiền (VNĐ) *</label>
+              <input class="form-input" id="newPrintPrice" type="number" min="0" step="1000" value="20000" required />
+            </div>
+            <div>
+              <label class="form-label" for="newPrintDesc">Mô tả ngắn</label>
+              <input class="form-input" id="newPrintDesc" type="text" placeholder="VD: Siêu tiết kiệm cho nhóm đông" />
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button class="btn btn-success btn-sm" id="btnSubmitAddPrintPackage" type="submit">💾 Tạo gói in</button>
+            <button class="btn btn-ghost btn-sm" id="btnCancelAddPrintPackage" type="button">Hủy</button>
+          </div>
+        </form>
+
+        <div class="pkg-table-wrap">
+          <table class="pkg-table">
+            <thead>
+              <tr>
+                <th>Tên gói in &amp; Mô tả</th>
+                <th>Giá tiền (VNĐ)</th>
+                <th>Số bản in</th>
+                <th>Hiển thị</th>
+                <th>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="adminPrintPackagesTableBody"></tbody>
           </table>
         </div>
       </div>
@@ -576,6 +675,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/admin.js?v=20261221f"></script>
+  <script src="/static/js/admin.js?v=20261222a"></script>
 </body>
 </html>

@@ -180,19 +180,25 @@
     }
     .copy-pills {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: 1fr;
       gap: 8px;
       margin-bottom: 12px;
     }
     .copy-pill {
-      min-height: 44px;
-      border-radius: 9999px;
+      min-height: 46px;
+      padding: 10px 14px;
+      border-radius: 12px;
       border: 1px solid var(--border-strong);
       background: var(--surface);
       color: var(--text);
       font-weight: 700;
       font-size: 13.5px;
       cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      text-align: left;
     }
     .copy-pill.active {
       background: var(--ink);
@@ -355,13 +361,26 @@
           content.appendChild(gifLink);
         }
 
-        // Batch Print Queue Request Box (for tracked BoothSession)
+        // Batch Print Queue Request Box (uses live DB `/api/print-packages`)
         if (data.can_request_print && data.session_token) {
+          let printPkgs = [];
+          let printPricingOn = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
+          try {
+            const ppRes = await fetch("/api/print-packages");
+            if (ppRes.ok) {
+              const ppData = await ppRes.json();
+              printPkgs = ppData.print_packages || [];
+              if (ppData.pricing_enabled !== undefined) {
+                printPricingOn = Boolean(ppData.pricing_enabled);
+              }
+            }
+          } catch (_) {}
+
           const pCard = document.createElement("div");
           pCard.className = "print-card";
 
           const pTitle = document.createElement("h3");
-          pTitle.textContent = "🖨️ Yêu cầu in ảnh tại quầy";
+          pTitle.textContent = "🖨️ Yêu cầu in ảnh cứng tại quầy";
           pCard.appendChild(pTitle);
 
           const pBody = document.createElement("div");
@@ -377,27 +396,59 @@
                 : job.status === "cancelled"
                 ? "Đơn in đã hủy."
                 : "Đang trong hàng chờ in theo đợt — báo mã này cho nhân viên quầy nhé!";
-            done.textContent = `✅ Mã đơn in: #${job.print_code} (${job.copies} bản) • ${stText}`;
+            const priceNote = job.price > 0 ? ` • ${Number(job.price).toLocaleString("vi-VN")}đ` : "";
+            done.textContent = `✅ Mã đơn in: #${job.print_code} (${job.copies} bản${priceNote}) • ${stText}`;
             pBody.appendChild(done);
           }
 
           if (data.print_job && data.print_job.status !== "cancelled") {
             renderPrintStatus(data.print_job);
           } else {
+            const prepaid = data.prepaid_print_package || null;
             const pSub = document.createElement("p");
-            pSub.textContent = "Chọn số bản muốn in rồi gửi về quầy để nhận ảnh giấy 300 DPI sắc nét.";
+            pSub.textContent = prepaid
+              ? `Bạn đã chọn kèm gói "${prepaid.name}" (${prepaid.copies} bản) khi thanh toán — bấm gửi lệnh in ngay bên dưới!`
+              : "Chọn gói in ảnh cứng 300 DPI bên dưới rồi gửi về quầy in theo đợt.";
             pBody.appendChild(pSub);
 
-            let selectedCopies = 1;
+            let selectedPkgId = prepaid ? prepaid.id : (printPkgs[0] ? printPkgs[0].id : "");
+            let selectedCopies = prepaid ? prepaid.copies : (printPkgs[0] ? printPkgs[0].copies : 1);
+
             const pills = document.createElement("div");
             pills.className = "copy-pills";
-            [1, 2, 3].forEach((n) => {
+
+            const optionsList = printPkgs.length
+              ? printPkgs
+              : [
+                  { id: "", name: "In lẻ 1 bản", copies: 1, effective_price: 0 },
+                  { id: "", name: "Combo 2 bản", copies: 2, effective_price: 0 },
+                  { id: "", name: "Combo 4 bản", copies: 4, effective_price: 0 },
+                ];
+
+            optionsList.forEach((pp) => {
               const btn = document.createElement("button");
               btn.type = "button";
-              btn.className = "copy-pill" + (n === 1 ? " active" : "");
-              btn.textContent = `${n} bản`;
+              const isAct = (pp.id && pp.id === selectedPkgId) || (!pp.id && pp.copies === selectedCopies);
+              btn.className = "copy-pill" + (isAct ? " active" : "");
+
+              const leftSpan = document.createElement("span");
+              leftSpan.textContent = `${pp.name} (${pp.copies} bản)`;
+
+              const rightSpan = document.createElement("span");
+              const isPrepaidThis = Boolean(prepaid && pp.id && prepaid.id === pp.id);
+              const eff = Number(pp.effective_price !== undefined ? pp.effective_price : pp.price || 0);
+              if (isPrepaidThis) {
+                rightSpan.textContent = "✅ Đã thanh toán";
+              } else if (!printPricingOn || eff <= 0) {
+                rightSpan.textContent = "FREE";
+              } else {
+                rightSpan.textContent = `${eff.toLocaleString("vi-VN")}đ`;
+              }
+
+              btn.append(leftSpan, rightSpan);
               btn.addEventListener("click", () => {
-                selectedCopies = n;
+                selectedPkgId = pp.id || "";
+                selectedCopies = pp.copies || 1;
                 pills.querySelectorAll(".copy-pill").forEach((b) => b.classList.remove("active"));
                 btn.classList.add("active");
               });
@@ -419,10 +470,13 @@
               reqBtn.textContent = "⏳ Đang gửi về quầy in...";
               msgEl.textContent = "";
               try {
+                const bodyPayload = selectedPkgId
+                  ? { print_package_id: selectedPkgId, copies: selectedCopies }
+                  : { copies: selectedCopies };
                 const pr = await fetch(`/api/sessions/${encodeURIComponent(data.session_token)}/request-print`, {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ copies: selectedCopies }),
+                  body: JSON.stringify(bodyPayload),
                 });
                 const pd = await pr.json().catch(() => ({}));
                 if (!pr.ok) throw new Error(pd.detail || "Không thể gửi yêu cầu in.");

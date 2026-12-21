@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261221f" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222a" />
 </head>
 <body>
 
@@ -133,16 +133,36 @@
         <span class="pill frame-timer-pill" id="frameSelectTimerPill">⏱️ Nhắc chọn khung: 01:30</span>
       </div>
 
-      <!-- STEP 0: SHOOT PACKAGE PICKER (6 DEFAULT PACKAGES) -->
+      <!-- STEP 0: SHOOT PACKAGE + OPTIONAL PRINT PACKAGE PICKER -->
       <section class="section-card" id="stepPackages" style="margin-bottom:20px;">
         <div class="section-header">
           <h2 class="step-title">
-            <span class="step-badge">📦</span>
-            Chọn gói chụp Photobooth
+            <span class="step-badge">1</span>
+            Chọn Gói Chụp (File mềm + Video QR)
           </h2>
           <span class="pill" id="activePackagePill">Đang tải gói chụp...</span>
         </div>
         <div class="package-grid" id="packageGrid"></div>
+
+        <!-- Optional Hardcopy Print Package Add-On -->
+        <div class="print-addon-section" id="printAddonSection">
+          <div class="print-addon-header">
+            <div style="font-weight:800; font-size:15px;">🖨️ Chọn thêm Gói In ảnh cứng 300 DPI (Tùy chọn)</div>
+            <span class="pill" id="activePrintPackagePill">Không in (0đ)</span>
+          </div>
+          <div class="print-package-grid" id="printPackageGrid"></div>
+        </div>
+
+        <!-- Live Order Summary & Proceed CTA -->
+        <div class="package-checkout-bar" id="packageCheckoutBar">
+          <div class="checkout-summary-text">
+            <div class="checkout-breakdown" id="packageCheckoutBreakdown">Gói Chuẩn (4 ảnh): 15.000đ</div>
+            <div class="checkout-total" id="packageCheckoutTotal">Tổng cộng: 15.000đ</div>
+          </div>
+          <button class="btn btn-primary" id="btnConfirmPackageAndPay" type="button">
+            💳 Thanh toán &amp; Bắt đầu chụp →
+          </button>
+        </div>
       </section>
 
       <!-- STEP 1: PHOTO INTAKE (LIVE CAMERA OR UPLOAD) -->
@@ -533,6 +553,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261221f"></script>
+  <script src="/static/js/client.js?v=20261222a"></script>
 </body>
 </html>

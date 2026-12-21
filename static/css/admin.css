@@ -872,6 +872,34 @@
   font-variant-numeric: tabular-nums;
 }
 
+.add-pkg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+
+.pkg-row-hidden {
+  opacity: 0.62;
+  background: var(--bg-subtle);
+}
+
+.pkg-active-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pkg-actions-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 128px;
+}
+
 /* New Booth Session Banner, Red Badge & Batch Print Queue */
 .new-booth-banner {
   display: flex;

@@ -196,6 +196,7 @@ class BoothSession(Base):
     status = Column(String(32), default="created", index=True, nullable=False)
     user_id = Column(String(64), index=True, nullable=True)
     package_id = Column(String(64), nullable=True)
+    print_package_id = Column(String(64), nullable=True)
     frame_id = Column(String(64), nullable=True)
     filter_preset = Column(String(32), default="original", nullable=False)
     photo_folder_id = Column(String(128), index=True, nullable=True)
@@ -222,12 +223,36 @@ class BoothSession(Base):
     expires_at = Column(DateTime, nullable=True)
 
 
+class PrintPackage(Base):
+    __tablename__ = "print_packages"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    copies = Column(Integer, default=1, nullable=False)
+    price = Column(Integer, default=10000, nullable=False)
+    description = Column(String(300), default="", nullable=False)
+    sort_order = Column(Integer, default=0, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
+    customized_by_admin = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 class PrintJob(Base):
     __tablename__ = "print_jobs"
 
     id = Column(String(64), primary_key=True)
     print_code = Column(String(16), unique=True, index=True, nullable=False)
     session_token = Column(String(32), index=True, nullable=False)
+    print_package_id = Column(String(64), nullable=True)
+    price = Column(Integer, default=0, nullable=False)
+    order_code = Column(String(32), nullable=True)
     image_url = Column(String(1000), nullable=False)
     filename = Column(String(255), nullable=True)
     format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
@@ -259,6 +284,10 @@ def init_db() -> None:
         ("tether_sessions", "composed_url", "ALTER TABLE tether_sessions ADD COLUMN composed_url VARCHAR(1000)"),
         ("orders", "package_id", "ALTER TABLE orders ADD COLUMN package_id VARCHAR(64)"),
         ("shoot_packages", "customized_by_admin", "ALTER TABLE shoot_packages ADD COLUMN customized_by_admin BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("sessions", "print_package_id", "ALTER TABLE sessions ADD COLUMN print_package_id VARCHAR(64)"),
+        ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
+        ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
+        ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
     ]
     try:
         insp = inspect(engine)
@@ -1362,7 +1391,7 @@ DEFAULT_SHOOT_PACKAGES: List[Dict[str, Any]] = [
     {
         "id": "pkg_group",
         "name": "Gói Nhóm (8 ảnh)",
-        "price": 30000,
+        "price": 25000,
         "shot_count": 8,
         "countdown_per_shot_sec": 10,
         "shoot_duration_sec": 180,
@@ -1372,7 +1401,7 @@ DEFAULT_SHOOT_PACKAGES: List[Dict[str, Any]] = [
     {
         "id": "pkg_team",
         "name": "Gói Đại Gia Đình / Team (10 ảnh)",
-        "price": 40000,
+        "price": 30000,
         "shot_count": 10,
         "countdown_per_shot_sec": 10,
         "shoot_duration_sec": 240,
@@ -1382,7 +1411,7 @@ DEFAULT_SHOOT_PACKAGES: List[Dict[str, Any]] = [
     {
         "id": "pkg_class",
         "name": "Gói Lớp / Đông Vui (12 ảnh)",
-        "price": 50000,
+        "price": 35000,
         "shot_count": 12,
         "countdown_per_shot_sec": 12,
         "shoot_duration_sec": 300,
@@ -1391,13 +1420,42 @@ DEFAULT_SHOOT_PACKAGES: List[Dict[str, Any]] = [
     },
 ]
 
+DEFAULT_PRINT_PACKAGES: List[Dict[str, Any]] = [
+    {
+        "id": "print_1",
+        "name": "In lẻ 1 bản",
+        "copies": 1,
+        "price": 10000,
+        "description": "In 1 tờ ảnh 300 DPI sắc nét (Strip tự ghép đôi 2 dải)",
+        "sort_order": 1,
+    },
+    {
+        "id": "print_2",
+        "name": "Combo 2 bản",
+        "copies": 2,
+        "price": 15000,
+        "description": "Tiết kiệm hơn — chia sẻ cùng bạn bè",
+        "sort_order": 2,
+    },
+    {
+        "id": "print_4",
+        "name": "Combo 4 bản",
+        "copies": 4,
+        "price": 25000,
+        "description": "Siêu hời cho nhóm bạn thân / cả nhóm chụp",
+        "sort_order": 3,
+    },
+]
+
 
 def _package_to_dict(p: ShootPackage) -> Dict[str, Any]:
+    sc = max(1, int(p.shot_count or 4))
     return {
         "id": p.id,
         "name": p.name,
         "price": max(0, int(p.price or 0)),
-        "shot_count": max(1, int(p.shot_count or 4)),
+        "shots": sc,
+        "shot_count": sc,
         "countdown_per_shot_sec": max(0, int(p.countdown_per_shot_sec if p.countdown_per_shot_sec is not None else 7)),
         "shoot_duration_sec": max(10, int(p.shoot_duration_sec or 90)),
         "description": p.description or "",
@@ -1412,46 +1470,44 @@ def _package_to_dict(p: ShootPackage) -> Dict[str, Any]:
 
 def seed_default_packages(force_reset: bool = False) -> List[Dict[str, Any]]:
     """
-    Idempotently seed/update the 6 default shoot packages on startup.
-    - Never creates duplicate packages on server restart.
-    - Preserves Admin customizations unless force_reset=True.
+    Idempotently seed the 6 default shoot packages ONLY when table is empty (or force_reset=True).
+    NEVER overwrites prices, names, or visibility customized by Admin across Render restarts!
     """
-    results: List[Dict[str, Any]] = []
     with SessionLocal() as db:
-        for spec in DEFAULT_SHOOT_PACKAGES:
-            row = db.query(ShootPackage).filter(ShootPackage.id == spec["id"]).first()
-            if row is None:
-                row = ShootPackage(
-                    id=spec["id"],
-                    name=spec["name"],
-                    price=spec["price"],
-                    shot_count=spec["shot_count"],
-                    countdown_per_shot_sec=spec["countdown_per_shot_sec"],
-                    shoot_duration_sec=spec["shoot_duration_sec"],
-                    description=spec["description"],
-                    sort_order=spec["sort_order"],
-                    is_active=True,
-                    is_default=True,
-                    customized_by_admin=False,
-                )
-                db.add(row)
-            elif force_reset or not row.customized_by_admin:
-                row.name = spec["name"]
-                row.price = spec["price"]
-                row.shot_count = spec["shot_count"]
-                row.countdown_per_shot_sec = spec["countdown_per_shot_sec"]
-                row.shoot_duration_sec = spec["shoot_duration_sec"]
-                row.description = spec["description"]
-                row.sort_order = spec["sort_order"]
-                row.is_active = True
-                row.is_default = True
-                if force_reset:
+        existing_count = db.query(ShootPackage).count()
+        if existing_count == 0 or force_reset:
+            for spec in DEFAULT_SHOOT_PACKAGES:
+                row = db.query(ShootPackage).filter(ShootPackage.id == spec["id"]).first()
+                if row is None:
+                    row = ShootPackage(
+                        id=spec["id"],
+                        name=spec["name"],
+                        price=spec["price"],
+                        shot_count=spec["shot_count"],
+                        countdown_per_shot_sec=spec["countdown_per_shot_sec"],
+                        shoot_duration_sec=spec["shoot_duration_sec"],
+                        description=spec["description"],
+                        sort_order=spec["sort_order"],
+                        is_active=True,
+                        is_default=True,
+                        customized_by_admin=False,
+                    )
+                    db.add(row)
+                elif force_reset:
+                    row.name = spec["name"]
+                    row.price = spec["price"]
+                    row.shot_count = spec["shot_count"]
+                    row.countdown_per_shot_sec = spec["countdown_per_shot_sec"]
+                    row.shoot_duration_sec = spec["shoot_duration_sec"]
+                    row.description = spec["description"]
+                    row.sort_order = spec["sort_order"]
+                    row.is_active = True
+                    row.is_default = True
                     row.customized_by_admin = False
-                row.updated_at = datetime.now(timezone.utc)
-        db.commit()
+                    row.updated_at = datetime.now(timezone.utc)
+            db.commit()
         rows = db.query(ShootPackage).order_by(ShootPackage.sort_order.asc(), ShootPackage.created_at.asc()).all()
-        results = [_package_to_dict(r) for r in rows]
-    return results
+        return [_package_to_dict(r) for r in rows]
 
 
 def list_db_packages(include_inactive: bool = False) -> List[Dict[str, Any]]:
@@ -1472,6 +1528,42 @@ def get_db_package(package_id: str) -> Optional[Dict[str, Any]]:
         return _package_to_dict(row) if row else None
 
 
+def create_db_package(
+    name: str,
+    price: int = 15000,
+    shot_count: int = 4,
+    countdown_per_shot_sec: int = 7,
+    shoot_duration_sec: int = 90,
+    description: str = "",
+    is_active: bool = True,
+    sort_order: Optional[int] = None,
+) -> Dict[str, Any]:
+    clean_name = (name or "").strip()[:160]
+    if not clean_name:
+        raise ValueError("Tên gói chụp không được để trống.")
+    with SessionLocal() as db:
+        if sort_order is None:
+            max_sort = max([int(r[0] or 0) for r in db.query(ShootPackage.sort_order).all()] or [0])
+            sort_order = max_sort + 1
+        row = ShootPackage(
+            id=f"pkg_{uuid.uuid4().hex[:10]}",
+            name=clean_name,
+            price=max(0, int(price or 0)),
+            shot_count=max(1, min(30, int(shot_count or 4))),
+            countdown_per_shot_sec=max(0, min(60, int(countdown_per_shot_sec if countdown_per_shot_sec is not None else 7))),
+            shoot_duration_sec=max(15, min(1800, int(shoot_duration_sec or 90))),
+            description=(description or "").strip()[:300],
+            sort_order=int(sort_order),
+            is_active=bool(is_active),
+            is_default=False,
+            customized_by_admin=True,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _package_to_dict(row)
+
+
 def update_db_package(
     package_id: str,
     name: Optional[str] = None,
@@ -1481,6 +1573,7 @@ def update_db_package(
     shoot_duration_sec: Optional[int] = None,
     description: Optional[str] = None,
     is_active: Optional[bool] = None,
+    sort_order: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     pid = (package_id or "").strip()
     if not pid:
@@ -1503,11 +1596,182 @@ def update_db_package(
             row.description = description.strip()[:300]
         if is_active is not None:
             row.is_active = bool(is_active)
+        if sort_order is not None:
+            row.sort_order = int(sort_order)
         row.customized_by_admin = True
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)
         return _package_to_dict(row)
+
+
+def delete_db_package(package_id: str) -> Optional[Dict[str, Any]]:
+    pid = (package_id or "").strip()
+    if not pid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(ShootPackage).filter(ShootPackage.id == pid).first()
+        if not row:
+            return None
+        snap = _package_to_dict(row)
+        db.delete(row)
+        db.commit()
+        return snap
+
+
+# ---------- Print Packages CRUD (`print_packages`) ----------
+
+def _print_package_to_dict(p: PrintPackage) -> Dict[str, Any]:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "copies": max(1, min(20, int(p.copies or 1))),
+        "price": max(0, int(p.price or 0)),
+        "description": p.description or "",
+        "sort_order": int(p.sort_order or 0),
+        "is_active": bool(p.is_active),
+        "is_default": bool(p.is_default),
+        "customized_by_admin": bool(p.customized_by_admin),
+        "created_at": p.created_at.isoformat(timespec="seconds") if p.created_at else "",
+        "updated_at": p.updated_at.isoformat(timespec="seconds") if p.updated_at else "",
+    }
+
+
+def seed_default_print_packages(force_reset: bool = False) -> List[Dict[str, Any]]:
+    """
+    Idempotently seed the 3 default print packages ONLY when table is empty (or force_reset=True).
+    Never overwrites Admin edits on Render restart.
+    """
+    with SessionLocal() as db:
+        existing_count = db.query(PrintPackage).count()
+        if existing_count == 0 or force_reset:
+            for spec in DEFAULT_PRINT_PACKAGES:
+                row = db.query(PrintPackage).filter(PrintPackage.id == spec["id"]).first()
+                if row is None:
+                    row = PrintPackage(
+                        id=spec["id"],
+                        name=spec["name"],
+                        copies=spec["copies"],
+                        price=spec["price"],
+                        description=spec["description"],
+                        sort_order=spec["sort_order"],
+                        is_active=True,
+                        is_default=True,
+                        customized_by_admin=False,
+                    )
+                    db.add(row)
+                elif force_reset:
+                    row.name = spec["name"]
+                    row.copies = spec["copies"]
+                    row.price = spec["price"]
+                    row.description = spec["description"]
+                    row.sort_order = spec["sort_order"]
+                    row.is_active = True
+                    row.is_default = True
+                    row.customized_by_admin = False
+                    row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+        rows = db.query(PrintPackage).order_by(PrintPackage.sort_order.asc(), PrintPackage.created_at.asc()).all()
+        return [_print_package_to_dict(r) for r in rows]
+
+
+def list_db_print_packages(include_inactive: bool = False) -> List[Dict[str, Any]]:
+    with SessionLocal() as db:
+        q = db.query(PrintPackage)
+        if not include_inactive:
+            q = q.filter(PrintPackage.is_active.is_(True))
+        rows = q.order_by(PrintPackage.sort_order.asc(), PrintPackage.created_at.asc()).all()
+        return [_print_package_to_dict(r) for r in rows]
+
+
+def get_db_print_package(print_package_id: str) -> Optional[Dict[str, Any]]:
+    pid = (print_package_id or "").strip()
+    if not pid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(PrintPackage).filter(PrintPackage.id == pid).first()
+        return _print_package_to_dict(row) if row else None
+
+
+def create_db_print_package(
+    name: str,
+    copies: int = 1,
+    price: int = 10000,
+    description: str = "",
+    is_active: bool = True,
+    sort_order: Optional[int] = None,
+) -> Dict[str, Any]:
+    clean_name = (name or "").strip()[:160]
+    if not clean_name:
+        raise ValueError("Tên gói in không được để trống.")
+    with SessionLocal() as db:
+        if sort_order is None:
+            max_sort = max([int(r[0] or 0) for r in db.query(PrintPackage.sort_order).all()] or [0])
+            sort_order = max_sort + 1
+        row = PrintPackage(
+            id=f"print_{uuid.uuid4().hex[:10]}",
+            name=clean_name,
+            copies=max(1, min(20, int(copies or 1))),
+            price=max(0, int(price or 0)),
+            description=(description or "").strip()[:300],
+            sort_order=int(sort_order),
+            is_active=bool(is_active),
+            is_default=False,
+            customized_by_admin=True,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _print_package_to_dict(row)
+
+
+def update_db_print_package(
+    print_package_id: str,
+    name: Optional[str] = None,
+    copies: Optional[int] = None,
+    price: Optional[int] = None,
+    description: Optional[str] = None,
+    is_active: Optional[bool] = None,
+    sort_order: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    pid = (print_package_id or "").strip()
+    if not pid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(PrintPackage).filter(PrintPackage.id == pid).first()
+        if not row:
+            return None
+        if name is not None and name.strip():
+            row.name = name.strip()[:160]
+        if copies is not None:
+            row.copies = max(1, min(20, int(copies)))
+        if price is not None:
+            row.price = max(0, int(price))
+        if description is not None:
+            row.description = description.strip()[:300]
+        if is_active is not None:
+            row.is_active = bool(is_active)
+        if sort_order is not None:
+            row.sort_order = int(sort_order)
+        row.customized_by_admin = True
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _print_package_to_dict(row)
+
+
+def delete_db_print_package(print_package_id: str) -> Optional[Dict[str, Any]]:
+    pid = (print_package_id or "").strip()
+    if not pid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(PrintPackage).filter(PrintPackage.id == pid).first()
+        if not row:
+            return None
+        snap = _print_package_to_dict(row)
+        db.delete(row)
+        db.commit()
+        return snap
 
 
 # ---------- Persistent Composed Exports (PostgreSQL / SQLite + Cloudinary URLs) ----------
@@ -1648,6 +1912,7 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "status": s.status,
         "user_id": s.user_id or "",
         "package_id": s.package_id or "",
+        "print_package_id": getattr(s, "print_package_id", None) or "",
         "frame_id": s.frame_id or "",
         "filter_preset": s.filter_preset or "original",
         "photo_folder_id": s.photo_folder_id or "",
@@ -1736,12 +2001,15 @@ def update_booth_session_package(
     order_code: str = "",
     auto_paid: bool = False,
     user_id: Optional[str] = None,
+    print_package_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
         if not row:
             return None
         row.package_id = package_id
+        if print_package_id is not None:
+            row.print_package_id = (print_package_id or "").strip() or None
         if user_id and not row.user_id:
             row.user_id = user_id
         if order_code:
@@ -1854,10 +2122,13 @@ def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
         "id": j.id,
         "print_code": j.print_code,
         "session_token": j.session_token,
+        "print_package_id": getattr(j, "print_package_id", None) or "",
+        "price": max(0, int(getattr(j, "price", 0) or 0)),
+        "order_code": getattr(j, "order_code", None) or "",
         "image_url": j.image_url,
         "filename": j.filename or "",
         "format_type": j.format_type or "sheet_4x6",
-        "copies": max(1, min(3, int(j.copies or 1))),
+        "copies": max(1, min(20, int(j.copies or 1))),
         "status": j.status,
         "created_at": _iso_utc(j.created_at),
         "printed_at": _iso_utc(j.printed_at),
@@ -1898,8 +2169,11 @@ def create_print_job(
     filename: str = "",
     format_type: str = "sheet_4x6",
     copies: int = 1,
+    print_package_id: Optional[str] = None,
+    price: int = 0,
+    order_code: str = "",
 ) -> Dict[str, Any]:
-    clamped_copies = max(1, min(3, int(copies or 1)))
+    clamped_copies = max(1, min(20, int(copies or 1)))
     fmt = "strip_2x6" if (format_type or "").strip().lower() == "strip_2x6" else "sheet_4x6"
     with SessionLocal() as db:
         # Allocate sequential P01, P02, P03...
@@ -1915,6 +2189,9 @@ def create_print_job(
             id=f"pj_{uuid.uuid4().hex[:12]}",
             print_code=next_code,
             session_token=session_token,
+            print_package_id=(print_package_id or "").strip() or None,
+            price=max(0, int(price or 0)),
+            order_code=(order_code or "").strip().upper() or None,
             image_url=image_url,
             filename=filename or None,
             format_type=fmt,

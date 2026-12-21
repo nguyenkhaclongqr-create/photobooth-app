@@ -28,6 +28,7 @@
     frames: [],
     adminCategoryFilter: "all",
     packages: [],
+    printPackages: [],
     pricingEnabled: true,
     sessions: [],
     boothSessions: [],
@@ -98,6 +99,28 @@
   const packagesPricingStatusNote = document.getElementById("packagesPricingStatusNote");
   const adminPackagesTableBody = document.getElementById("adminPackagesTableBody");
   const btnResetDefaultPackages = document.getElementById("btnResetDefaultPackages");
+  const btnToggleAddPackageForm = document.getElementById("btnToggleAddPackageForm");
+  const formAddShootPackage = document.getElementById("formAddShootPackage");
+  const btnCancelAddShootPackage = document.getElementById("btnCancelAddShootPackage");
+  const btnSubmitAddShootPackage = document.getElementById("btnSubmitAddShootPackage");
+  const newPkgName = document.getElementById("newPkgName");
+  const newPkgPrice = document.getElementById("newPkgPrice");
+  const newPkgShots = document.getElementById("newPkgShots");
+  const newPkgDuration = document.getElementById("newPkgDuration");
+  const newPkgCountdown = document.getElementById("newPkgCountdown");
+  const newPkgDesc = document.getElementById("newPkgDesc");
+
+  const adminPrintPackagesCount = document.getElementById("adminPrintPackagesCount");
+  const adminPrintPackagesTableBody = document.getElementById("adminPrintPackagesTableBody");
+  const btnToggleAddPrintPackageForm = document.getElementById("btnToggleAddPrintPackageForm");
+  const btnResetDefaultPrintPackages = document.getElementById("btnResetDefaultPrintPackages");
+  const formAddPrintPackage = document.getElementById("formAddPrintPackage");
+  const btnCancelAddPrintPackage = document.getElementById("btnCancelAddPrintPackage");
+  const btnSubmitAddPrintPackage = document.getElementById("btnSubmitAddPrintPackage");
+  const newPrintName = document.getElementById("newPrintName");
+  const newPrintCopies = document.getElementById("newPrintCopies");
+  const newPrintPrice = document.getElementById("newPrintPrice");
+  const newPrintDesc = document.getElementById("newPrintDesc");
 
   const btnMockShootTop = document.getElementById("btnMockShootTop");
   const btnMockShootPanel = document.getElementById("btnMockShootPanel");
@@ -1408,7 +1431,7 @@
     }
   });
 
-  // ---------- Shoot Packages Manager (6 Default Packages) ----------
+  // ---------- Shoot Packages & Print Packages Manager (Inline Edit + Add + Delete) ----------
   function formatMMSS(sec) {
     const s = Math.max(0, Math.round(Number(sec) || 0));
     const m = Math.floor(s / 60);
@@ -1418,32 +1441,56 @@
 
   async function fetchPackages() {
     try {
-      const res = await fetch("/api/packages");
-      if (!res.ok) return;
-      const data = await res.json();
-      state.packages = data.packages || [];
-      if (data.pricing_enabled !== undefined) {
-        state.pricingEnabled = Boolean(data.pricing_enabled);
+      const [resShoot, resPrint] = await Promise.all([
+        fetch("/api/admin/packages"),
+        fetch("/api/admin/print-packages"),
+      ]);
+      if (handleAdminAuthError(resShoot.status) || handleAdminAuthError(resPrint.status)) return;
+      if (resShoot.ok) {
+        const data = await resShoot.json();
+        state.packages = data.packages || [];
+        if (data.pricing_enabled !== undefined) {
+          state.pricingEnabled = Boolean(data.pricing_enabled);
+        }
+      }
+      if (resPrint.ok) {
+        const pdata = await resPrint.json();
+        state.printPackages = pdata.print_packages || [];
       }
       renderAdminPackages();
+      renderAdminPrintPackages();
     } catch (e) {
       console.error(e);
     }
   }
 
   function renderAdminPackages() {
-    adminPackagesCount.textContent = `${state.packages.length} gói`;
+    const activeCnt = state.packages.filter((p) => p.is_active).length;
+    adminPackagesCount.textContent = `${activeCnt}/${state.packages.length} gói đang bật`;
     if (state.pricingEnabled) {
       packagesPricingStatusNote.textContent =
-        "🟢 Paid Mode đang BẬT — Khách chọn gói sẽ quét VietQR đúng theo Giá tiền bên dưới. Sửa trực tiếp và bấm Lưu bất cứ lúc nào.";
+        "🟢 Paid Mode đang BẬT — Trang khách và mã VietQR tính tiền theo đúng giá trong bảng dưới theo thời gian thực. Sửa xong bấm Lưu thay đổi là áp dụng ngay.";
     } else {
       packagesPricingStatusNote.textContent =
-        "⚠️ Paid Mode đang TẮT (FREE toàn bộ) — Khách thấy nhãn FREE và không cần quét VietQR, nhưng Giá gốc bên dưới vẫn được giữ nguyên trong database.";
+        "⚠️ Paid Mode đang TẮT (FREE toàn bộ) — Trang khách hiển thị FREE (0đ), nhưng giá gốc bạn chỉnh bên dưới vẫn được lưu nguyên trong Database.";
     }
 
     adminPackagesTableBody.replaceChildren();
+    if (!state.packages.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.style.textAlign = "center";
+      td.style.padding = "20px";
+      td.textContent = 'Chưa có gói chụp nào. Bấm "+ Thêm gói chụp mới" hoặc "Khôi phục mặc định".';
+      tr.appendChild(td);
+      adminPackagesTableBody.appendChild(tr);
+      return;
+    }
+
     state.packages.forEach((pkg) => {
       const tr = document.createElement("tr");
+      if (!pkg.is_active) tr.classList.add("pkg-row-hidden");
 
       // Col 1: Name + Description
       const tdName = document.createElement("td");
@@ -1489,7 +1536,7 @@
       shotsInp.type = "number";
       shotsInp.min = "1";
       shotsInp.max = "30";
-      shotsInp.value = String(pkg.shot_count || 4);
+      shotsInp.value = String(pkg.shot_count || pkg.shots || 4);
       const shotsHint = document.createElement("div");
       shotsHint.className = "pkg-cell-hint";
       shotsHint.textContent = `${pkg.shot_count || 4} tấm`;
@@ -1500,7 +1547,7 @@
 
       // Col 4: Shoot duration
       const tdDur = document.createElement("td");
-      tdDur.setAttribute("data-label", "Thời gian chụp (giây)");
+      tdDur.setAttribute("data-label", "Thời gian (s)");
       const durInp = document.createElement("input");
       durInp.className = "form-input pkg-inp-num";
       durInp.type = "number";
@@ -1518,7 +1565,7 @@
 
       // Col 5: Countdown per shot
       const tdCd = document.createElement("td");
-      tdCd.setAttribute("data-label", "Đếm ngược mỗi tấm (giây)");
+      tdCd.setAttribute("data-label", "Đếm ngược (s)");
       const cdInp = document.createElement("input");
       cdInp.className = "form-input pkg-inp-num";
       cdInp.type = "number";
@@ -1527,19 +1574,54 @@
       cdInp.value = String(pkg.countdown_per_shot_sec ?? 7);
       const cdHint = document.createElement("div");
       cdHint.className = "pkg-cell-hint";
-      cdHint.textContent = `${pkg.countdown_per_shot_sec ?? 7} giây / tấm`;
+      cdHint.textContent = `${pkg.countdown_per_shot_sec ?? 7}s / tấm`;
       cdInp.addEventListener("input", () => {
-        cdHint.textContent = `${Math.max(0, Number(cdInp.value) || 0)} giây / tấm`;
+        cdHint.textContent = `${Math.max(0, Number(cdInp.value) || 0)}s / tấm`;
       });
       tdCd.append(cdInp, cdHint);
 
-      // Col 6: Save button
+      // Col 6: Active Switch
+      const tdActive = document.createElement("td");
+      tdActive.setAttribute("data-label", "Hiển thị");
+      const activeLabel = document.createElement("label");
+      activeLabel.className = "pkg-active-toggle";
+      const activeChk = document.createElement("input");
+      activeChk.type = "checkbox";
+      activeChk.className = "switch-input";
+      activeChk.checked = Boolean(pkg.is_active);
+      const activeTxt = document.createElement("span");
+      activeTxt.textContent = pkg.is_active ? "Hiện" : "Ẩn";
+      activeChk.addEventListener("change", async () => {
+        activeTxt.textContent = activeChk.checked ? "Hiện" : "Ẩn";
+        tr.classList.toggle("pkg-row-hidden", !activeChk.checked);
+        try {
+          const res = await fetch(`/api/admin/packages/${encodeURIComponent(pkg.id)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_active: activeChk.checked }),
+          });
+          if (handleAdminAuthError(res.status)) return;
+          if (!res.ok) throw new Error("Không thể đổi trạng thái");
+          showToast(activeChk.checked ? `👁️ Đã hiện "${pkg.name}"` : `🙈 Đã ẩn "${pkg.name}"`);
+          await fetchPackages();
+        } catch (err) {
+          showToast("❌ " + err.message);
+          await fetchPackages();
+        }
+      });
+      activeLabel.append(activeChk, activeTxt);
+      tdActive.appendChild(activeLabel);
+
+      // Col 7: Save & Delete buttons
       const tdAct = document.createElement("td");
       tdAct.setAttribute("data-label", "Thao tác");
+      const actWrap = document.createElement("div");
+      actWrap.className = "pkg-actions-cell";
+
       const saveBtn = document.createElement("button");
       saveBtn.className = "btn btn-primary btn-sm";
       saveBtn.type = "button";
-      saveBtn.textContent = "💾 Lưu";
+      saveBtn.textContent = "💾 Lưu thay đổi";
       saveBtn.addEventListener("click", async () => {
         saveBtn.disabled = true;
         saveBtn.textContent = "⏳...";
@@ -1554,24 +1636,301 @@
               shot_count: Math.max(1, Number(shotsInp.value) || 1),
               shoot_duration_sec: Math.max(15, Number(durInp.value) || 60),
               countdown_per_shot_sec: Math.max(0, Number(cdInp.value) || 0),
+              is_active: activeChk.checked,
             }),
           });
           if (handleAdminAuthError(res.status)) return;
           const data = await res.json();
           if (!res.ok) throw new Error(data.detail || "Không thể lưu gói");
-          showToast(`✅ Đã cập nhật "${data.package.name}"!`);
+          showToast(`✅ Đã cập nhật giá thành công ("${data.package.name}")!`);
           await fetchPackages();
         } catch (err) {
           showToast("❌ " + err.message);
         } finally {
           saveBtn.disabled = false;
-          saveBtn.textContent = "💾 Lưu";
+          saveBtn.textContent = "💾 Lưu thay đổi";
         }
       });
-      tdAct.appendChild(saveBtn);
 
-      tr.append(tdName, tdPrice, tdShots, tdDur, tdCd, tdAct);
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.type = "button";
+      delBtn.textContent = "🗑️ Xóa";
+      delBtn.addEventListener("click", async () => {
+        if (!confirm(`Xóa vĩnh viễn gói chụp "${pkg.name}"?`)) return;
+        try {
+          const res = await fetch(`/api/admin/packages/${encodeURIComponent(pkg.id)}`, { method: "DELETE" });
+          if (handleAdminAuthError(res.status)) return;
+          if (!res.ok) throw new Error("Xóa thất bại");
+          showToast(`🗑️ Đã xóa gói "${pkg.name}"`);
+          await fetchPackages();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        }
+      });
+
+      actWrap.append(saveBtn, delBtn);
+      tdAct.appendChild(actWrap);
+
+      tr.append(tdName, tdPrice, tdShots, tdDur, tdCd, tdActive, tdAct);
       adminPackagesTableBody.appendChild(tr);
+    });
+  }
+
+  function renderAdminPrintPackages() {
+    if (!adminPrintPackagesTableBody) return;
+    const activeCnt = state.printPackages.filter((p) => p.is_active).length;
+    if (adminPrintPackagesCount) {
+      adminPrintPackagesCount.textContent = `${activeCnt}/${state.printPackages.length} gói in đang bật`;
+    }
+    adminPrintPackagesTableBody.replaceChildren();
+    if (!state.printPackages.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.style.textAlign = "center";
+      td.style.padding = "20px";
+      td.textContent = 'Chưa có gói in nào. Bấm "+ Thêm gói in mới" hoặc "Khôi phục mặc định".';
+      tr.appendChild(td);
+      adminPrintPackagesTableBody.appendChild(tr);
+      return;
+    }
+
+    state.printPackages.forEach((pp) => {
+      const tr = document.createElement("tr");
+      if (!pp.is_active) tr.classList.add("pkg-row-hidden");
+
+      // Col 1: Name + Description
+      const tdName = document.createElement("td");
+      tdName.setAttribute("data-label", "Tên gói in & Mô tả");
+      const nameInp = document.createElement("input");
+      nameInp.className = "form-input pkg-inp-name";
+      nameInp.type = "text";
+      nameInp.value = pp.name || "";
+      const descInp = document.createElement("input");
+      descInp.className = "form-input pkg-inp-desc";
+      descInp.type = "text";
+      descInp.value = pp.description || "";
+      descInp.placeholder = "Mô tả ngắn...";
+      tdName.append(nameInp, descInp);
+
+      // Col 2: Price
+      const tdPrice = document.createElement("td");
+      tdPrice.setAttribute("data-label", "Giá tiền (VNĐ)");
+      const priceInp = document.createElement("input");
+      priceInp.className = "form-input pkg-inp-num";
+      priceInp.type = "number";
+      priceInp.min = "0";
+      priceInp.step = "1000";
+      priceInp.value = String(pp.price || 0);
+      const priceHint = document.createElement("div");
+      priceHint.className = "pkg-cell-hint";
+      priceHint.textContent = state.pricingEnabled
+        ? `${Number(pp.price || 0).toLocaleString("vi-VN")}đ`
+        : `FREE (Gốc: ${Number(pp.price || 0).toLocaleString("vi-VN")}đ)`;
+      priceInp.addEventListener("input", () => {
+        const v = Math.max(0, Number(priceInp.value) || 0);
+        priceHint.textContent = state.pricingEnabled
+          ? `${v.toLocaleString("vi-VN")}đ`
+          : `FREE (Gốc: ${v.toLocaleString("vi-VN")}đ)`;
+      });
+      tdPrice.append(priceInp, priceHint);
+
+      // Col 3: Copies
+      const tdCopies = document.createElement("td");
+      tdCopies.setAttribute("data-label", "Số bản in");
+      const copiesInp = document.createElement("input");
+      copiesInp.className = "form-input pkg-inp-num";
+      copiesInp.type = "number";
+      copiesInp.min = "1";
+      copiesInp.max = "20";
+      copiesInp.value = String(pp.copies || 1);
+      const copiesHint = document.createElement("div");
+      copiesHint.className = "pkg-cell-hint";
+      copiesHint.textContent = `${pp.copies || 1} bản in`;
+      copiesInp.addEventListener("input", () => {
+        copiesHint.textContent = `${Math.max(1, Number(copiesInp.value) || 1)} bản in`;
+      });
+      tdCopies.append(copiesInp, copiesHint);
+
+      // Col 4: Active Switch
+      const tdActive = document.createElement("td");
+      tdActive.setAttribute("data-label", "Hiển thị");
+      const activeLabel = document.createElement("label");
+      activeLabel.className = "pkg-active-toggle";
+      const activeChk = document.createElement("input");
+      activeChk.type = "checkbox";
+      activeChk.className = "switch-input";
+      activeChk.checked = Boolean(pp.is_active);
+      const activeTxt = document.createElement("span");
+      activeTxt.textContent = pp.is_active ? "Hiện" : "Ẩn";
+      activeChk.addEventListener("change", async () => {
+        activeTxt.textContent = activeChk.checked ? "Hiện" : "Ẩn";
+        tr.classList.toggle("pkg-row-hidden", !activeChk.checked);
+        try {
+          const res = await fetch(`/api/admin/print-packages/${encodeURIComponent(pp.id)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_active: activeChk.checked }),
+          });
+          if (handleAdminAuthError(res.status)) return;
+          if (!res.ok) throw new Error("Không thể đổi trạng thái");
+          showToast(activeChk.checked ? `👁️ Đã hiện "${pp.name}"` : `🙈 Đã ẩn "${pp.name}"`);
+          await fetchPackages();
+        } catch (err) {
+          showToast("❌ " + err.message);
+          await fetchPackages();
+        }
+      });
+      activeLabel.append(activeChk, activeTxt);
+      tdActive.appendChild(activeLabel);
+
+      // Col 5: Save & Delete
+      const tdAct = document.createElement("td");
+      tdAct.setAttribute("data-label", "Thao tác");
+      const actWrap = document.createElement("div");
+      actWrap.className = "pkg-actions-cell";
+
+      const saveBtn = document.createElement("button");
+      saveBtn.className = "btn btn-primary btn-sm";
+      saveBtn.type = "button";
+      saveBtn.textContent = "💾 Lưu thay đổi";
+      saveBtn.addEventListener("click", async () => {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "⏳...";
+        try {
+          const res = await fetch(`/api/admin/print-packages/${encodeURIComponent(pp.id)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: nameInp.value.trim(),
+              description: descInp.value.trim(),
+              copies: Math.max(1, Number(copiesInp.value) || 1),
+              price: Math.max(0, Number(priceInp.value) || 0),
+              is_active: activeChk.checked,
+            }),
+          });
+          if (handleAdminAuthError(res.status)) return;
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "Không thể lưu gói in");
+          showToast(`✅ Đã cập nhật giá thành công ("${data.print_package.name}")!`);
+          await fetchPackages();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "💾 Lưu thay đổi";
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.type = "button";
+      delBtn.textContent = "🗑️ Xóa";
+      delBtn.addEventListener("click", async () => {
+        if (!confirm(`Xóa vĩnh viễn gói in "${pp.name}"?`)) return;
+        try {
+          const res = await fetch(`/api/admin/print-packages/${encodeURIComponent(pp.id)}`, { method: "DELETE" });
+          if (handleAdminAuthError(res.status)) return;
+          if (!res.ok) throw new Error("Xóa thất bại");
+          showToast(`🗑️ Đã xóa gói in "${pp.name}"`);
+          await fetchPackages();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        }
+      });
+
+      actWrap.append(saveBtn, delBtn);
+      tdAct.appendChild(actWrap);
+
+      tr.append(tdName, tdPrice, tdCopies, tdActive, tdAct);
+      adminPrintPackagesTableBody.appendChild(tr);
+    });
+  }
+
+  // Add New Shoot Package Form handlers
+  if (btnToggleAddPackageForm && formAddShootPackage) {
+    btnToggleAddPackageForm.addEventListener("click", () => {
+      formAddShootPackage.classList.toggle("hidden");
+    });
+  }
+  if (btnCancelAddShootPackage && formAddShootPackage) {
+    btnCancelAddShootPackage.addEventListener("click", () => {
+      formAddShootPackage.classList.add("hidden");
+    });
+  }
+  if (formAddShootPackage) {
+    formAddShootPackage.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      btnSubmitAddShootPackage.disabled = true;
+      try {
+        const res = await fetch("/api/admin/packages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: newPkgName.value.trim(),
+            price: Math.max(0, Number(newPkgPrice.value) || 0),
+            shot_count: Math.max(1, Number(newPkgShots.value) || 4),
+            shoot_duration_sec: Math.max(15, Number(newPkgDuration.value) || 90),
+            countdown_per_shot_sec: Math.max(0, Number(newPkgCountdown.value) || 7),
+            description: newPkgDesc.value.trim(),
+            is_active: true,
+          }),
+        });
+        if (handleAdminAuthError(res.status)) return;
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Không thể tạo gói chụp");
+        formAddShootPackage.reset();
+        formAddShootPackage.classList.add("hidden");
+        showToast(`✅ Đã thêm gói chụp "${data.package.name}"!`);
+        await fetchPackages();
+      } catch (err) {
+        showToast("❌ " + err.message);
+      } finally {
+        btnSubmitAddShootPackage.disabled = false;
+      }
+    });
+  }
+
+  // Add New Print Package Form handlers
+  if (btnToggleAddPrintPackageForm && formAddPrintPackage) {
+    btnToggleAddPrintPackageForm.addEventListener("click", () => {
+      formAddPrintPackage.classList.toggle("hidden");
+    });
+  }
+  if (btnCancelAddPrintPackage && formAddPrintPackage) {
+    btnCancelAddPrintPackage.addEventListener("click", () => {
+      formAddPrintPackage.classList.add("hidden");
+    });
+  }
+  if (formAddPrintPackage) {
+    formAddPrintPackage.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      btnSubmitAddPrintPackage.disabled = true;
+      try {
+        const res = await fetch("/api/admin/print-packages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: newPrintName.value.trim(),
+            copies: Math.max(1, Number(newPrintCopies.value) || 1),
+            price: Math.max(0, Number(newPrintPrice.value) || 0),
+            description: newPrintDesc.value.trim(),
+            is_active: true,
+          }),
+        });
+        if (handleAdminAuthError(res.status)) return;
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Không thể tạo gói in");
+        formAddPrintPackage.reset();
+        formAddPrintPackage.classList.add("hidden");
+        showToast(`✅ Đã thêm gói in "${data.print_package.name}"!`);
+        await fetchPackages();
+      } catch (err) {
+        showToast("❌ " + err.message);
+      } finally {
+        btnSubmitAddPrintPackage.disabled = false;
+      }
     });
   }
 
@@ -1590,6 +1949,24 @@
       btnResetDefaultPackages.disabled = false;
     }
   });
+
+  if (btnResetDefaultPrintPackages) {
+    btnResetDefaultPrintPackages.addEventListener("click", async () => {
+      if (!confirm("Khôi phục 3 gói in ảnh cứng về giá mặc định (10k / 15k / 25k)?")) return;
+      btnResetDefaultPrintPackages.disabled = true;
+      try {
+        const res = await fetch("/api/admin/print-packages/reset-defaults", { method: "POST" });
+        if (handleAdminAuthError(res.status)) return;
+        if (!res.ok) throw new Error("Không thể khôi phục");
+        await fetchPackages();
+        showToast("↺ Đã khôi phục 3 gói in mặc định!");
+      } catch (err) {
+        showToast("❌ " + err.message);
+      } finally {
+        btnResetDefaultPrintPackages.disabled = false;
+      }
+    });
+  }
 
   // ---------- Mall Booth Sessions (Create New + Cash Confirm) & Batch Print Queue ----------
   const BOOTH_STATUS_LABELS = {
@@ -2036,7 +2413,7 @@
         const msg = JSON.parse(event.data);
         if (msg.type === "sessions_updated") fetchSessions();
         if (msg.type === "frames_updated") fetchFrames();
-        if (msg.type === "packages_updated" || msg.type === "settings_updated") fetchPackages();
+        if (msg.type === "packages_updated" || msg.type === "print_packages_updated" || msg.type === "settings_updated") fetchPackages();
         if (msg.type === "tether_updated") fetchTetherStatus();
         if (msg.type === "booth_sessions_updated" || msg.type === "order_paid") fetchBoothSessions();
         if (msg.type === "print_queue_updated") fetchPrintQueue();

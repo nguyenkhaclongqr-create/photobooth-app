@@ -80,7 +80,9 @@
     frames: [],
     selectedCategory: "all",
     packages: [],
+    printPackages: [],
     selectedPackageId: null,
+    selectedPrintPackageId: "", // "" = no hardcopy print (soft copy only)
     unlockedPackageIds: new Set(),
     pkgTimeLeftSec: 90,
     pkgTimerRunning: false,
@@ -156,6 +158,11 @@
   const stepIntake = document.getElementById("stepIntake");
   const activePackagePill = document.getElementById("activePackagePill");
   const packageGrid = document.getElementById("packageGrid");
+  const activePrintPackagePill = document.getElementById("activePrintPackagePill");
+  const printPackageGrid = document.getElementById("printPackageGrid");
+  const packageCheckoutBreakdown = document.getElementById("packageCheckoutBreakdown");
+  const packageCheckoutTotal = document.getElementById("packageCheckoutTotal");
+  const btnConfirmPackageAndPay = document.getElementById("btnConfirmPackageAndPay");
   const packageSessionTimerBar = document.getElementById("packageSessionTimerBar");
   const pkgTimerName = document.getElementById("pkgTimerName");
   const pkgShotsProgress = document.getElementById("pkgShotsProgress");
@@ -437,7 +444,14 @@
     loginGate.classList.add("hidden");
     appShell.classList.remove("hidden");
 
-    await Promise.all([fetchModes(), fetchPackages(), fetchFrames(), fetchSessions(false), fetchAlbum()]);
+    await Promise.all([
+      fetchModes(),
+      fetchPackages(),
+      fetchPrintPackages(),
+      fetchFrames(),
+      fetchSessions(false),
+      fetchAlbum(),
+    ]);
     await initBoothSession(false);
     if (!sseConnected) {
       sseConnected = true;
@@ -570,6 +584,8 @@
       state.unlockedFrameIds = new Set(data.unlocked_frame_ids || []);
       state.unlockedPackageIds = new Set(data.unlocked_package_ids || []);
       renderPackages();
+      renderPrintPackages();
+      updatePackageCheckoutBar();
       renderFrames();
       updateExportButton();
       renderPreview();
@@ -588,6 +604,63 @@
 
   function getSelectedPackage() {
     return state.packages.find((p) => p.id === state.selectedPackageId) || state.packages[0] || null;
+  }
+
+  function getSelectedPrintPackage() {
+    if (!state.selectedPrintPackageId) return null;
+    return state.printPackages.find((p) => p.id === state.selectedPrintPackageId) || null;
+  }
+
+  function getPrintPackageEffectivePrice(pp) {
+    if (!pp || !state.pricingEnabled) return 0;
+    if (pp.effective_price !== undefined) return Math.max(0, Number(pp.effective_price || 0));
+    return Math.max(0, Number(pp.price || 0));
+  }
+
+  function updatePackageCheckoutBar() {
+    const pkg = getSelectedPackage();
+    const pp = getSelectedPrintPackage();
+    const shootEff = getPackageEffectivePrice(pkg);
+    const printEff = getPrintPackageEffectivePrice(pp);
+    const total = shootEff + printEff;
+
+    if (activePrintPackagePill) {
+      if (!pp) {
+        activePrintPackagePill.textContent = "Không in (0đ)";
+      } else if (!state.pricingEnabled || printEff <= 0) {
+        activePrintPackagePill.textContent = `${pp.name} • FREE`;
+      } else {
+        activePrintPackagePill.textContent = `${pp.name} • +${printEff.toLocaleString("vi-VN")}đ`;
+      }
+    }
+
+    if (packageCheckoutBreakdown && pkg) {
+      const shootTxt = !state.pricingEnabled || shootEff <= 0
+        ? `${pkg.name}: FREE`
+        : `${pkg.name}: ${shootEff.toLocaleString("vi-VN")}đ`;
+      if (pp) {
+        const printTxt = !state.pricingEnabled || printEff <= 0
+          ? `${pp.name}: FREE`
+          : `${pp.name}: ${printEff.toLocaleString("vi-VN")}đ`;
+        packageCheckoutBreakdown.textContent = `${shootTxt}  +  ${printTxt}`;
+      } else {
+        packageCheckoutBreakdown.textContent = `${shootTxt}  (Chỉ lấy file mềm + QR)`;
+      }
+    }
+
+    if (packageCheckoutTotal) {
+      packageCheckoutTotal.textContent = !state.pricingEnabled || total <= 0
+        ? "Tổng cộng: FREE (0đ)"
+        : `Tổng cộng: ${total.toLocaleString("vi-VN")}đ`;
+    }
+
+    if (btnConfirmPackageAndPay) {
+      if (!state.pricingEnabled || total <= 0) {
+        btnConfirmPackageAndPay.textContent = "🚀 Xác nhận gói & Chụp ngay →";
+      } else {
+        btnConfirmPackageAndPay.textContent = `💳 Thanh toán ${total.toLocaleString("vi-VN")}đ & Bắt đầu chụp →`;
+      }
+    }
   }
 
   function getPackageEffectivePrice(pkg) {
@@ -665,6 +738,7 @@
 
     updatePackageTimerUI();
     renderPackages();
+    updatePackageCheckoutBar();
     if (notify) {
       showToast(`📦 Đã chọn ${pkg.name} — Tổng giờ ${formatMMSS(pkg.shoot_duration_sec)}, đếm ngược ${perShot}s/tấm!`);
     }
@@ -719,9 +793,98 @@
         updatePackageTimerUI();
         renderPackages();
       }
+      updatePackageCheckoutBar();
     } catch (e) {
       console.error(e);
     }
+  }
+
+  async function fetchPrintPackages() {
+    try {
+      const res = await fetch("/api/print-packages");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.printPackages = data.print_packages || [];
+      if (data.pricing_enabled !== undefined) {
+        state.pricingEnabled = Boolean(data.pricing_enabled);
+      }
+      if (
+        state.selectedPrintPackageId &&
+        !state.printPackages.some((p) => p.id === state.selectedPrintPackageId)
+      ) {
+        state.selectedPrintPackageId = "";
+      }
+      renderPrintPackages();
+      updatePackageCheckoutBar();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderPrintPackages() {
+    if (!printPackageGrid) return;
+    printPackageGrid.replaceChildren();
+
+    // Option 0: No printing (Soft copy + QR only)
+    const noneCard = document.createElement("button");
+    noneCard.type = "button";
+    noneCard.className = "print-pkg-card" + (!state.selectedPrintPackageId ? " active" : "");
+    const noneTop = document.createElement("div");
+    noneTop.className = "package-card-top";
+    const noneTitle = document.createElement("div");
+    noneTitle.className = "package-card-title";
+    noneTitle.textContent = "📱 Chỉ lấy File mềm";
+    const noneBadge = document.createElement("span");
+    noneBadge.className = "frame-price-badge unlocked";
+    noneBadge.textContent = "0đ";
+    noneTop.append(noneTitle, noneBadge);
+    const noneDesc = document.createElement("div");
+    noneDesc.className = "package-card-desc";
+    noneDesc.textContent = "Tải ảnh 300 DPI + Video QR, có thể đặt in sau";
+    noneCard.append(noneTop, noneDesc);
+    noneCard.addEventListener("click", () => {
+      if (state.captureEnded) return;
+      state.selectedPrintPackageId = "";
+      renderPrintPackages();
+      updatePackageCheckoutBar();
+    });
+    printPackageGrid.appendChild(noneCard);
+
+    state.printPackages.forEach((pp) => {
+      const isSelected = state.selectedPrintPackageId === pp.id;
+      const eff = getPrintPackageEffectivePrice(pp);
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "print-pkg-card" + (isSelected ? " active" : "");
+
+      const topRow = document.createElement("div");
+      topRow.className = "package-card-top";
+      const title = document.createElement("div");
+      title.className = "package-card-title";
+      title.textContent = `🖨️ ${pp.name}`;
+      const badge = document.createElement("span");
+      if (!state.pricingEnabled || eff <= 0) {
+        badge.className = "frame-price-badge unlocked";
+        badge.textContent = "✨ FREE";
+      } else {
+        badge.className = "frame-price-badge paid";
+        badge.textContent = `+${eff.toLocaleString("vi-VN")}đ`;
+      }
+      topRow.append(title, badge);
+
+      const desc = document.createElement("div");
+      desc.className = "package-card-desc";
+      desc.textContent = pp.description || `In ${pp.copies} bản ảnh 300 DPI`;
+
+      card.append(topRow, desc);
+      card.addEventListener("click", () => {
+        if (state.captureEnded) return;
+        state.selectedPrintPackageId = pp.id;
+        renderPrintPackages();
+        updatePackageCheckoutBar();
+      });
+      printPackageGrid.appendChild(card);
+    });
   }
 
   function renderPackages() {
@@ -782,17 +945,35 @@
           showToast("🔒 Phiên chụp đã kết thúc, không thể đổi gói chụp.");
           return;
         }
-        handleSelectPackageStep(pkg);
+        applySelectedPackage(pkg, false);
+        updatePackageCheckoutBar();
       });
 
       packageGrid.appendChild(card);
     });
   }
 
+  if (btnConfirmPackageAndPay) {
+    btnConfirmPackageAndPay.addEventListener("click", () => {
+      if (state.captureEnded) {
+        showToast("🔒 Phiên chụp đã kết thúc.");
+        return;
+      }
+      const pkg = getSelectedPackage();
+      if (!pkg) {
+        showToast("⚠️ Vui lòng chọn một gói chụp trước.");
+        return;
+      }
+      handleSelectPackageStep(pkg);
+    });
+  }
+
   async function handleSelectPackageStep(pkg) {
+    const pp = getSelectedPrintPackage();
+    const printPkgId = pp ? pp.id : null;
     if (!state.boothToken) {
-      if (isPackageLocked(pkg)) {
-        openVietqrForPackage(pkg);
+      if (isPackageLocked(pkg) || (pp && getPrintPackageEffectivePrice(pp) > 0)) {
+        openVietqrForPackage(pkg, printPkgId);
       } else {
         applySelectedPackage(pkg, true);
       }
@@ -803,7 +984,10 @@
       const res = await fetch(`/api/sessions/${encodeURIComponent(state.boothToken)}/select-package`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ package_id: pkg.id }),
+        body: JSON.stringify({
+          package_id: pkg.id,
+          print_package_id: printPkgId,
+        }),
       });
       if (handleAuthFailure(res.status)) return;
       const data = await res.json();
@@ -823,17 +1007,17 @@
       }
 
       syncBoothStepperUI();
-      openVietqrModalForSessionPackage(pkg, data.order, data.payment);
+      openVietqrModalForSessionPackage(pkg, data.order, data.payment, data.item_label || pkg.name);
     } catch (err) {
       showToast("❌ " + err.message);
     }
   }
 
-  function openVietqrModalForSessionPackage(pkg, ord, pay) {
+  function openVietqrModalForSessionPackage(pkg, ord, pay, itemLabel = "") {
     state.pendingOrder = { order_code: ord.order_code, package_id: pkg.id, booth_token: state.boothToken };
 
     vietqrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
-    vietqrFrameName.textContent = pkg.name;
+    vietqrFrameName.textContent = itemLabel || pkg.name;
     vietqrAmount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
     vietqrBankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
     vietqrAccountName.textContent = pay.account_name || "-";
@@ -2899,11 +3083,13 @@
         else if (msg.type === "frames_updated") {
           imageCache.clear();
           fetchFrames();
-        } else if (msg.type === "packages_updated") {
+        } else if (msg.type === "packages_updated" || msg.type === "print_packages_updated") {
           fetchPackages();
+          fetchPrintPackages();
         } else if (msg.type === "settings_updated" || msg.type === "order_paid") {
           fetchModes();
           fetchPackages();
+          fetchPrintPackages();
           if (state.pendingOrder && state.pendingOrder.booth_token) {
             const matchedPkg = state.packages.find((p) => p.id === state.pendingOrder.package_id);
             if (matchedPkg) checkPendingSessionPayment(matchedPkg);
