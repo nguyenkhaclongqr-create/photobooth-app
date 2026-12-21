@@ -139,6 +139,27 @@ class Order(Base):
     paid_at = Column(DateTime, nullable=True)
 
 
+class ExportRecord(Base):
+    __tablename__ = "exports"
+
+    id = Column(String(64), primary_key=True)
+    filename = Column(String(255), nullable=False)
+    image_url = Column(String(1000), nullable=True)
+    cloudinary_public_id = Column(String(255), nullable=True)
+    gif_filename = Column(String(255), nullable=True)
+    gif_url = Column(String(1000), nullable=True)
+    mp4_filename = Column(String(255), nullable=True)
+    mp4_url = Column(String(1000), nullable=True)
+    frame_id = Column(String(64), nullable=True)
+    frame_name = Column(String(160), nullable=False, default="")
+    session_id = Column(String(128), nullable=False, default="")
+    user_id = Column(String(64), index=True, nullable=True)
+    user_email = Column(String(200), nullable=True)
+    user_name = Column(String(150), nullable=True)
+    footer_text = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
@@ -1083,3 +1104,113 @@ def list_user_unlocked_frame_ids(user_id: str) -> List[str]:
             if (now - pt).total_seconds() <= 86400:
                 unlocked.add(r.frame_id)
         return sorted(unlocked)
+
+
+# ---------- Persistent Composed Exports (PostgreSQL / SQLite + Cloudinary URLs) ----------
+
+def _export_to_dict(e: ExportRecord) -> Dict[str, Any]:
+    return {
+        "id": e.id,
+        "filename": e.filename or "",
+        "image_url": e.image_url or "",
+        "cloudinary_public_id": e.cloudinary_public_id or "",
+        "gif_filename": e.gif_filename or "",
+        "gif_url": e.gif_url or "",
+        "mp4_filename": e.mp4_filename or "",
+        "mp4_url": e.mp4_url or "",
+        "frame_id": e.frame_id or "",
+        "frame_name": e.frame_name or "",
+        "session_id": e.session_id or "",
+        "user_id": e.user_id or "",
+        "user_email": (e.user_email or "").lower(),
+        "user_name": e.user_name or "",
+        "footer_text": e.footer_text or "",
+        "created_at": e.created_at.isoformat(timespec="seconds") if e.created_at else "",
+    }
+
+
+def save_db_export(
+    export_id: str,
+    filename: str,
+    frame_name: str,
+    session_id: str,
+    frame_id: str = "",
+    image_url: str = "",
+    cloudinary_public_id: str = "",
+    gif_filename: str = "",
+    gif_url: str = "",
+    mp4_filename: str = "",
+    mp4_url: str = "",
+    user_id: str = "",
+    user_email: str = "",
+    user_name: str = "",
+    footer_text: str = "",
+) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        row = ExportRecord(
+            id=export_id,
+            filename=filename,
+            image_url=image_url or None,
+            cloudinary_public_id=cloudinary_public_id or None,
+            gif_filename=gif_filename or None,
+            gif_url=gif_url or None,
+            mp4_filename=mp4_filename or None,
+            mp4_url=mp4_url or None,
+            frame_id=frame_id or None,
+            frame_name=frame_name or "",
+            session_id=session_id or "",
+            user_id=user_id or None,
+            user_email=(user_email or "").lower() or None,
+            user_name=user_name or None,
+            footer_text=(footer_text or "")[:200] or None,
+        )
+        db.merge(row)
+        db.commit()
+        saved = db.query(ExportRecord).filter(ExportRecord.id == export_id).first()
+        return _export_to_dict(saved) if saved else _export_to_dict(row)
+
+
+def get_db_export(export_id: str) -> Optional[Dict[str, Any]]:
+    eid = (export_id or "").strip()
+    if not eid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(ExportRecord).filter(ExportRecord.id == eid).first()
+        return _export_to_dict(row) if row else None
+
+
+def list_db_user_exports(user_id: str, user_email: str = "", google_id: str = "") -> List[Dict[str, Any]]:
+    uid = str(user_id or "").strip()
+    gid = str(google_id or "").strip()
+    if not uid and not gid:
+        return []
+    with SessionLocal() as db:
+        conds = []
+        if uid:
+            conds.append(ExportRecord.user_id == uid)
+        if gid:
+            conds.append(ExportRecord.user_id == gid)
+        rows = (
+            db.query(ExportRecord)
+            .filter(or_(*conds))
+            .order_by(ExportRecord.created_at.desc())
+            .limit(200)
+            .all()
+        )
+        return [_export_to_dict(r) for r in rows]
+
+
+def delete_db_export(export_id: str, user_id: str, user_email: str = "", google_id: str = "") -> Optional[Dict[str, Any]]:
+    uid = str(user_id or "").strip()
+    gid = str(google_id or "").strip()
+    with SessionLocal() as db:
+        row = db.query(ExportRecord).filter(ExportRecord.id == export_id).first()
+        if not row:
+            return None
+        rec_uid = str(row.user_id or "")
+        if not ((uid and rec_uid == uid) or (gid and rec_uid == gid)):
+            return None
+        snap = _export_to_dict(row)
+        db.delete(row)
+        db.commit()
+        return snap

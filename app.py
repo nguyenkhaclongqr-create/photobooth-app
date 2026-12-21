@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hmac
 import json
 import os
@@ -22,10 +23,13 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict
 from starlette.middleware.sessions import SessionMiddleware
 
+from services.chroma_key import process_uploaded_frame_image
 from services.cloudinary_storage import (
     MAX_FRAME_UPLOAD_BYTES,
     delete_frame_asset,
     is_cloudinary_configured,
+    upload_export_gif_to_cloudinary,
+    upload_export_image_to_cloudinary,
     upload_frame_png,
     upload_video_mp4_to_cloudinary,
 )
@@ -42,10 +46,12 @@ from services.database import (
     create_db_frame,
     create_payment_order,
     create_tether_session,
+    delete_db_export,
     delete_db_frame,
     get_active_tether_frame_id,
     get_active_tether_session_id,
     get_camera_tether_mode,
+    get_db_export,
     get_db_frame,
     get_env_watcher_api_key,
     get_free_watermark_enabled,
@@ -59,11 +65,13 @@ from services.database import (
     init_db,
     is_admin_env_configured,
     list_db_frames,
+    list_db_user_exports,
     list_tether_sessions,
     list_user_unlocked_frame_ids,
     mark_order_paid,
     register_local_user,
     rotate_tether_token,
+    save_db_export,
     seed_admin_from_env,
     set_active_tether_frame_id,
     set_camera_tether_mode,
@@ -1052,8 +1060,19 @@ async def api_tether_upload_photo(
                         dpi=300,
                         export_id=f"tether_{target_sid}",
                     )
-                    set_tether_session_composed(target_sid, composed_filename=out_path.name, composed_url=f"/exports/{out_path.name}")
-                    composed_url = f"/exports/{out_path.name}"
+                    final_composed_url = f"/exports/{out_path.name}"
+                    try:
+                        cloud_comp = upload_export_image_to_cloudinary(out_path.read_bytes(), f"tether_{target_sid}")
+                        if cloud_comp and cloud_comp.get("secure_url"):
+                            final_composed_url = cloud_comp["secure_url"]
+                    except Exception:
+                        pass
+                    set_tether_session_composed(
+                        target_sid,
+                        composed_filename=out_path.name,
+                        composed_url=final_composed_url,
+                    )
+                    composed_url = final_composed_url
                 except Exception:
                     pass
 
@@ -1129,27 +1148,42 @@ async def api_tether_upload_video(
 @app.get("/api/tether/album/{session_id}")
 async def api_public_tether_album(session_id: str):
     meta = get_tether_session(session_id)
-    if not meta:
-        raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh này.")
-    photos = _get_tether_session_photos(session_id)
-    video_url = _resolve_tether_video_url(meta)
-    composed_url = _resolve_tether_composed_url(meta)
-    return {
-        "ok": True,
-        "session_id": meta["id"],
-        "label": meta["label"],
-        "photo_limit": meta["photo_limit"],
-        "created_at": meta["created_at"],
-        "composed_url": composed_url,
-        "photos": [
-            {
-                "filename": p["filename"],
-                "url": p["url"],
-            }
-            for p in photos
-        ],
-        "video_url": video_url,
-    }
+    if meta:
+        photos = _get_tether_session_photos(session_id)
+        video_url = _resolve_tether_video_url(meta)
+        composed_url = _resolve_tether_composed_url(meta)
+        return {
+            "ok": True,
+            "session_id": meta["id"],
+            "label": meta["label"],
+            "photo_limit": meta["photo_limit"],
+            "created_at": meta["created_at"],
+            "composed_url": composed_url,
+            "photos": [
+                {
+                    "filename": p["filename"],
+                    "url": p["url"],
+                }
+                for p in photos
+            ],
+            "video_url": video_url,
+        }
+
+    # Fallback: allow /album/{export_id} to also display a finished online/studio composite export
+    exp = _resolve_export_record(session_id)
+    if exp:
+        return {
+            "ok": True,
+            "session_id": exp["id"],
+            "label": exp.get("frame_name") or "Ảnh Photobooth Studio",
+            "photo_limit": 1,
+            "created_at": exp.get("created_at", ""),
+            "composed_url": _resolve_export_image_url(exp),
+            "photos": [],
+            "video_url": _resolve_export_mp4_url(exp),
+        }
+
+    raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh này.")
 
 
 @app.get("/api/tether/album/{session_id}/photo/{filename}")
@@ -1474,24 +1508,58 @@ async def api_user_delete_photo(
 
 # ---------- Persistent Frames CRUD (PostgreSQL/SQLite + Cloudinary, Admin RBAC Protected) ----------
 
-async def _upload_frame_asset(upload: UploadFile) -> Dict[str, Any]:
+async def _upload_frame_asset(upload: UploadFile, remove_green: bool = True) -> Dict[str, Any]:
     content = await _read_upload_limited(upload, MAX_FRAME_UPLOAD_BYTES)
     try:
-        return upload_frame_png(content)
+        return upload_frame_png(content, remove_green=remove_green)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Không thể tải khung ảnh lên hệ thống lưu trữ: {exc}")
 
 
-def _parse_slots_json(slots_str: str) -> List[Dict[str, Any]]:
+def _parse_slots_json(slots_str: Optional[str], fallback_slots: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    raw = (slots_str or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list) and len(data) > 0:
+                return data
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Cấu hình ô ảnh không hợp lệ: {exc}")
+    if fallback_slots:
+        return fallback_slots
+    raise HTTPException(status_code=400, detail="Cấu hình ô ảnh không hợp lệ: Cần ít nhất 1 ô ảnh trên khung")
+
+
+@app.post("/api/frames/preview-process")
+async def api_preview_process_frame(
+    file: UploadFile = File(...),
+    remove_green: bool = Form(True),
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """
+    Admin-only instant preview processor:
+    Validates uploaded frame (PNG/JPG/WEBP), optionally runs Auto Chroma Key (#00FF00 -> transparent),
+    auto-detects photo window slots, and returns a transparent PNG data URI for immediate checkerboard preview.
+    """
+    content = await _read_upload_limited(file, MAX_FRAME_UPLOAD_BYTES)
     try:
-        data = json.loads(slots_str)
-        if not isinstance(data, list) or len(data) == 0:
-            raise ValueError("Cần ít nhất 1 ô ảnh trên khung")
-        return data
+        processed = process_uploaded_frame_image(content, remove_green=bool(remove_green))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"Cấu hình ô ảnh không hợp lệ: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Không thể xử lý xem trước khung ảnh: {exc}")
+
+    b64 = base64.b64encode(processed["png_bytes"]).decode("ascii")
+    return {
+        "ok": True,
+        "preview_data_url": f"data:image/png;base64,{b64}",
+        "width": processed["width"],
+        "height": processed["height"],
+        "chroma_applied": processed["chroma_applied"],
+        "detected_slots": processed["detected_slots"],
+    }
 
 
 @app.get("/api/frames")
@@ -1514,16 +1582,17 @@ async def api_list_frames():
 @app.post("/api/frames")
 async def api_create_frame(
     name: str = Form(...),
-    slots: str = Form(...),
+    slots: Optional[str] = Form(None),
     bg_color: str = Form("#ffffff"),
     price: int = Form(0),
     is_premium: Optional[bool] = Form(None),
     includes_video: bool = Form(False),
+    remove_green: bool = Form(True),
     file: UploadFile = File(...),
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    parsed_slots = _parse_slots_json(slots)
-    uploaded = await _upload_frame_asset(file)
+    uploaded = await _upload_frame_asset(file, remove_green=bool(remove_green))
+    parsed_slots = _parse_slots_json(slots, fallback_slots=uploaded.get("detected_slots"))
     record = create_db_frame(
         name=name,
         image_url=uploaded["image_url"],
@@ -1538,32 +1607,41 @@ async def api_create_frame(
         includes_video=bool(includes_video),
     )
     _broadcast_event("frames_updated")
-    return {"ok": True, "frame": record}
+    return {
+        "ok": True,
+        "frame": record,
+        "chroma_applied": uploaded.get("chroma_applied", False),
+        "detected_slots": uploaded.get("detected_slots", []),
+    }
 
 
 async def _handle_update_frame(
     frame_id: str,
     name: str,
-    slots: str,
+    slots: Optional[str],
     bg_color: str,
     file: Optional[UploadFile],
     price: Optional[int] = None,
     is_premium: Optional[bool] = None,
     includes_video: Optional[bool] = None,
+    remove_green: bool = True,
 ):
     existing = get_db_frame(frame_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
 
-    parsed_slots = _parse_slots_json(slots)
     new_url = None
     new_pub_id = None
     new_filename = None
+    chroma_applied = False
+    detected_slots: List[Dict[str, Any]] = []
     if file is not None and file.filename:
-        uploaded = await _upload_frame_asset(file)
+        uploaded = await _upload_frame_asset(file, remove_green=bool(remove_green))
         new_url = uploaded["image_url"]
         new_pub_id = uploaded["cloudinary_public_id"]
         new_filename = uploaded["filename"]
+        chroma_applied = bool(uploaded.get("chroma_applied", False))
+        detected_slots = uploaded.get("detected_slots", [])
         # Clean up replaced asset
         delete_frame_asset(
             cloudinary_public_id=existing.get("cloudinary_public_id"),
@@ -1571,6 +1649,7 @@ async def _handle_update_frame(
             is_default=existing.get("is_default", False),
         )
 
+    parsed_slots = _parse_slots_json(slots, fallback_slots=detected_slots or existing.get("slots"))
     updated = update_db_frame(
         frame_id=frame_id,
         name=name,
@@ -1584,37 +1663,48 @@ async def _handle_update_frame(
         includes_video=includes_video,
     )
     _broadcast_event("frames_updated")
-    return {"ok": True, "frame": updated}
+    return {
+        "ok": True,
+        "frame": updated,
+        "chroma_applied": chroma_applied,
+        "detected_slots": detected_slots,
+    }
 
 
 @app.put("/api/frames/{frame_id}")
 async def api_update_frame_put(
     frame_id: str,
     name: str = Form(...),
-    slots: str = Form(...),
+    slots: Optional[str] = Form(None),
     bg_color: str = Form("#ffffff"),
     price: Optional[int] = Form(None),
     is_premium: Optional[bool] = Form(None),
     includes_video: Optional[bool] = Form(None),
+    remove_green: bool = Form(True),
     file: Optional[UploadFile] = File(None),
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    return await _handle_update_frame(frame_id, name, slots, bg_color, file, price, is_premium, includes_video)
+    return await _handle_update_frame(
+        frame_id, name, slots, bg_color, file, price, is_premium, includes_video, remove_green=remove_green
+    )
 
 
 @app.patch("/api/frames/{frame_id}")
 async def api_update_frame_patch(
     frame_id: str,
     name: str = Form(...),
-    slots: str = Form(...),
+    slots: Optional[str] = Form(None),
     bg_color: str = Form("#ffffff"),
     price: Optional[int] = Form(None),
     is_premium: Optional[bool] = Form(None),
     includes_video: Optional[bool] = Form(None),
+    remove_green: bool = Form(True),
     file: Optional[UploadFile] = File(None),
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    return await _handle_update_frame(frame_id, name, slots, bg_color, file, price, is_premium, includes_video)
+    return await _handle_update_frame(
+        frame_id, name, slots, bg_color, file, price, is_premium, includes_video, remove_green=remove_green
+    )
 
 
 @app.delete("/api/frames/{frame_id}")
@@ -1782,26 +1872,67 @@ class ExportPayload(BaseModel):
     order_code: Optional[str] = None
 
 
+def _cloudinary_attachment_url(url: str) -> str:
+    if url and "/upload/" in url and "/upload/fl_attachment/" not in url:
+        return url.replace("/upload/", "/upload/fl_attachment/", 1)
+    return url
+
+
+def _resolve_export_record(export_id: str) -> Optional[Dict[str, Any]]:
+    rec = get_db_export(export_id)
+    if rec:
+        has_remote = bool((rec.get("image_url") or "").startswith(("http://", "https://")))
+        has_local = bool(rec.get("filename") and (EXPORTS_DIR / rec["filename"]).exists())
+        if has_remote or has_local:
+            return rec
+    return get_export(export_id)
+
+
+def _resolve_export_image_url(rec: Dict[str, Any]) -> str:
+    remote = (rec.get("image_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return remote
+    return f"/exports/{rec['filename']}"
+
+
+def _resolve_export_gif_url(rec: Dict[str, Any]) -> Optional[str]:
+    remote = (rec.get("gif_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return remote
+    gif_name = rec.get("gif_filename") or ""
+    if gif_name and (EXPORTS_DIR / gif_name).exists():
+        return f"/exports/{gif_name}"
+    return None
+
+
+def _resolve_export_mp4_url(rec: Dict[str, Any]) -> Optional[str]:
+    remote = (rec.get("mp4_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return remote
+    mp4_name = rec.get("mp4_filename") or ""
+    if mp4_name and (EXPORTS_DIR / mp4_name).exists():
+        return f"/exports/{mp4_name}"
+    return None
+
+
 def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, Any]:
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     eid = rec["id"]
     download_page_url = f"{base_url}/d/{eid}"
-    gif_name = rec.get("gif_filename") or ""
-    has_gif = bool(gif_name and (EXPORTS_DIR / gif_name).exists())
-    mp4_name = rec.get("mp4_filename") or ""
-    has_mp4 = bool(mp4_name and (EXPORTS_DIR / mp4_name).exists())
+    gif_url = _resolve_export_gif_url(rec)
+    mp4_url = _resolve_export_mp4_url(rec)
     return {
         "export_id": eid,
         "frame_name": rec.get("frame_name", ""),
         "footer_text": rec.get("footer_text", ""),
         "created_at": rec.get("created_at", ""),
-        "image_url": f"/exports/{rec['filename']}",
+        "image_url": _resolve_export_image_url(rec),
         "download_url": f"/api/exports/{eid}/download",
-        "gif_url": f"/exports/{gif_name}" if has_gif else None,
-        "gif_download_url": f"/api/exports/{eid}/gif" if has_gif else None,
-        "mp4_url": f"/api/exports/{eid}/mp4" if has_mp4 else None,
-        "mp4_download_url": f"/api/exports/{eid}/mp4" if has_mp4 else None,
+        "gif_url": gif_url,
+        "gif_download_url": f"/api/exports/{eid}/gif" if gif_url else None,
+        "mp4_url": mp4_url,
+        "mp4_download_url": f"/api/exports/{eid}/mp4" if mp4_url else None,
         "qr_url": download_page_url,
         "qr_data_uri": generate_qr_data_uri(download_page_url),
         "width": 1200,
@@ -1886,11 +2017,57 @@ async def api_export(
             photo_filter=payload.filter,
         )
 
-    rec = register_export(
+    # Upload finished composed image / GIF / MP4 to Cloudinary when configured
+    cloud_img_url = ""
+    cloud_img_pid = ""
+    try:
+        cloud_img = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id)
+        if cloud_img and cloud_img.get("secure_url"):
+            cloud_img_url = cloud_img["secure_url"]
+            cloud_img_pid = cloud_img.get("public_id", "")
+    except Exception:
+        pass
+
+    cloud_gif_url = ""
+    if gif_path and gif_path.exists():
+        try:
+            cloud_gif = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id)
+            if cloud_gif and cloud_gif.get("secure_url"):
+                cloud_gif_url = cloud_gif["secure_url"]
+        except Exception:
+            pass
+
+    cloud_mp4_url = ""
+    if mp4_path and mp4_path.exists():
+        try:
+            cloud_mp4 = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}")
+            if cloud_mp4 and cloud_mp4.get("secure_url"):
+                cloud_mp4_url = cloud_mp4["secure_url"]
+        except Exception:
+            pass
+
+    register_export(
         export_id=export_id,
         filename=output_path.name,
         gif_filename=gif_path.name if gif_path else None,
         mp4_filename=mp4_path.name if mp4_path else None,
+        frame_name=frame["name"],
+        session_id=payload.session_id,
+        user_id=user["id"],
+        user_email=user.get("email") or user.get("identifier", ""),
+        user_name=user.get("name", ""),
+        footer_text=payload.footer_text,
+    )
+    rec = save_db_export(
+        export_id=export_id,
+        filename=output_path.name,
+        image_url=cloud_img_url or f"/exports/{output_path.name}",
+        cloudinary_public_id=cloud_img_pid,
+        gif_filename=gif_path.name if gif_path else "",
+        gif_url=cloud_gif_url,
+        mp4_filename=mp4_path.name if mp4_path else "",
+        mp4_url=cloud_mp4_url,
+        frame_id=frame["id"],
         frame_name=frame["name"],
         session_id=payload.session_id,
         user_id=user["id"],
@@ -1909,15 +2086,27 @@ async def api_user_album(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    items = list_user_exports(
-        user["id"],
-        user.get("email") or user.get("identifier", ""),
-        user.get("google_id", ""),
-    )
+    uid = user["id"]
+    uemail = user.get("email") or user.get("identifier", "")
+    ugid = user.get("google_id", "")
+
+    seen = set()
+    merged: List[Dict[str, Any]] = []
+    for rec in list_db_user_exports(uid, uemail, ugid):
+        has_remote = bool((rec.get("image_url") or "").startswith(("http://", "https://")))
+        has_local = bool(rec.get("filename") and (EXPORTS_DIR / rec["filename"]).exists())
+        if (has_remote or has_local) and rec["id"] not in seen:
+            seen.add(rec["id"])
+            merged.append(rec)
+    for rec in list_user_exports(uid, uemail, ugid):
+        if rec["id"] not in seen:
+            seen.add(rec["id"])
+            merged.append(rec)
+    merged.sort(key=lambda x: x.get("created_at", ""), reverse=True)
     return {
         "ok": True,
-        "count": len(items),
-        "items": [_format_export_response(rec, request) for rec in items],
+        "count": len(merged),
+        "items": [_format_export_response(rec, request) for rec in merged],
     }
 
 
@@ -1926,14 +2115,15 @@ async def api_delete_album_item(
     export_id: str,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    ok = delete_user_export(
-        export_id,
-        user["id"],
-        user.get("email") or user.get("identifier", ""),
-        user.get("google_id", ""),
-    )
-    if not ok:
+    uid = user["id"]
+    uemail = user.get("email") or user.get("identifier", "")
+    ugid = user.get("google_id", "")
+    deleted_db = delete_db_export(export_id, uid, uemail, ugid)
+    deleted_json = delete_user_export(export_id, uid, uemail, ugid)
+    if not deleted_db and not deleted_json:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh trong Album của bạn")
+    if deleted_db and deleted_db.get("cloudinary_public_id"):
+        delete_frame_asset(cloudinary_public_id=deleted_db["cloudinary_public_id"])
     return {"ok": True}
 
 
@@ -1941,68 +2131,84 @@ async def api_delete_album_item(
 
 @app.get("/api/exports/{export_id}")
 async def api_get_export(export_id: str):
-    rec = get_export(export_id)
+    rec = _resolve_export_record(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Ảnh không tồn tại hoặc đã hết hạn")
-    gif_name = rec.get("gif_filename") or ""
-    has_gif = bool(gif_name and (EXPORTS_DIR / gif_name).exists())
+    gif_url = _resolve_export_gif_url(rec)
+    mp4_url = _resolve_export_mp4_url(rec)
     return {
         "ok": True,
         "export_id": rec["id"],
         "frame_name": rec["frame_name"],
         "footer_text": rec.get("footer_text", ""),
         "created_at": rec["created_at"],
-        "image_url": f"/exports/{rec['filename']}",
+        "image_url": _resolve_export_image_url(rec),
         "download_url": f"/api/exports/{rec['id']}/download",
-        "gif_url": f"/exports/{gif_name}" if has_gif else None,
-        "gif_download_url": f"/api/exports/{rec['id']}/gif" if has_gif else None,
+        "gif_url": gif_url,
+        "gif_download_url": f"/api/exports/{rec['id']}/gif" if gif_url else None,
+        "mp4_url": mp4_url,
+        "mp4_download_url": f"/api/exports/{rec['id']}/mp4" if mp4_url else None,
     }
 
 
 @app.get("/api/exports/{export_id}/download")
 async def api_download_export(export_id: str):
-    rec = get_export(export_id)
+    rec = _resolve_export_record(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
-    file_path = EXPORTS_DIR / rec["filename"]
-    return FileResponse(
-        file_path,
-        media_type="image/jpeg",
-        filename=f"Photobooth_{export_id}.jpg",
-        headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}.jpg"'},
-    )
+    fname = rec.get("filename") or ""
+    file_path = EXPORTS_DIR / fname if fname else None
+    if file_path and file_path.exists():
+        return FileResponse(
+            file_path,
+            media_type="image/jpeg",
+            filename=f"Photobooth_{export_id}.jpg",
+            headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}.jpg"'},
+        )
+    remote = (rec.get("image_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+    raise HTTPException(status_code=404, detail="Không tìm thấy file ảnh thành phẩm")
 
 
 @app.get("/api/exports/{export_id}/gif")
 async def api_download_export_gif(export_id: str):
-    rec = get_export(export_id)
-    if not rec or not rec.get("gif_filename"):
+    rec = _resolve_export_record(export_id)
+    if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy file Boomerang GIF")
-    gif_path = EXPORTS_DIR / rec["gif_filename"]
-    if not gif_path.exists():
-        raise HTTPException(status_code=404, detail="File Boomerang GIF không tồn tại")
-    return FileResponse(
-        gif_path,
-        media_type="image/gif",
-        filename=f"Photobooth_Boomerang_{export_id}.gif",
-        headers={"Content-Disposition": f'attachment; filename="Photobooth_Boomerang_{export_id}.gif"'},
-    )
+    gif_name = rec.get("gif_filename") or ""
+    gif_path = EXPORTS_DIR / gif_name if gif_name else None
+    if gif_path and gif_path.exists():
+        return FileResponse(
+            gif_path,
+            media_type="image/gif",
+            filename=f"Photobooth_Boomerang_{export_id}.gif",
+            headers={"Content-Disposition": f'attachment; filename="Photobooth_Boomerang_{export_id}.gif"'},
+        )
+    remote = (rec.get("gif_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+    raise HTTPException(status_code=404, detail="File Boomerang GIF không tồn tại")
 
 
 @app.get("/api/exports/{export_id}/mp4")
 async def api_download_export_mp4(export_id: str):
-    rec = get_export(export_id)
-    if not rec or not rec.get("mp4_filename"):
+    rec = _resolve_export_record(export_id)
+    if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy file Video MP4")
-    mp4_path = EXPORTS_DIR / rec["mp4_filename"]
-    if not mp4_path.exists():
-        raise HTTPException(status_code=404, detail="File Video MP4 không tồn tại")
-    return FileResponse(
-        mp4_path,
-        media_type="video/mp4",
-        filename=f"Photobooth_CapCut_{export_id}.mp4",
-        headers={"Content-Disposition": f'attachment; filename="Photobooth_CapCut_{export_id}.mp4"'},
-    )
+    mp4_name = rec.get("mp4_filename") or ""
+    mp4_path = EXPORTS_DIR / mp4_name if mp4_name else None
+    if mp4_path and mp4_path.exists():
+        return FileResponse(
+            mp4_path,
+            media_type="video/mp4",
+            filename=f"Photobooth_CapCut_{export_id}.mp4",
+            headers={"Content-Disposition": f'attachment; filename="Photobooth_CapCut_{export_id}.mp4"'},
+        )
+    remote = (rec.get("mp4_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+    raise HTTPException(status_code=404, detail="File Video MP4 không tồn tại")
 
 
 if __name__ == "__main__":

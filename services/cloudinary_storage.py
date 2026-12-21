@@ -7,12 +7,9 @@ import cloudinary
 import cloudinary.uploader
 from PIL import Image
 
+from .chroma_key import MAX_FRAME_UPLOAD_BYTES, process_uploaded_frame_image
 from .storage import FRAMES_DIR
 
-# Defensive limits against oversized uploads & decompression bombs
-MAX_FRAME_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB max for a PNG frame
-MAX_FRAME_DIMENSION = 5000
-MIN_FRAME_DIMENSION = 100
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
 
@@ -39,54 +36,16 @@ def _configure_cloudinary() -> None:
         )
 
 
-def upload_frame_png(raw_bytes: bytes) -> Dict[str, Any]:
+def upload_frame_png(raw_bytes: bytes, remove_green: bool = True) -> Dict[str, Any]:
     """
-    Strictly validate uploaded frame via Pillow:
-    - Enforces 10 MB max byte size
-    - Verifies actual PNG binary signature/format (rejects disguised non-PNG files)
-    - Enforces safe pixel bounds against decompression bombs
-    - Re-encodes cleanly to RGBA PNG (stripping untrusted ancillary chunks/metadata)
-    Uploads to Cloudinary when configured, otherwise falls back to local frames_assets/.
+    Strictly validate and process an uploaded frame (PNG/JPG/WEBP):
+    - Enforces 10 MB max size & Pillow pixel/format security checks
+    - Automatically removes #00FF00 green-screen windows (alpha = 0 + despill) when remove_green=True
+    - Auto-detects photo window slots (x, y, w, h)
+    - Always outputs & stores a clean RGBA .PNG asset (Cloudinary when configured, else local frames_assets/)
     """
-    if not raw_bytes:
-        raise ValueError("File ảnh trống")
-    if len(raw_bytes) > MAX_FRAME_UPLOAD_BYTES:
-        raise ValueError("File khung PNG quá lớn (tối đa 10MB)")
-
-    # Quick PNG magic bytes check before Pillow decode
-    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("Chỉ chấp nhận file khung định dạng PNG hợp lệ (.png)")
-
-    # Structural verification pass
-    try:
-        with Image.open(BytesIO(raw_bytes)) as probe:
-            if (probe.format or "").upper() != "PNG":
-                raise ValueError("File tải lên không phải định dạng PNG hợp lệ")
-            probe.verify()
-    except ValueError:
-        raise
-    except Image.DecompressionBombError:
-        raise ValueError("File PNG có độ phân giải quá lớn (nghi ngờ decompression bomb)")
-    except Exception as exc:
-        raise ValueError(f"File PNG bị hỏng hoặc không hợp lệ: {exc}")
-
-    # Full decode + dimension check + clean RGBA re-encode
-    png_buf = BytesIO()
-    try:
-        with Image.open(BytesIO(raw_bytes)) as img:
-            w, h = img.size
-            if w < MIN_FRAME_DIMENSION or h < MIN_FRAME_DIMENSION:
-                raise ValueError(f"Kích thước khung quá nhỏ (tối thiểu {MIN_FRAME_DIMENSION}×{MIN_FRAME_DIMENSION}px)")
-            if w > MAX_FRAME_DIMENSION or h > MAX_FRAME_DIMENSION:
-                raise ValueError(f"Kích thước khung quá lớn (tối đa {MAX_FRAME_DIMENSION}×{MAX_FRAME_DIMENSION}px)")
-            rgba = img.convert("RGBA")
-            rgba.save(png_buf, format="PNG")
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError(f"Không thể xử lý file PNG: {exc}")
-
-    png_bytes = png_buf.getvalue()
+    processed = process_uploaded_frame_image(raw_bytes, remove_green=remove_green)
+    png_bytes = processed["png_bytes"]
 
     if is_cloudinary_configured():
         _configure_cloudinary()
@@ -108,6 +67,10 @@ def upload_frame_png(raw_bytes: bytes) -> Dict[str, Any]:
             "cloudinary_public_id": public_id,
             "filename": None,
             "storage": "cloudinary",
+            "width": processed["width"],
+            "height": processed["height"],
+            "chroma_applied": processed["chroma_applied"],
+            "detected_slots": processed["detected_slots"],
         }
 
     # Local fallback
@@ -120,6 +83,10 @@ def upload_frame_png(raw_bytes: bytes) -> Dict[str, Any]:
         "cloudinary_public_id": None,
         "filename": filename,
         "storage": "local",
+        "width": processed["width"],
+        "height": processed["height"],
+        "chroma_applied": processed["chroma_applied"],
+        "detected_slots": processed["detected_slots"],
     }
 
 
@@ -142,6 +109,51 @@ def delete_frame_asset(
                 local_path.unlink()
             except OSError:
                 pass
+
+
+def upload_export_image_to_cloudinary(raw_bytes: bytes, export_id: str) -> Optional[Dict[str, str]]:
+    """
+    Upload the final composed 300 DPI JPEG photobooth print to Cloudinary when configured
+    so QR links & albums stay permanently accessible across Render restarts.
+    """
+    if not raw_bytes or not is_cloudinary_configured():
+        return None
+    _configure_cloudinary()
+    safe_slug = f"export_{export_id}_{uuid.uuid4().hex[:6]}"
+    result = cloudinary.uploader.upload(
+        BytesIO(raw_bytes),
+        folder="photobooth_exports",
+        public_id=safe_slug,
+        resource_type="image",
+        format="jpg",
+        overwrite=True,
+    )
+    secure_url = result.get("secure_url")
+    public_id = result.get("public_id")
+    if not secure_url:
+        return None
+    return {"secure_url": secure_url, "public_id": public_id or ""}
+
+
+def upload_export_gif_to_cloudinary(raw_bytes: bytes, export_id: str) -> Optional[Dict[str, str]]:
+    """Upload the composed Boomerang GIF to Cloudinary when configured."""
+    if not raw_bytes or not is_cloudinary_configured():
+        return None
+    _configure_cloudinary()
+    safe_slug = f"boomerang_{export_id}_{uuid.uuid4().hex[:6]}"
+    result = cloudinary.uploader.upload(
+        BytesIO(raw_bytes),
+        folder="photobooth_exports",
+        public_id=safe_slug,
+        resource_type="image",
+        format="gif",
+        overwrite=True,
+    )
+    secure_url = result.get("secure_url")
+    public_id = result.get("public_id")
+    if not secure_url:
+        return None
+    return {"secure_url": secure_url, "public_id": public_id or ""}
 
 
 def upload_video_mp4_to_cloudinary(raw_bytes: bytes, session_id: str) -> Optional[Dict[str, str]]:

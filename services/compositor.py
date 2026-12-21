@@ -13,6 +13,7 @@ import httpx
 import qrcode
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
+from .chroma_key import chroma_key_green_to_alpha
 from .storage import DATA_DIR, EXPORTS_DIR, FRAMES_DIR
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
@@ -250,30 +251,39 @@ def _load_frame_overlay_image(frame: Dict[str, Any]) -> Optional[Image.Image]:
     """
     Load the transparent PNG frame overlay either from local disk (starter/local mode)
     or from a remote Cloudinary HTTPS secure_url (with local disk caching for speed).
+    Applies a defensive Chroma Key (#00FF00 -> transparent) pass so even legacy frames
+    that still contain opaque green windows never cover customer photos underneath.
     """
+    loaded: Optional[Image.Image] = None
     fname = frame.get("filename") or ""
     if fname:
         local_path = FRAMES_DIR / fname
         if local_path.exists():
             with Image.open(local_path) as f_img:
-                return f_img.convert("RGBA")
+                loaded = f_img.convert("RGBA")
 
-    url = (frame.get("raw_image_url") or frame.get("image_url") or "").strip()
-    if url.startswith("http://") or url.startswith("https://"):
-        cache_dir = DATA_DIR / "frame_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = hashlib.md5(url.encode("utf-8")).hexdigest()
-        cache_path = cache_dir / f"{cache_key}.png"
-        if not cache_path.exists():
-            resp = httpx.get(url, timeout=20.0, follow_redirects=True)
-            resp.raise_for_status()
-            tmp = cache_path.with_suffix(".tmp.png")
-            tmp.write_bytes(resp.content)
-            tmp.replace(cache_path)
-        with Image.open(cache_path) as f_img:
-            return f_img.convert("RGBA")
+    if loaded is None:
+        url = (frame.get("raw_image_url") or frame.get("image_url") or "").strip()
+        if url.startswith("http://") or url.startswith("https://"):
+            cache_dir = DATA_DIR / "frame_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_key = hashlib.md5(f"v2:{url}".encode("utf-8")).hexdigest()
+            cache_path = cache_dir / f"{cache_key}.png"
+            if not cache_path.exists():
+                resp = httpx.get(url, timeout=20.0, follow_redirects=True)
+                resp.raise_for_status()
+                with Image.open(io.BytesIO(resp.content)) as f_img:
+                    rgba_img = f_img.convert("RGBA")
+                    rgba_img, _, _ = chroma_key_green_to_alpha(rgba_img)
+                    tmp = cache_path.with_suffix(".tmp.png")
+                    rgba_img.save(tmp, format="PNG")
+                    tmp.replace(cache_path)
+            with Image.open(cache_path) as f_img:
+                loaded = f_img.convert("RGBA")
 
-    return None
+    if loaded is not None:
+        loaded, _, _ = chroma_key_green_to_alpha(loaded)
+    return loaded
 
 
 def _crop_with_pan_zoom(

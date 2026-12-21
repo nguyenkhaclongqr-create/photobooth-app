@@ -175,11 +175,20 @@
             </div>
 
             <div class="form-group">
-              <label class="form-label">2. Tải lên ảnh khung PNG trong suốt (tỷ lệ chuẩn 2:3 — 1200×1800px)</label>
+              <label class="form-label">2. Tải lên ảnh khung (PNG trong suốt hoặc JPG/PNG có ô xanh lá #00FF00 — tỷ lệ 2:3)</label>
               <div class="dropzone" id="pngDropzone">
-                <strong>📁 Bấm để chọn file PNG hoặc kéo thả vào đây</strong>
-                <small id="uploadFileName">Chấp nhận file .PNG nền trong suốt ở các ô ảnh</small>
-                <input type="file" id="pngFileInput" accept="image/png,image/*" style="display:none" />
+                <strong>📁 Bấm để chọn file khung (PNG / JPG) hoặc kéo thả vào đây</strong>
+                <small id="uploadFileName">Hỗ trợ PNG trong suốt sẵn hoặc khung JPG/PNG có ô xanh lá (#00FF00)</small>
+                <input type="file" id="pngFileInput" accept="image/png,image/jpeg,image/webp,image/*" style="display:none" />
+              </div>
+              <div class="chroma-option-box">
+                <label class="toggle-label" for="chkRemoveGreen">
+                  <input type="checkbox" id="chkRemoveGreen" checked />
+                  <span><strong>Tự động xóa nền xanh lá (#00FF00)</strong> &amp; nhận diện ô ảnh</span>
+                </label>
+                <div class="chroma-status-note" id="chromaStatusNote">
+                  Tự động đục lỗ trong suốt (RGBA .PNG) các ô xanh lá &amp; căn sẵn tọa độ ô ảnh; khung PNG trong suốt sẵn vẫn giữ nguyên.
+                </div>
               </div>
             </div>
 

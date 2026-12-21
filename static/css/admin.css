@@ -220,13 +220,13 @@
   user-select: none;
   touch-action: none;
   background-image:
-    linear-gradient(45deg, #ECE9E2 25%, transparent 25%),
-    linear-gradient(-45deg, #ECE9E2 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #ECE9E2 75%),
-    linear-gradient(-45deg, transparent 75%, #ECE9E2 75%);
-  background-size: 18px 18px;
-  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
-  background-color: #FAF9F6;
+    linear-gradient(45deg, #D9DCE2 25%, transparent 25%),
+    linear-gradient(-45deg, #D9DCE2 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #D9DCE2 75%),
+    linear-gradient(-45deg, transparent 75%, #D9DCE2 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  background-color: #FFFFFF;
 }
 
 .stage-bg-layer {
@@ -437,6 +437,29 @@
 .dropzone small {
   color: var(--text-muted);
   font-size: 12.5px;
+}
+
+.chroma-option-box {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chroma-status-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  padding-left: 26px;
+}
+
+.chroma-status-note.success {
+  color: var(--success);
+  font-weight: 600;
 }
 
 .btn-row {

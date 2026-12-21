@@ -51,6 +51,8 @@
   const pngDropzone = document.getElementById("pngDropzone");
   const pngFileInput = document.getElementById("pngFileInput");
   const uploadFileName = document.getElementById("uploadFileName");
+  const chkRemoveGreen = document.getElementById("chkRemoveGreen");
+  const chromaStatusNote = document.getElementById("chromaStatusNote");
   const frameBgColor = document.getElementById("frameBgColor");
   const frameBgColorText = document.getElementById("frameBgColorText");
   const framePriceInput = document.getElementById("framePriceInput");
@@ -491,6 +493,67 @@
     renderStage();
   });
 
+  let previewProcessSeq = 0;
+
+  async function processUploadedFilePreview(file) {
+    if (!file) return;
+    const seq = ++previewProcessSeq;
+    chromaStatusNote.className = "chroma-status-note";
+    chromaStatusNote.textContent = "⏳ Đang xử lý ảnh khung (xóa nền xanh #00FF00 & nhận diện ô ảnh)...";
+
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("remove_green", chkRemoveGreen.checked ? "true" : "false");
+
+    try {
+      const res = await fetch("/api/frames/preview-process", { method: "POST", body: fd });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      if (seq !== previewProcessSeq) return;
+      if (!res.ok) throw new Error(data.detail || "Không thể xử lý ảnh khung");
+
+      state.previewImageUrl = data.preview_data_url;
+
+      // Turn off sample photos overlay so Admin clearly sees the grey-white checkerboard through transparent holes
+      state.showSamples = false;
+      chkSamplePhotos.checked = false;
+
+      const detected = Array.isArray(data.detected_slots) ? data.detected_slots : [];
+      if (detected.length > 0) {
+        state.slots = detected.map((s) =>
+          clampSlot({
+            x: Number(s.x),
+            y: Number(s.y),
+            w: Number(s.w),
+            h: Number(s.h),
+            border_radius: Number(s.border_radius || 0),
+          })
+        );
+        state.selectedSlotIdx = 0;
+      }
+
+      if (data.chroma_applied) {
+        chromaStatusNote.className = "chroma-status-note success";
+        chromaStatusNote.textContent = `✅ Đã xóa nền xanh lá (#00FF00) thành trong suốt • Tự nhận diện ${detected.length} ô ảnh! Kiểm tra nền caro xám-trắng bên trái.`;
+        showToast(`✅ Đã xóa nền xanh & nhận diện ${detected.length} ô ảnh!`);
+      } else if (detected.length > 0) {
+        chromaStatusNote.className = "chroma-status-note success";
+        chromaStatusNote.textContent = `✅ Khung PNG trong suốt sẵn (giữ nguyên) • Tự nhận diện ${detected.length} ô ảnh!`;
+        showToast(`✅ Đã nhận diện ${detected.length} ô ảnh trên khung PNG!`);
+      } else {
+        chromaStatusNote.className = "chroma-status-note";
+        chromaStatusNote.textContent = "ℹ️ Không phát hiện ô xanh #00FF00 tự động — bạn có thể thêm hoặc kéo chỉnh ô ảnh bằng chuột.";
+      }
+
+      renderStage();
+    } catch (err) {
+      if (seq !== previewProcessSeq) return;
+      chromaStatusNote.className = "chroma-status-note";
+      chromaStatusNote.textContent = "⚠️ " + err.message;
+      showToast("❌ Lỗi xử lý khung: " + err.message);
+    }
+  }
+
   function handleSelectedFile(file) {
     if (!file) return;
     state.uploadedFile = file;
@@ -500,7 +563,14 @@
       frameNameInput.value = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ");
     }
     renderStage();
+    processUploadedFilePreview(file);
   }
+
+  chkRemoveGreen.addEventListener("change", () => {
+    if (state.uploadedFile) {
+      processUploadedFilePreview(state.uploadedFile);
+    }
+  });
 
   pngDropzone.addEventListener("click", () => pngFileInput.click());
   pngFileInput.addEventListener("change", () => {
@@ -599,7 +669,11 @@
     frameBgColorText.textContent = "#ffffff";
     framePriceInput.value = "0";
     chkFrameIncludesVideo.checked = false;
-    uploadFileName.textContent = "Chấp nhận file .PNG nền trong suốt ở các ô ảnh";
+    chkRemoveGreen.checked = true;
+    chromaStatusNote.className = "chroma-status-note";
+    chromaStatusNote.textContent =
+      "Tự động đục lỗ trong suốt (RGBA .PNG) các ô xanh lá & căn sẵn tọa độ ô ảnh; khung PNG trong suốt sẵn vẫn giữ nguyên.";
+    uploadFileName.textContent = "Hỗ trợ PNG trong suốt sẵn hoặc khung JPG/PNG có ô xanh lá (#00FF00)";
     pngFileInput.value = "";
     renderStage();
     renderSavedFrames();
@@ -661,6 +735,7 @@
     fd.append("price", String(priceNum));
     fd.append("is_premium", priceNum > 0 ? "true" : "false");
     fd.append("includes_video", chkFrameIncludesVideo.checked ? "true" : "false");
+    fd.append("remove_green", chkRemoveGreen.checked ? "true" : "false");
     if (state.uploadedFile) {
       fd.append("file", state.uploadedFile);
     }

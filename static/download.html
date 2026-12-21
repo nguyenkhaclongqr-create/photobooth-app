@@ -173,6 +173,7 @@
         const dlUrl = safeUrl(data.download_url);
         const gifUrl = safeUrl(data.gif_url);
         const gifDlUrl = safeUrl(data.gif_download_url);
+        const mp4DlUrl = safeUrl(data.mp4_download_url);
 
         let tabPhoto, tabGif, imgPhoto, imgGif;
 
@@ -225,6 +226,16 @@
           gifLink.setAttribute("download", "");
           gifLink.textContent = "🎞️ Tải Boomerang GIF";
           content.appendChild(gifLink);
+        }
+
+        if (mp4DlUrl) {
+          const mp4Link = document.createElement("a");
+          mp4Link.className = "btn-gif";
+          mp4Link.style.marginTop = "10px";
+          mp4Link.href = mp4DlUrl;
+          mp4Link.setAttribute("download", "");
+          mp4Link.textContent = "🎬 Tải Video lặp MP4 (CapCut)";
+          content.appendChild(mp4Link);
         }
 
         const tip = document.createElement("div");
