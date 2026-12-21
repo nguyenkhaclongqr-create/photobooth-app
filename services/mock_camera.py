@@ -6,7 +6,8 @@ from typing import Dict, List, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .storage import FRAMES_DIR, HOT_FOLDER_DIR, create_frame, list_frames
+from .database import upsert_default_frame
+from .storage import FRAMES_DIR, HOT_FOLDER_DIR
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
@@ -55,10 +56,11 @@ def _cut_transparent_slots(img: Image.Image, slots_px: List[Tuple[int, int, int,
 
 
 def ensure_default_frames() -> None:
-    """Generate 3 ready-to-use transparent 1200x1800 PNG frames if none exist yet."""
+    """
+    Guarantee the 3 built-in starter transparent 1200x1800 PNG frames exist on disk
+    and are registered in the database (never lost on Render restarts).
+    """
     FRAMES_DIR.mkdir(parents=True, exist_ok=True)
-    if list_frames():
-        return
 
     W, H = 1200, 1800
 
@@ -74,51 +76,52 @@ def ensure_default_frames() -> None:
         for (x, y, w, h) in slots_2x2_px
     ]
 
-    # --- Frame 1: Classic Minimal White ---
-    f1 = Image.new("RGBA", (W, H), (252, 252, 253, 255))
-    _cut_transparent_slots(f1, slots_2x2_px, border_color=(226, 232, 240, 255), border_w=4)
-    d1 = ImageDraw.Draw(f1)
-    d1.line([(90, 1555), (1110, 1555)], fill=(203, 213, 225, 255), width=3)
     font_title = _load_font(54, bold=True)
     font_sub = _load_font(28, bold=False)
-    d1.text((W // 2, 1625), "PHOTOBOOTH STUDIO", fill=(15, 23, 42, 255), font=font_title, anchor="mm")
-    d1.text((W // 2, 1690), "CAPTURED MEMORIES  •  2026", fill=(100, 116, 139, 255), font=font_sub, anchor="mm")
+
+    # --- Frame 1: Classic Minimal White ---
     f1_name = "starter_classic_white.png"
-    f1.save(FRAMES_DIR / f1_name, "PNG")
-    create_frame(
+    if not (FRAMES_DIR / f1_name).exists():
+        f1 = Image.new("RGBA", (W, H), (252, 252, 253, 255))
+        _cut_transparent_slots(f1, slots_2x2_px, border_color=(226, 232, 240, 255), border_w=4)
+        d1 = ImageDraw.Draw(f1)
+        d1.line([(90, 1555), (1110, 1555)], fill=(203, 213, 225, 255), width=3)
+        d1.text((W // 2, 1625), "PHOTOBOOTH STUDIO", fill=(15, 23, 42, 255), font=font_title, anchor="mm")
+        d1.text((W // 2, 1690), "CAPTURED MEMORIES  •  2026", fill=(100, 116, 139, 255), font=font_sub, anchor="mm")
+        f1.save(FRAMES_DIR / f1_name, "PNG")
+    upsert_default_frame(
+        frame_id="starter_classic_white",
         name="Classic White 4 Ô",
         filename=f1_name,
         slots=slots_2x2_norm,
         bg_color="#ffffff",
-        frame_id="starter_classic_white",
     )
 
     # --- Frame 2: Neon Party Night ---
-    f2 = _draw_gradient((W, H), (15, 23, 42), (49, 16, 82))
-    d2 = ImageDraw.Draw(f2)
-    # Decorative neon orbs in margins
-    for cx, cy, r, col in [
-        (60, 40, 140, (236, 72, 153, 55)),
-        (1150, 1740, 190, (56, 189, 248, 55)),
-        (1140, 80, 110, (168, 85, 247, 50)),
-        (110, 1720, 130, (244, 114, 182, 45)),
-    ]:
-        d2.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col)
-    _cut_transparent_slots(f2, slots_2x2_px, border_color=(244, 114, 182, 255), border_w=6)
-    # Sparkle stars
-    for sx, sy, sr in [(135, 1620, 18), (1065, 1620, 18), (200, 1695, 10), (1000, 1695, 10)]:
-        d2.line([(sx - sr, sy), (sx + sr, sy)], fill=(56, 189, 248, 255), width=4)
-        d2.line([(sx, sy - sr), (sx, sy + sr)], fill=(56, 189, 248, 255), width=4)
-    d2.text((W // 2, 1615), "NEON PARTY NIGHT", fill=(255, 255, 255, 255), font=font_title, anchor="mm")
-    d2.text((W // 2, 1685), "GOOD VIBES ONLY  ★  LIVE BOOTH", fill=(244, 114, 182, 255), font=font_sub, anchor="mm")
     f2_name = "starter_neon_party.png"
-    f2.save(FRAMES_DIR / f2_name, "PNG")
-    create_frame(
+    if not (FRAMES_DIR / f2_name).exists():
+        f2 = _draw_gradient((W, H), (15, 23, 42), (49, 16, 82))
+        d2 = ImageDraw.Draw(f2)
+        for cx, cy, r, col in [
+            (60, 40, 140, (236, 72, 153, 55)),
+            (1150, 1740, 190, (56, 189, 248, 55)),
+            (1140, 80, 110, (168, 85, 247, 50)),
+            (110, 1720, 130, (244, 114, 182, 45)),
+        ]:
+            d2.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col)
+        _cut_transparent_slots(f2, slots_2x2_px, border_color=(244, 114, 182, 255), border_w=6)
+        for sx, sy, sr in [(135, 1620, 18), (1065, 1620, 18), (200, 1695, 10), (1000, 1695, 10)]:
+            d2.line([(sx - sr, sy), (sx + sr, sy)], fill=(56, 189, 248, 255), width=4)
+            d2.line([(sx, sy - sr), (sx, sy + sr)], fill=(56, 189, 248, 255), width=4)
+        d2.text((W // 2, 1615), "NEON PARTY NIGHT", fill=(255, 255, 255, 255), font=font_title, anchor="mm")
+        d2.text((W // 2, 1685), "GOOD VIBES ONLY  ★  LIVE BOOTH", fill=(244, 114, 182, 255), font=font_sub, anchor="mm")
+        f2.save(FRAMES_DIR / f2_name, "PNG")
+    upsert_default_frame(
+        frame_id="starter_neon_party",
         name="Neon Party 4 Ô",
         filename=f2_name,
         slots=slots_2x2_norm,
         bg_color="#0f172a",
-        frame_id="starter_neon_party",
     )
 
     # --- Frame 3: Vintage Film Strip (4 stacked horizontal/wide shots) ---
@@ -132,23 +135,23 @@ def ensure_default_frames() -> None:
         {"x": x / W, "y": y / H, "w": w / W, "h": h / H, "border_radius": 0}
         for (x, y, w, h) in slots_film_px
     ]
-    f3 = Image.new("RGBA", (W, H), (24, 24, 27, 255))
-    d3 = ImageDraw.Draw(f3)
-    # Film sprocket holes on left & right rails
-    for sy in range(55, H - 180, 95):
-        d3.rounded_rectangle([38, sy, 96, sy + 52], radius=10, fill=(244, 244, 245, 230))
-        d3.rounded_rectangle([W - 96, sy, W - 38, sy + 52], radius=10, fill=(244, 244, 245, 230))
-    _cut_transparent_slots(f3, slots_film_px, border_color=(250, 204, 21, 220), border_w=4)
-    d3.text((W // 2, 1675), "KODAK STYLE  •  35MM BOOTH", fill=(250, 204, 21, 255), font=_load_font(44, bold=True), anchor="mm")
-    d3.text((W // 2, 1735), "INSTANT FILM MEMORIES", fill=(212, 212, 216, 255), font=_load_font(24), anchor="mm")
     f3_name = "starter_vintage_film.png"
-    f3.save(FRAMES_DIR / f3_name, "PNG")
-    create_frame(
+    if not (FRAMES_DIR / f3_name).exists():
+        f3 = Image.new("RGBA", (W, H), (24, 24, 27, 255))
+        d3 = ImageDraw.Draw(f3)
+        for sy in range(55, H - 180, 95):
+            d3.rounded_rectangle([38, sy, 96, sy + 52], radius=10, fill=(244, 244, 245, 230))
+            d3.rounded_rectangle([W - 96, sy, W - 38, sy + 52], radius=10, fill=(244, 244, 245, 230))
+        _cut_transparent_slots(f3, slots_film_px, border_color=(250, 204, 21, 220), border_w=4)
+        d3.text((W // 2, 1675), "KODAK STYLE  •  35MM BOOTH", fill=(250, 204, 21, 255), font=_load_font(44, bold=True), anchor="mm")
+        d3.text((W // 2, 1735), "INSTANT FILM MEMORIES", fill=(212, 212, 216, 255), font=_load_font(24), anchor="mm")
+        f3.save(FRAMES_DIR / f3_name, "PNG")
+    upsert_default_frame(
+        frame_id="starter_vintage_film",
         name="Film 35mm 4 Ô Dọc",
         filename=f3_name,
         slots=slots_film_norm,
         bg_color="#18181b",
-        frame_id="starter_vintage_film",
     )
 
 

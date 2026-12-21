@@ -29,6 +29,7 @@ desktop.ini
 hot_folder/
 exports/
 data/thumbs/
+data/frame_cache/
 data/exports.json
 data/settings.json
 data/photobooth.db

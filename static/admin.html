@@ -8,6 +8,39 @@
   <link rel="stylesheet" href="/static/css/admin.css" />
 </head>
 <body>
+  <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
+  <section class="login-gate" id="adminLoginGate">
+    <div class="login-card">
+      <div class="login-logo">🛡️</div>
+      <h1>ĐĂNG NHẬP QUẢN TRỊ</h1>
+      <p>
+        Khu vực dành riêng cho Quản trị viên (Admin) quản lý khung ảnh PNG, cấu hình Studio và lưu trữ đám mây.
+      </p>
+
+      <form class="auth-form" id="formAdminLogin" autocomplete="on">
+        <div class="auth-field">
+          <label for="adminUsernameInput">Tên đăng nhập hoặc Email Admin</label>
+          <input id="adminUsernameInput" type="text" required placeholder="Nhập ADMIN_USERNAME" autocomplete="username" />
+        </div>
+        <div class="auth-field">
+          <label for="adminPasswordInput">Mật khẩu Admin</label>
+          <input id="adminPasswordInput" type="password" required placeholder="Nhập ADMIN_PASSWORD" autocomplete="current-password" />
+        </div>
+        <button class="btn btn-primary btn-xl" id="btnAdminLoginSubmit" type="submit" style="padding:14px; font-size:15.5px; margin-top:4px;">
+          🔐 Đăng nhập Quản trị
+        </button>
+      </form>
+
+      <div class="login-alert hidden" id="adminLoginAlert"></div>
+
+      <div style="margin-top:18px;">
+        <a class="btn btn-ghost btn-sm" href="/">← Quay lại Trang Khách Hàng (/)</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- PROTECTED ADMIN APP SHELL -->
+  <div id="adminAppShell" class="hidden">
   <header class="topbar">
     <div class="brand">
       <div class="brand-icon">🛠️</div>
@@ -15,13 +48,15 @@
         <h1>TRANG QUẢN TRỊ PHOTOBOOTH</h1>
         <div class="brand-sub">
           <span class="live-dot"></span>
-          <span>Trình tạo khung kéo thả trực quan — 100% thao tác bằng chuột, không cần sửa code/JSON</span>
+          <span id="adminStorageBadge">Trình tạo khung kéo thả trực quan — 100% thao tác bằng chuột</span>
         </div>
       </div>
     </div>
     <div class="topbar-actions">
+      <span class="pill" id="adminIdentityPill">🛡️ Admin</span>
       <button class="btn btn-mock" id="btnMockShootTop" type="button">📷 Chụp giả lập / Tạo ảnh test</button>
-      <a class="btn btn-primary" href="/">👀 Mở Trang Khách Hàng (/)</a>
+      <a class="btn btn-primary" href="/">👀 Trang Khách Hàng (/)</a>
+      <button class="btn btn-danger btn-sm" id="btnAdminLogout" type="button">🚪 Đăng xuất Admin</button>
     </div>
   </header>
 
@@ -225,6 +260,7 @@
       </div>
     </section>
   </main>
+  </div>
 
   <div class="toast" id="toast"></div>
 

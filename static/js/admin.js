@@ -24,7 +24,19 @@
     snapGrid: true,
   };
 
-  // DOM
+  // DOM: Admin Auth Gate
+  const adminLoginGate = document.getElementById("adminLoginGate");
+  const adminAppShell = document.getElementById("adminAppShell");
+  const formAdminLogin = document.getElementById("formAdminLogin");
+  const adminUsernameInput = document.getElementById("adminUsernameInput");
+  const adminPasswordInput = document.getElementById("adminPasswordInput");
+  const btnAdminLoginSubmit = document.getElementById("btnAdminLoginSubmit");
+  const adminLoginAlert = document.getElementById("adminLoginAlert");
+  const adminIdentityPill = document.getElementById("adminIdentityPill");
+  const adminStorageBadge = document.getElementById("adminStorageBadge");
+  const btnAdminLogout = document.getElementById("btnAdminLogout");
+
+  // DOM: Visual Editor
   const editorModeTitle = document.getElementById("editorModeTitle");
   const editorStage = document.getElementById("editorStage");
   const stageBgLayer = document.getElementById("stageBgLayer");
@@ -74,6 +86,17 @@
 
   const toastEl = document.getElementById("toast");
   let toastTimer = null;
+
+  function handleAdminAuthError(status) {
+    if (status === 401 || status === 403) {
+      adminAppShell.classList.add("hidden");
+      adminLoginGate.classList.remove("hidden");
+      adminLoginAlert.textContent = "⚠️ Phiên Quản trị đã hết hạn hoặc không đủ quyền. Vui lòng đăng nhập lại.";
+      adminLoginAlert.classList.remove("hidden");
+      return true;
+    }
+    return false;
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -545,7 +568,8 @@
     frameNameInput.value = fr.name;
     frameBgColor.value = state.bgColor;
     frameBgColorText.textContent = state.bgColor;
-    uploadFileName.textContent = `Đang dùng file hiện tại (${fr.filename}) — bấm nếu muốn đổi PNG khác`;
+    const srcLabel = fr.storage === "cloudinary" ? "Cloudinary Cloud" : (fr.filename || "Khung hiện tại");
+    uploadFileName.textContent = `Đang dùng ảnh hiện tại (${srcLabel}) — bấm nếu muốn đổi PNG khác`;
     pngFileInput.value = "";
     renderStage();
     renderSavedFrames();
@@ -586,6 +610,7 @@
 
     try {
       const res = await fetch(url, { method, body: fd });
+      if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không thể lưu khung");
 
@@ -624,13 +649,14 @@
     savedFramesGrid.innerHTML = state.frames
       .map((fr) => {
         const isEditing = fr.id === state.editingFrameId;
+        const badge = fr.storage === "cloudinary" ? "☁️ Cloud" : (fr.is_default ? "⭐ Mặc định" : "💾 Local");
         return `
           <div class="saved-frame-card ${isEditing ? "editing" : ""}">
             <div class="frame-thumb-wrap">
               <img src="${fr.image_url}" alt="${escapeHtml(fr.name)}" loading="lazy" />
             </div>
             <div class="frame-card-title">${escapeHtml(fr.name)}</div>
-            <div class="frame-card-sub">${fr.slots.length} ô ảnh • 1200×1800px</div>
+            <div class="frame-card-sub">${fr.slots.length} ô ảnh • ${badge}</div>
             <div class="saved-frame-actions">
               <button class="btn btn-sm" data-edit="${escapeHtml(fr.id)}" type="button">✏️ Sửa</button>
               <button class="btn btn-sm btn-danger" data-delete="${escapeHtml(fr.id)}" type="button">🗑️ Xóa</button>
@@ -656,6 +682,7 @@
         if (!confirm(`Bạn có chắc muốn xóa mẫu khung "${fr.name}"?`)) return;
         try {
           const res = await fetch(`/api/frames/${encodeURIComponent(id)}`, { method: "DELETE" });
+          if (handleAdminAuthError(res.status)) return;
           if (!res.ok) throw new Error("Xóa thất bại");
           if (state.editingFrameId === id) resetEditorToNew();
           showToast("🗑️ Đã xóa mẫu khung!");
@@ -677,6 +704,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ photo_count: 6 }),
       });
+      if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không thể tạo ảnh test");
       showToast(`📸 Đã tạo lượt chụp test "${data.session_id}" (${data.photo_count} ảnh)!`);
@@ -699,6 +727,7 @@
   async function fetchSessions() {
     try {
       const res = await fetch("/api/sessions");
+      if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
       state.sessions = data.sessions || [];
       if (data.hot_folder) {
@@ -746,6 +775,7 @@
         if (!confirm(`Xóa lượt chụp "${sid}" khỏi hot_folder?`)) return;
         try {
           const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+          if (handleAdminAuthError(res.status)) return;
           if (!res.ok) throw new Error("Không thể xóa phiên");
           showToast("🗑️ Đã xóa lượt chụp!");
           await fetchSessions();
@@ -782,6 +812,7 @@
           public_base_url: settingPublicUrl.value.trim(),
         }),
       });
+      if (handleAdminAuthError(res.status)) return;
       if (!res.ok) throw new Error("Không thể lưu cài đặt");
       showToast("✅ Đã lưu cài đặt Studio & QR!");
       await fetchInfoAndSettings();
@@ -802,10 +833,87 @@
     };
   }
 
-  // Boot
-  (async function init() {
+  // ---------- Admin Auth Flow & Boot ----------
+  let sseStarted = false;
+
+  async function enterAdminApp(meta) {
+    const adm = meta.admin || {};
+    adminIdentityPill.textContent = `🛡️ ${adm.identifier || adm.email || "Admin"}`;
+    const cloudLabel = meta.storage_mode === "cloudinary" ? "☁️ Cloudinary" : "💾 Lưu Local";
+    const dbLabel = meta.db_mode === "postgresql" ? "🐘 PostgreSQL" : "🗄️ SQLite";
+    adminStorageBadge.textContent = `Lưu khung vĩnh viễn: ${cloudLabel} • ${dbLabel}`;
+
+    adminLoginAlert.classList.add("hidden");
+    adminLoginGate.classList.add("hidden");
+    adminAppShell.classList.remove("hidden");
+
     await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchSessions()]);
     renderStage();
-    connectSSE();
+    if (!sseStarted) {
+      sseStarted = true;
+      connectSSE();
+    }
+  }
+
+  formAdminLogin.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    adminLoginAlert.classList.add("hidden");
+    const username = adminUsernameInput.value.trim();
+    const password = adminPasswordInput.value;
+    if (!username || !password) return;
+
+    btnAdminLoginSubmit.disabled = true;
+    btnAdminLoginSubmit.textContent = "⏳ Đang xác thực Admin...";
+    try {
+      const res = await fetch("/auth/admin-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Đăng nhập Admin thất bại");
+
+      adminPasswordInput.value = "";
+      const meRes = await fetch("/api/admin/me");
+      const meData = await meRes.json();
+      await enterAdminApp(meData);
+      showToast("🛡️ Đăng nhập Quản trị viên thành công!");
+    } catch (err) {
+      adminLoginAlert.textContent = "⚠️ " + err.message;
+      adminLoginAlert.classList.remove("hidden");
+    } finally {
+      btnAdminLoginSubmit.disabled = false;
+      btnAdminLoginSubmit.textContent = "🔐 Đăng nhập Quản trị";
+    }
+  });
+
+  btnAdminLogout.addEventListener("click", async () => {
+    try {
+      await fetch("/auth/admin-logout", { method: "POST" });
+    } catch (_) {}
+    adminAppShell.classList.add("hidden");
+    adminLoginGate.classList.remove("hidden");
+    adminPasswordInput.value = "";
+    showToast("🚪 Đã đăng xuất Quản trị viên!");
+  });
+
+  (async function init() {
+    try {
+      const res = await fetch("/api/admin/me");
+      const data = await res.json();
+      if (!data.authenticated) {
+        adminAppShell.classList.add("hidden");
+        adminLoginGate.classList.remove("hidden");
+        if (!data.admin_configured) {
+          adminLoginAlert.innerHTML =
+            "⚠️ <strong>Chưa cấu hình tài khoản Admin trên máy chủ.</strong> Hãy thêm biến môi trường <code>ADMIN_USERNAME</code> và <code>ADMIN_PASSWORD</code> (trên Render hoặc môi trường máy bạn) rồi khởi động lại.";
+          adminLoginAlert.classList.remove("hidden");
+        }
+        return;
+      }
+      await enterAdminApp(data);
+    } catch (e) {
+      console.error(e);
+    }
   })();
 })();

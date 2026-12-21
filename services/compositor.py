@@ -1,14 +1,16 @@
 import base64
+import hashlib
 import io
 import math
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 import qrcode
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
-from .storage import EXPORTS_DIR, FRAMES_DIR
+from .storage import DATA_DIR, EXPORTS_DIR, FRAMES_DIR
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
@@ -239,6 +241,36 @@ def _draw_footer_caption(canvas: Image.Image, footer_text: str, footer_color: st
     draw.text((cx, cy), text, fill=fill, font=font, anchor="mm")
 
 
+def _load_frame_overlay_image(frame: Dict[str, Any]) -> Optional[Image.Image]:
+    """
+    Load the transparent PNG frame overlay either from local disk (starter/local mode)
+    or from a remote Cloudinary HTTPS secure_url (with local disk caching for speed).
+    """
+    fname = frame.get("filename") or ""
+    if fname:
+        local_path = FRAMES_DIR / fname
+        if local_path.exists():
+            with Image.open(local_path) as f_img:
+                return f_img.convert("RGBA")
+
+    url = (frame.get("raw_image_url") or frame.get("image_url") or "").strip()
+    if url.startswith("http://") or url.startswith("https://"):
+        cache_dir = DATA_DIR / "frame_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = hashlib.md5(url.encode("utf-8")).hexdigest()
+        cache_path = cache_dir / f"{cache_key}.png"
+        if not cache_path.exists():
+            resp = httpx.get(url, timeout=20.0, follow_redirects=True)
+            resp.raise_for_status()
+            tmp = cache_path.with_suffix(".tmp.png")
+            tmp.write_bytes(resp.content)
+            tmp.replace(cache_path)
+        with Image.open(cache_path) as f_img:
+            return f_img.convert("RGBA")
+
+    return None
+
+
 def compose_photobooth_image(
     photo_paths: List[Path],
     frame: Dict[str, Any],
@@ -295,14 +327,12 @@ def compose_photobooth_image(
         else:
             canvas.paste(cropped_rgba, (sx, sy))
 
-    # Overlay the transparent PNG frame on top
-    frame_path = FRAMES_DIR / frame["filename"]
-    if frame_path.exists():
-        with Image.open(frame_path) as f_img:
-            overlay = f_img.convert("RGBA")
-            if overlay.size != (w_out, h_out):
-                overlay = overlay.resize((w_out, h_out), Image.Resampling.LANCZOS)
-            canvas = Image.alpha_composite(canvas, overlay)
+    # Overlay the transparent PNG frame on top (supports both local files & Cloudinary URLs)
+    overlay = _load_frame_overlay_image(frame)
+    if overlay is not None:
+        if overlay.size != (w_out, h_out):
+            overlay = overlay.resize((w_out, h_out), Image.Resampling.LANCZOS)
+        canvas = Image.alpha_composite(canvas, overlay)
 
     # Optional footer caption
     if footer_text and footer_text.strip():

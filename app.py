@@ -20,15 +20,29 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
+from services.cloudinary_storage import (
+    delete_frame_asset,
+    is_cloudinary_configured,
+    upload_frame_png,
+)
 from services.compositor import (
     compose_boomerang_gif,
     compose_photobooth_image,
     generate_qr_data_uri,
 )
 from services.database import (
+    IS_SQLITE,
+    authenticate_admin_user,
     authenticate_local_user,
+    create_db_frame,
+    delete_db_frame,
+    get_db_frame,
     init_db,
+    is_admin_env_configured,
+    list_db_frames,
     register_local_user,
+    seed_admin_from_env,
+    update_db_frame,
     upsert_google_user,
 )
 from services.mock_camera import ensure_default_frames, generate_mock_session
@@ -37,19 +51,14 @@ from services.storage import (
     EXPORTS_DIR,
     FRAMES_DIR,
     HOT_FOLDER_DIR,
-    create_frame,
-    delete_frame,
     delete_user_export,
     ensure_directories,
     get_export,
-    get_frame,
     get_lan_ip,
     get_settings,
-    list_frames,
     list_user_exports,
     register_export,
     save_settings,
-    update_frame,
 )
 from services.watcher import (
     HotFolderWatcher,
@@ -114,6 +123,7 @@ async def lifespan(app: FastAPI):
     _event_loop = asyncio.get_running_loop()
     ensure_directories()
     init_db()
+    seed_admin_from_env()
     ensure_default_frames()
     if not scan_sessions():
         generate_mock_session(photo_count=6)
@@ -225,6 +235,76 @@ def require_google_user(request: Request) -> Dict[str, Any]:
             detail="Vui lòng đăng nhập tài khoản để sử dụng tính năng này.",
         )
     return user
+
+
+def _get_session_admin(request: Request) -> Optional[Dict[str, Any]]:
+    adm = request.session.get("admin_user")
+    if isinstance(adm, dict) and adm.get("role") == "admin" and adm.get("id"):
+        return adm
+    user = request.session.get("user")
+    if isinstance(user, dict) and user.get("role") == "admin" and user.get("id"):
+        return user
+    return None
+
+
+def require_admin_user(request: Request) -> Dict[str, Any]:
+    """
+    Strict RBAC dependency for Admin routes:
+    - Not logged in at all -> 401 Unauthorized
+    - Logged in as regular student (role != 'admin') -> 403 Forbidden
+    - Logged in as Admin (role == 'admin') -> allowed
+    """
+    admin = _get_session_admin(request)
+    if admin:
+        return admin
+    if _get_session_user(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Bạn không có quyền Quản trị viên (Admin) để thực hiện thao tác này.",
+        )
+    raise HTTPException(
+        status_code=401,
+        detail="Vui lòng đăng nhập tài khoản Quản trị viên (Admin).",
+    )
+
+
+class AdminLoginPayload(BaseModel):
+    username: str
+    password: str
+
+
+@app.get("/api/admin/me")
+async def api_admin_me(request: Request):
+    admin = _get_session_admin(request)
+    return {
+        "authenticated": bool(admin),
+        "admin": admin,
+        "admin_configured": is_admin_env_configured(),
+        "storage_mode": "cloudinary" if is_cloudinary_configured() else "local",
+        "db_mode": "sqlite" if IS_SQLITE else "postgresql",
+    }
+
+
+@app.post("/auth/admin-login")
+async def auth_admin_login(payload: AdminLoginPayload, request: Request):
+    try:
+        admin_user = authenticate_admin_user(payload.username, payload.password)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    request.session["admin_user"] = admin_user
+    return {"ok": True, "admin": admin_user}
+
+
+@app.post("/auth/admin-logout")
+async def auth_admin_logout(request: Request):
+    request.session.pop("admin_user", None)
+    user = request.session.get("user")
+    if isinstance(user, dict) and user.get("role") == "admin":
+        request.session.pop("user", None)
+    return {"ok": True}
 
 
 class RegisterPayload(BaseModel):
@@ -407,21 +487,27 @@ async def api_info(request: Request):
 
 
 @app.post("/api/settings")
-async def api_save_settings(payload: SettingsPayload):
+async def api_save_settings(
+    payload: SettingsPayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
     updated = save_settings(payload.model_dump(exclude_none=True))
     _broadcast_event("settings_updated")
     return {"ok": True, "settings": updated}
 
 
-# ---------- Admin Sessions & Photo Serving (Unchanged for /admin) ----------
+# ---------- Admin Sessions & Photo Serving (Protected RBAC for /admin) ----------
 
 @app.get("/api/sessions")
-async def api_list_sessions():
+async def api_list_sessions(admin: Dict[str, Any] = Depends(require_admin_user)):
     return {"sessions": scan_sessions(), "hot_folder": str(HOT_FOLDER_DIR)}
 
 
 @app.delete("/api/sessions/{session_id}")
-async def api_delete_session(session_id: str):
+async def api_delete_session(
+    session_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
     if session_id == ROOT_SESSION_ID:
         removed = 0
         for p in HOT_FOLDER_DIR.iterdir():
@@ -469,7 +555,10 @@ class MockShootPayload(BaseModel):
 
 
 @app.post("/api/mock-shoot")
-async def api_mock_shoot(payload: Optional[MockShootPayload] = None):
+async def api_mock_shoot(
+    payload: Optional[MockShootPayload] = None,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
     count = payload.photo_count if payload else 6
     result = generate_mock_session(photo_count=count)
     _broadcast_event("sessions_updated", {"session_id": result["session_id"]})
@@ -603,30 +692,16 @@ async def api_user_delete_photo(
     return {"ok": True}
 
 
-# ---------- Frames CRUD (Admin-compatible) ----------
+# ---------- Persistent Frames CRUD (PostgreSQL/SQLite + Cloudinary, Admin RBAC Protected) ----------
 
-def _format_frame(fr: Dict[str, Any]) -> Dict[str, Any]:
-    out = dict(fr)
-    out["image_url"] = f"/frames/{fr['filename']}?v={fr.get('updated_at', '')}"
-    return out
-
-
-async def _save_uploaded_png(upload: UploadFile) -> str:
+async def _upload_frame_asset(upload: UploadFile) -> Dict[str, Any]:
     content = await upload.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="File ảnh trống")
-    if len(content) > 30 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File ảnh quá lớn (tối đa 30MB)")
-
-    filename = f"frame_{uuid.uuid4().hex[:10]}.png"
-    dest = FRAMES_DIR / filename
     try:
-        with Image.open(BytesIO(content)) as img:
-            rgba = img.convert("RGBA")
-            rgba.save(dest, format="PNG")
+        return upload_frame_png(content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"File ảnh không hợp lệ (hãy chọn file PNG): {exc}")
-    return filename
+        raise HTTPException(status_code=500, detail=f"Không thể tải khung ảnh lên hệ thống lưu trữ: {exc}")
 
 
 def _parse_slots_json(slots_str: str) -> List[Dict[str, Any]]:
@@ -641,7 +716,7 @@ def _parse_slots_json(slots_str: str) -> List[Dict[str, Any]]:
 
 @app.get("/api/frames")
 async def api_list_frames():
-    return {"frames": [_format_frame(f) for f in list_frames()]}
+    return {"frames": list_db_frames()}
 
 
 @app.post("/api/frames")
@@ -650,54 +725,101 @@ async def api_create_frame(
     slots: str = Form(...),
     bg_color: str = Form("#ffffff"),
     file: UploadFile = File(...),
+    admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     parsed_slots = _parse_slots_json(slots)
-    saved_filename = await _save_uploaded_png(file)
-    record = create_frame(
+    uploaded = await _upload_frame_asset(file)
+    record = create_db_frame(
         name=name,
-        filename=saved_filename,
+        image_url=uploaded["image_url"],
+        cloudinary_public_id=uploaded["cloudinary_public_id"],
+        filename=uploaded["filename"],
         slots=parsed_slots,
         bg_color=bg_color,
-        output_width=1200,
-        output_height=1800,
+        width=1200,
+        height=1800,
     )
     _broadcast_event("frames_updated")
-    return {"ok": True, "frame": _format_frame(record)}
+    return {"ok": True, "frame": record}
+
+
+async def _handle_update_frame(
+    frame_id: str,
+    name: str,
+    slots: str,
+    bg_color: str,
+    file: Optional[UploadFile],
+):
+    existing = get_db_frame(frame_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
+
+    parsed_slots = _parse_slots_json(slots)
+    new_url = None
+    new_pub_id = None
+    new_filename = None
+    if file is not None and file.filename:
+        uploaded = await _upload_frame_asset(file)
+        new_url = uploaded["image_url"]
+        new_pub_id = uploaded["cloudinary_public_id"]
+        new_filename = uploaded["filename"]
+        # Clean up replaced asset
+        delete_frame_asset(
+            cloudinary_public_id=existing.get("cloudinary_public_id"),
+            filename=existing.get("filename"),
+            is_default=existing.get("is_default", False),
+        )
+
+    updated = update_db_frame(
+        frame_id=frame_id,
+        name=name,
+        slots=parsed_slots,
+        bg_color=bg_color,
+        image_url=new_url,
+        cloudinary_public_id=new_pub_id,
+        filename=new_filename,
+    )
+    _broadcast_event("frames_updated")
+    return {"ok": True, "frame": updated}
 
 
 @app.put("/api/frames/{frame_id}")
-async def api_update_frame(
+async def api_update_frame_put(
     frame_id: str,
     name: str = Form(...),
     slots: str = Form(...),
     bg_color: str = Form("#ffffff"),
     file: Optional[UploadFile] = File(None),
+    admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    existing = get_frame(frame_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
+    return await _handle_update_frame(frame_id, name, slots, bg_color, file)
 
-    parsed_slots = _parse_slots_json(slots)
-    new_filename = None
-    if file is not None and file.filename:
-        new_filename = await _save_uploaded_png(file)
 
-    updated = update_frame(
-        frame_id=frame_id,
-        name=name,
-        filename=new_filename,
-        slots=parsed_slots,
-        bg_color=bg_color,
-    )
-    _broadcast_event("frames_updated")
-    return {"ok": True, "frame": _format_frame(updated)}
+@app.patch("/api/frames/{frame_id}")
+async def api_update_frame_patch(
+    frame_id: str,
+    name: str = Form(...),
+    slots: str = Form(...),
+    bg_color: str = Form("#ffffff"),
+    file: Optional[UploadFile] = File(None),
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    return await _handle_update_frame(frame_id, name, slots, bg_color, file)
 
 
 @app.delete("/api/frames/{frame_id}")
-async def api_delete_frame(frame_id: str):
-    ok = delete_frame(frame_id)
-    if not ok:
+async def api_delete_frame(
+    frame_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    deleted = delete_db_frame(frame_id)
+    if not deleted:
         raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
+    delete_frame_asset(
+        cloudinary_public_id=deleted.get("cloudinary_public_id"),
+        filename=deleted.get("filename"),
+        is_default=deleted.get("is_default", False),
+    )
     _broadcast_event("frames_updated")
     return {"ok": True}
 
@@ -751,7 +873,7 @@ async def api_export(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    frame = get_frame(payload.frame_id)
+    frame = get_db_frame(payload.frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")
 

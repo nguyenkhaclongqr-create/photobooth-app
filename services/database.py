@@ -1,14 +1,15 @@
+import json
 import os
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import bcrypt
-from sqlalchemy import Column, DateTime, String, create_engine, or_
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine, inspect, or_, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from .storage import DATA_DIR
+from .storage import DATA_DIR, FRAMES_DIR
 
 Base = declarative_base()
 
@@ -36,6 +37,8 @@ engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+# ---------- Models ----------
+
 class User(Base):
     __tablename__ = "users"
 
@@ -47,6 +50,29 @@ class User(Base):
     password_hash = Column(String(255), nullable=True)
     google_id = Column(String(128), unique=True, index=True, nullable=True)
     avatar_url = Column(String(500), nullable=True)
+    role = Column(String(32), default="user", nullable=False)  # "user" or "admin"
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class Frame(Base):
+    __tablename__ = "frames"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    image_url = Column(String(1000), nullable=False)
+    cloudinary_public_id = Column(String(255), nullable=True)
+    filename = Column(String(255), nullable=True)
+    bg_color = Column(String(32), default="#ffffff", nullable=False)
+    width = Column(Integer, default=1200, nullable=False)
+    height = Column(Integer, default=1800, nullable=False)
+    slots_json = Column(Text, nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
         DateTime,
@@ -59,6 +85,17 @@ class User(Base):
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
+
+    # Safe forward migration for existing PostgreSQL / SQLite `users` table missing `role`
+    try:
+        insp = inspect(engine)
+        if insp.has_table("users"):
+            cols = {c["name"] for c in insp.get_columns("users")}
+            if "role" not in cols:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(32) NOT NULL DEFAULT 'user'"))
+    except Exception:
+        pass
 
 
 # ---------- Password Hashing (bcrypt) ----------
@@ -105,11 +142,88 @@ def to_session_user(user: User, provider: str = "local") -> Dict[str, Any]:
         "mssv": user.mssv or "",
         "name": user.full_name,
         "picture": user.avatar_url or "",
+        "role": user.role or "user",
         "provider": provider,
     }
 
 
-# ---------- User Operations ----------
+# ---------- Admin Seeding & Auth (Strict RBAC) ----------
+
+def is_admin_env_configured() -> bool:
+    u = os.environ.get("ADMIN_USERNAME", "").strip()
+    p = os.environ.get("ADMIN_PASSWORD", "").strip()
+    return bool(u and p)
+
+
+def seed_admin_from_env() -> Optional[Dict[str, Any]]:
+    """
+    Seed or sync the single Admin account strictly from environment variables
+    (ADMIN_USERNAME and ADMIN_PASSWORD). Never hardcodes plaintext credentials.
+    """
+    raw_user = os.environ.get("ADMIN_USERNAME", "").strip()
+    raw_pass = os.environ.get("ADMIN_PASSWORD", "").strip()
+    if not raw_user or not raw_pass:
+        return None
+
+    ident = _normalize_identifier(raw_user)
+    is_mail = _is_email(ident)
+
+    with SessionLocal() as db:
+        admin = (
+            db.query(User)
+            .filter(or_(User.identifier == ident, User.email == ident))
+            .first()
+        )
+        if admin:
+            changed = False
+            if admin.role != "admin":
+                admin.role = "admin"
+                changed = True
+            if not verify_password(raw_pass, admin.password_hash):
+                admin.password_hash = hash_password(raw_pass)
+                changed = True
+            if changed:
+                admin.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                db.refresh(admin)
+            return to_session_user(admin, provider="admin")
+
+        admin = User(
+            id=f"adm_{uuid.uuid4().hex[:12]}",
+            full_name="Quản trị viên (Admin)",
+            identifier=ident,
+            email=ident if is_mail else None,
+            mssv=None,
+            password_hash=hash_password(raw_pass),
+            google_id=None,
+            avatar_url="",
+            role="admin",
+        )
+        db.add(admin)
+        db.commit()
+        db.refresh(admin)
+        return to_session_user(admin, provider="admin")
+
+
+def authenticate_admin_user(username: str, password: str) -> Dict[str, Any]:
+    ident_clean = _normalize_identifier(username)
+    if not ident_clean or not password:
+        raise ValueError("Vui lòng nhập đầy đủ Tên đăng nhập Admin và mật khẩu.")
+
+    with SessionLocal() as db:
+        user = (
+            db.query(User)
+            .filter(or_(User.identifier == ident_clean, User.email == ident_clean))
+            .first()
+        )
+        if not user or not verify_password(password, user.password_hash):
+            raise ValueError("Sai tài khoản hoặc mật khẩu Quản trị viên.")
+        if user.role != "admin":
+            raise PermissionError("Tài khoản này không có quyền Quản trị viên (Admin).")
+        return to_session_user(user, provider="admin")
+
+
+# ---------- Student / User Operations (Always hardcoded role = "user") ----------
 
 def register_local_user(full_name: str, identifier: str, password: str) -> Dict[str, Any]:
     name_clean = re.sub(r"\s+", " ", (full_name or "").strip())
@@ -140,6 +254,7 @@ def register_local_user(full_name: str, identifier: str, password: str) -> Dict[
                 )
             raise ValueError("Email hoặc Mã số sinh viên này đã được đăng ký. Vui lòng chuyển sang tab Đăng nhập!")
 
+        # Hardcode role="user" — NEVER allow self-registration as admin
         user = User(
             id=f"usr_{uuid.uuid4().hex[:12]}",
             full_name=name_clean,
@@ -149,6 +264,7 @@ def register_local_user(full_name: str, identifier: str, password: str) -> Dict[
             password_hash=pw_hash,
             google_id=None,
             avatar_url="",
+            role="user",
         )
         db.add(user)
         db.commit()
@@ -210,8 +326,12 @@ def upsert_google_user(
             user.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(user)
-            return to_session_user(user, provider="google")
+            # Google sign-in always returns student session role="user" unless already seeded admin
+            sess = to_session_user(user, provider="google")
+            sess["role"] = "user"
+            return sess
 
+        # Hardcode role="user" for Google sign-in
         user = User(
             id=f"usr_{uuid.uuid4().hex[:12]}",
             full_name=name_clean,
@@ -221,8 +341,201 @@ def upsert_google_user(
             password_hash=None,
             google_id=gid or None,
             avatar_url=avatar,
+            role="user",
         )
         db.add(user)
         db.commit()
         db.refresh(user)
         return to_session_user(user, provider="google")
+
+
+# ---------- Persistent Frames CRUD (PostgreSQL / SQLite) ----------
+
+def _normalize_slots(slots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    normalized = []
+    for idx, s in enumerate(slots):
+        x = max(0.0, min(1.0, float(s.get("x", 0))))
+        y = max(0.0, min(1.0, float(s.get("y", 0))))
+        w = max(0.02, min(1.0 - x, float(s.get("w", 0.4))))
+        h = max(0.02, min(1.0 - y, float(s.get("h", 0.3))))
+        normalized.append({
+            "index": idx + 1,
+            "x": round(x, 6),
+            "y": round(y, 6),
+            "w": round(w, 6),
+            "h": round(h, 6),
+            "border_radius": max(0, min(100, int(s.get("border_radius", 0)))),
+        })
+    return normalized
+
+
+def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
+    try:
+        slots = json.loads(fr.slots_json) if fr.slots_json else []
+    except Exception:
+        slots = []
+
+    updated_iso = fr.updated_at.isoformat(timespec="seconds") if fr.updated_at else ""
+    created_iso = fr.created_at.isoformat(timespec="seconds") if fr.created_at else ""
+
+    raw_url = fr.image_url or ""
+    if raw_url.startswith("/frames/"):
+        display_url = f"{raw_url}?v={updated_iso}"
+    else:
+        display_url = raw_url
+
+    return {
+        "id": fr.id,
+        "name": fr.name,
+        "image_url": display_url,
+        "raw_image_url": raw_url,
+        "cloudinary_public_id": fr.cloudinary_public_id or "",
+        "filename": fr.filename or "",
+        "bg_color": fr.bg_color or "#ffffff",
+        "width": fr.width or 1200,
+        "height": fr.height or 1800,
+        "output_width": fr.width or 1200,
+        "output_height": fr.height or 1800,
+        "slots": slots,
+        "is_default": bool(fr.is_default),
+        "storage": "cloudinary" if raw_url.startswith("http") else "local",
+        "created_at": created_iso,
+        "updated_at": updated_iso,
+    }
+
+
+def list_db_frames() -> List[Dict[str, Any]]:
+    """Return all frames stored in DB (custom frames first by newest, then default starter frames)."""
+    with SessionLocal() as db:
+        rows = (
+            db.query(Frame)
+            .order_by(Frame.is_default.asc(), Frame.created_at.desc())
+            .all()
+        )
+        valid = []
+        for fr in rows:
+            # If local frame (non-HTTP), verify file exists on disk
+            if not (fr.image_url or "").startswith("http") and fr.filename:
+                if not (FRAMES_DIR / fr.filename).exists():
+                    continue
+            valid.append(_frame_to_dict(fr))
+        return valid
+
+
+def get_db_frame(frame_id: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        fr = db.query(Frame).filter(Frame.id == frame_id).first()
+        if not fr:
+            return None
+        return _frame_to_dict(fr)
+
+
+def upsert_default_frame(
+    frame_id: str,
+    name: str,
+    filename: str,
+    slots: List[Dict[str, Any]],
+    bg_color: str = "#ffffff",
+    width: int = 1200,
+    height: int = 1800,
+) -> Dict[str, Any]:
+    """Ensure a built-in default starter frame exists in the database without clobbering edits."""
+    with SessionLocal() as db:
+        existing = db.query(Frame).filter(Frame.id == frame_id).first()
+        if existing:
+            return _frame_to_dict(existing)
+
+        fr = Frame(
+            id=frame_id,
+            name=name,
+            image_url=f"/frames/{filename}",
+            cloudinary_public_id=None,
+            filename=filename,
+            bg_color=bg_color,
+            width=width,
+            height=height,
+            slots_json=json.dumps(_normalize_slots(slots), ensure_ascii=False),
+            is_default=True,
+        )
+        db.add(fr)
+        db.commit()
+        db.refresh(fr)
+        return _frame_to_dict(fr)
+
+
+def create_db_frame(
+    name: str,
+    image_url: str,
+    slots: List[Dict[str, Any]],
+    bg_color: str = "#ffffff",
+    width: int = 1200,
+    height: int = 1800,
+    cloudinary_public_id: Optional[str] = None,
+    filename: Optional[str] = None,
+    frame_id: Optional[str] = None,
+    is_default: bool = False,
+) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        fid = frame_id or f"frame_{uuid.uuid4().hex[:10]}"
+        fr = Frame(
+            id=fid,
+            name=(name or "").strip() or "Khung chưa đặt tên",
+            image_url=image_url,
+            cloudinary_public_id=cloudinary_public_id,
+            filename=filename,
+            bg_color=bg_color or "#ffffff",
+            width=int(width) or 1200,
+            height=int(height) or 1800,
+            slots_json=json.dumps(_normalize_slots(slots), ensure_ascii=False),
+            is_default=is_default,
+        )
+        db.add(fr)
+        db.commit()
+        db.refresh(fr)
+        return _frame_to_dict(fr)
+
+
+def update_db_frame(
+    frame_id: str,
+    name: Optional[str] = None,
+    slots: Optional[List[Dict[str, Any]]] = None,
+    bg_color: Optional[str] = None,
+    image_url: Optional[str] = None,
+    cloudinary_public_id: Optional[str] = None,
+    filename: Optional[str] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        fr = db.query(Frame).filter(Frame.id == frame_id).first()
+        if not fr:
+            return None
+        if name is not None:
+            fr.name = name.strip() or fr.name
+        if slots is not None:
+            fr.slots_json = json.dumps(_normalize_slots(slots), ensure_ascii=False)
+        if bg_color is not None:
+            fr.bg_color = bg_color
+        if image_url is not None:
+            fr.image_url = image_url
+            fr.cloudinary_public_id = cloudinary_public_id
+            fr.filename = filename
+        if width is not None:
+            fr.width = int(width)
+        if height is not None:
+            fr.height = int(height)
+        fr.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(fr)
+        return _frame_to_dict(fr)
+
+
+def delete_db_frame(frame_id: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        fr = db.query(Frame).filter(Frame.id == frame_id).first()
+        if not fr:
+            return None
+        snapshot = _frame_to_dict(fr)
+        db.delete(fr)
+        db.commit()
+        return snapshot
