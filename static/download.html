@@ -117,36 +117,88 @@
   </div>
   <script>
     (async () => {
+      function safeUrl(u) {
+        if (typeof u !== "string") return "";
+        if (u.startsWith("/") || u.startsWith("https://") || u.startsWith("http://")) return u;
+        return "";
+      }
+
       const parts = window.location.pathname.split("/").filter(Boolean);
-      const exportId = parts[parts.length - 1];
+      const exportId = parts[parts.length - 1] || "";
       const meta = document.getElementById("meta");
       const content = document.getElementById("content");
       try {
         const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}`);
         if (!res.ok) throw new Error("Không tìm thấy ảnh hoặc liên kết đã hết hạn.");
         const data = await res.json();
-        meta.textContent = `${data.frame_name} • 1200×1800px (300 DPI)`;
-        content.innerHTML = `
-          ${data.gif_url ? `
-          <div class="media-tabs">
-            <button class="media-tab active" id="tabPhoto" type="button">🖼️ Ảnh 300 DPI</button>
-            <button class="media-tab" id="tabGif" type="button">🎞️ Boomerang GIF</button>
-          </div>` : ""}
-          <div class="photo-wrap">
-            <img id="imgPhoto" src="${data.image_url}" alt="Photobooth Photo" />
-            ${data.gif_url ? `<img id="imgGif" class="hidden" src="${data.gif_url}" alt="Boomerang GIF" />` : ""}
-          </div>
-          <a class="btn-download" href="${data.download_url}" download>⬇️ TẢI ẢNH NÉT CAO (300 DPI)</a>
-          ${data.gif_download_url ? `<a class="btn-gif" href="${data.gif_download_url}" download>🎞️ TẢI VIDEO BOOMERANG (GIF)</a>` : ""}
-          <div class="tip">
-            💡 Trên iPhone/Safari: bạn cũng có thể <strong>nhấn giữ trực tiếp vào ảnh/GIF</strong> rồi chọn <strong>"Lưu vào Ảnh"</strong> để đăng Story / TikTok!
-          </div>
-        `;
-        if (data.gif_url) {
-          const tabPhoto = document.getElementById("tabPhoto");
-          const tabGif = document.getElementById("tabGif");
-          const imgPhoto = document.getElementById("imgPhoto");
-          const imgGif = document.getElementById("imgGif");
+        meta.textContent = `${data.frame_name || "Photobooth"} • 1200×1800px (300 DPI)`;
+
+        content.replaceChildren();
+
+        const imgUrl = safeUrl(data.image_url);
+        const dlUrl = safeUrl(data.download_url);
+        const gifUrl = safeUrl(data.gif_url);
+        const gifDlUrl = safeUrl(data.gif_download_url);
+
+        let tabPhoto, tabGif, imgPhoto, imgGif;
+
+        if (gifUrl) {
+          const tabs = document.createElement("div");
+          tabs.className = "media-tabs";
+
+          tabPhoto = document.createElement("button");
+          tabPhoto.className = "media-tab active";
+          tabPhoto.type = "button";
+          tabPhoto.textContent = "🖼️ Ảnh 300 DPI";
+
+          tabGif = document.createElement("button");
+          tabGif.className = "media-tab";
+          tabGif.type = "button";
+          tabGif.textContent = "🎞️ Boomerang GIF";
+
+          tabs.append(tabPhoto, tabGif);
+          content.appendChild(tabs);
+        }
+
+        const photoWrap = document.createElement("div");
+        photoWrap.className = "photo-wrap";
+
+        imgPhoto = document.createElement("img");
+        imgPhoto.src = imgUrl;
+        imgPhoto.alt = "Photobooth Photo";
+        photoWrap.appendChild(imgPhoto);
+
+        if (gifUrl) {
+          imgGif = document.createElement("img");
+          imgGif.className = "hidden";
+          imgGif.src = gifUrl;
+          imgGif.alt = "Boomerang GIF";
+          photoWrap.appendChild(imgGif);
+        }
+        content.appendChild(photoWrap);
+
+        const dlLink = document.createElement("a");
+        dlLink.className = "btn-download";
+        dlLink.href = dlUrl;
+        dlLink.setAttribute("download", "");
+        dlLink.textContent = "⬇️ TẢI ẢNH NÉT CAO (300 DPI)";
+        content.appendChild(dlLink);
+
+        if (gifDlUrl) {
+          const gifLink = document.createElement("a");
+          gifLink.className = "btn-gif";
+          gifLink.href = gifDlUrl;
+          gifLink.setAttribute("download", "");
+          gifLink.textContent = "🎞️ TẢI VIDEO BOOMERANG (GIF)";
+          content.appendChild(gifLink);
+        }
+
+        const tip = document.createElement("div");
+        tip.className = "tip";
+        tip.textContent = '💡 Trên iPhone/Safari: bạn cũng có thể nhấn giữ trực tiếp vào ảnh/GIF rồi chọn "Lưu vào Ảnh" để đăng Story / TikTok!';
+        content.appendChild(tip);
+
+        if (tabPhoto && tabGif && imgPhoto && imgGif) {
           tabPhoto.addEventListener("click", () => {
             tabPhoto.classList.add("active");
             tabGif.classList.remove("active");
@@ -162,7 +214,10 @@
         }
       } catch (err) {
         meta.textContent = "";
-        content.innerHTML = `<div class="err">⚠️ ${err.message}</div>`;
+        const errDiv = document.createElement("div");
+        errDiv.className = "err";
+        errDiv.textContent = `⚠️ ${err.message || "Có lỗi xảy ra"}`;
+        content.replaceChildren(errDiv);
       }
     })();
   </script>

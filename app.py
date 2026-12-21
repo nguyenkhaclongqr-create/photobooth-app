@@ -17,10 +17,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.middleware.sessions import SessionMiddleware
 
 from services.cloudinary_storage import (
+    MAX_FRAME_UPLOAD_BYTES,
     delete_frame_asset,
     is_cloudinary_configured,
     upload_frame_png,
@@ -46,6 +47,7 @@ from services.database import (
     upsert_google_user,
 )
 from services.mock_camera import ensure_default_frames, generate_mock_session
+from services.rate_limit import rate_limiter
 from services.storage import (
     BASE_DIR,
     EXPORTS_DIR,
@@ -55,9 +57,12 @@ from services.storage import (
     ensure_directories,
     get_export,
     get_lan_ip,
+    get_session_owner,
     get_settings,
     list_user_exports,
     register_export,
+    register_session_owner,
+    remove_session_owner,
     save_settings,
 )
 from services.watcher import (
@@ -76,11 +81,43 @@ GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or secrets.token_hex(32)
 ENV_BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+IS_PRODUCTION = bool(
+    os.environ.get("ENV", "").strip().lower() == "production"
+    or os.environ.get("RENDER")
+    or os.environ.get("RENDER_SERVICE_ID")
+)
 IS_HTTPS_ENV = bool(
-    os.environ.get("RENDER")
+    IS_PRODUCTION
+    or os.environ.get("RENDER_EXTERNAL_HOSTNAME")
     or ENV_BASE_URL.startswith("https://")
     or os.environ.get("RENDER_EXTERNAL_URL", "").startswith("https://")
 )
+
+MAX_USER_PHOTO_BYTES = 15 * 1024 * 1024  # 15 MB per uploaded/captured student photo
+MAX_USER_PHOTO_DIMENSION = 5000  # Max width or height (px) against decompression bombs
+ALLOWED_PHOTO_FORMATS = {"JPEG", "PNG", "WEBP", "BMP"}
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
+
+def _build_allowed_cors_origins() -> List[str]:
+    """Explicit allowlist for CORS — never combines '*' with credentials."""
+    origins = [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+    for candidate in (
+        ENV_BASE_URL,
+        os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/"),
+    ):
+        if candidate and candidate not in origins:
+            origins.append(candidate)
+    extra = os.environ.get("CORS_ORIGINS", "").strip()
+    if extra:
+        for item in extra.split(","):
+            val = item.strip().rstrip("/")
+            if val and val != "*" and val not in origins:
+                origins.append(val)
+    return origins
 
 oauth = OAuth()
 if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
@@ -137,8 +174,15 @@ async def lifespan(app: FastAPI):
         _watcher.stop()
 
 
-app = FastAPI(title="Photobooth Studio Web App", lifespan=lifespan)
+app = FastAPI(
+    title="Photobooth Studio Web App",
+    lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+)
 
+# SessionMiddleware sets HttpOnly automatically; SameSite="lax" + Secure on HTTPS/production
 app.add_middleware(
     SessionMiddleware,
     secret_key=SESSION_SECRET,
@@ -150,10 +194,20 @@ app.add_middleware(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_build_allowed_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept"],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 ensure_directories()
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -269,6 +323,7 @@ def require_admin_user(request: Request) -> Dict[str, Any]:
 
 
 class AdminLoginPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     username: str
     password: str
 
@@ -287,6 +342,14 @@ async def api_admin_me(request: Request):
 
 @app.post("/auth/admin-login")
 async def auth_admin_login(payload: AdminLoginPayload, request: Request):
+    client_ip = rate_limiter.get_client_ip(request)
+    rate_limiter.check_and_record(
+        bucket="admin_login",
+        key=client_ip,
+        max_attempts=5,
+        window_seconds=300,
+        error_message="Quá nhiều lần đăng nhập Admin sai.",
+    )
     try:
         admin_user = authenticate_admin_user(payload.username, payload.password)
     except PermissionError as exc:
@@ -294,6 +357,7 @@ async def auth_admin_login(payload: AdminLoginPayload, request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
+    rate_limiter.reset("admin_login", client_ip)
     request.session["admin_user"] = admin_user
     return {"ok": True, "admin": admin_user}
 
@@ -308,18 +372,28 @@ async def auth_admin_logout(request: Request):
 
 
 class RegisterPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     full_name: str
     identifier: str  # Email or MSSV
     password: str
 
 
 class LocalLoginPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     identifier: str  # Email or MSSV
     password: str
 
 
 @app.post("/auth/register")
 async def auth_register(payload: RegisterPayload, request: Request):
+    client_ip = rate_limiter.get_client_ip(request)
+    rate_limiter.check_and_record(
+        bucket="register",
+        key=client_ip,
+        max_attempts=5,
+        window_seconds=900,
+        error_message="Quá nhiều yêu cầu tạo tài khoản từ địa chỉ này.",
+    )
     try:
         session_user = register_local_user(
             full_name=payload.full_name,
@@ -335,6 +409,14 @@ async def auth_register(payload: RegisterPayload, request: Request):
 
 @app.post("/auth/login-local")
 async def auth_login_local(payload: LocalLoginPayload, request: Request):
+    client_ip = rate_limiter.get_client_ip(request)
+    rate_limiter.check_and_record(
+        bucket="local_login",
+        key=client_ip,
+        max_attempts=10,
+        window_seconds=300,
+        error_message="Quá nhiều lần đăng nhập thất bại.",
+    )
     try:
         session_user = authenticate_local_user(
             identifier=payload.identifier,
@@ -343,6 +425,7 @@ async def auth_login_local(payload: LocalLoginPayload, request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
+    rate_limiter.reset("local_login", client_ip)
     request.session["user"] = session_user
     return {"ok": True, "user": session_user}
 
@@ -363,6 +446,14 @@ async def api_me(request: Request):
 
 @app.get("/auth/login")
 async def auth_login(request: Request):
+    client_ip = rate_limiter.get_client_ip(request)
+    rate_limiter.check_and_record(
+        bucket="google_login",
+        key=client_ip,
+        max_attempts=20,
+        window_seconds=300,
+        error_message="Quá nhiều yêu cầu đăng nhập Google.",
+    )
     if not _is_oauth_configured():
         return RedirectResponse(url="/?auth_error=not_configured", status_code=302)
     redirect_uri = f"{_resolve_oauth_base_url(request)}/auth/callback"
@@ -381,12 +472,15 @@ async def auth_callback(request: Request):
             userinfo = resp.json()
         if not userinfo or not userinfo.get("email"):
             return RedirectResponse(url="/?auth_error=missing_profile", status_code=302)
+        if userinfo.get("email_verified") is False:
+            return RedirectResponse(url="/?auth_error=unverified_email", status_code=302)
 
         session_user = upsert_google_user(
             google_id=str(userinfo.get("sub") or userinfo.get("email")),
             email=str(userinfo.get("email")).lower(),
             full_name=str(userinfo.get("name") or userinfo.get("email").split("@")[0]),
             avatar_url=str(userinfo.get("picture") or ""),
+            email_verified=bool(userinfo.get("email_verified", True)),
         )
         request.session["user"] = session_user
         return RedirectResponse(url="/", status_code=302)
@@ -432,6 +526,8 @@ async def page_download(export_id: str):
 
 @app.get("/api/events")
 async def sse_events(request: Request):
+    if not _get_session_user(request) and not _get_session_admin(request):
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để nhận cập nhật trực tiếp.")
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
     _subscribers.append(queue)
 
@@ -470,9 +566,16 @@ class SettingsPayload(BaseModel):
 
 @app.get("/api/info")
 async def api_info(request: Request):
+    settings = get_settings()
+    is_admin = _get_session_admin(request) is not None
+    if not is_admin:
+        # Expose only safe public studio branding to unauthenticated / regular users
+        return {
+            "settings": {"studio_name": settings.get("studio_name", "PHOTOBOOTH STUDIO")},
+        }
+
     lan_ip = get_lan_ip()
     port = request.url.port or int(os.environ.get("PORT", 8000))
-    settings = get_settings()
     auto_url = _resolve_auto_base_url(request)
     is_public = not auto_url.startswith(f"http://{lan_ip}:") and "localhost" not in auto_url and "127.0.0.1" not in auto_url
     return {
@@ -527,25 +630,89 @@ async def api_delete_session(
     if target.parent != HOT_FOLDER_DIR.resolve() or not target.exists() or not target.is_dir():
         raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp")
     shutil.rmtree(target, ignore_errors=True)
+    remove_session_owner(safe_id)
     _broadcast_event("sessions_updated")
     return {"ok": True}
 
 
+# ---------- Session Ownership / IDOR Enforcement Helpers ----------
+
+def _can_read_session(
+    session_id: str,
+    user: Optional[Dict[str, Any]],
+    admin: Optional[Dict[str, Any]],
+) -> bool:
+    """
+    IDOR guard for reading/exporting a session:
+    - Admin can access all sessions.
+    - A logged-in student can access:
+      (a) sessions explicitly owned by their user['id'], OR
+      (b) shared studio/mock sessions (no registered private owner).
+    - A student can NEVER read another student's private Upload/Camera session.
+    """
+    if admin:
+        return True
+    if not user:
+        return False
+    owner_id = get_session_owner(session_id)
+    if owner_id is None:
+        return True
+    return owner_id == str(user.get("id", ""))
+
+
+def _can_mutate_session(session_id: str, user: Dict[str, Any]) -> bool:
+    """Only the exact owner of a private session may append to or delete photos from it."""
+    owner_id = get_session_owner(session_id)
+    return bool(owner_id and owner_id == str(user.get("id", "")))
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read UploadFile in bounded chunks to prevent OOM from oversized uploads."""
+    chunks: List[bytes] = []
+    total = 0
+    chunk_size = 256 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            mb = max(1, max_bytes // (1024 * 1024))
+            raise HTTPException(
+                status_code=413,
+                detail=f"File tải lên vượt quá giới hạn tối đa ({mb}MB).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.get("/api/photo/{session_id}/{filename}")
-async def api_get_photo(session_id: str, filename: str):
+async def api_get_photo(session_id: str, filename: str, request: Request):
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để xem ảnh.")
+    if not _can_read_session(session_id, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập ảnh của phiên chụp này.")
     path = resolve_photo_path(session_id, filename)
     if not path:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
-    return FileResponse(path, headers={"Cache-Control": "public, max-age=3600"})
+    return FileResponse(path, headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/thumb/{session_id}/{filename}")
-async def api_get_thumb(session_id: str, filename: str):
+async def api_get_thumb(session_id: str, filename: str, request: Request):
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để xem ảnh.")
+    if not _can_read_session(session_id, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập ảnh của phiên chụp này.")
     path = resolve_photo_path(session_id, filename)
     if not path:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
     thumb = get_or_create_thumbnail(path, max_size=480)
-    return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+    return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 # ---------- Mock Camera (Admin) ----------
@@ -590,7 +757,9 @@ def _make_safe_session_dir(prefix: str, existing_session_id: Optional[str] = Non
 
 @app.get("/api/user/sessions")
 async def api_user_sessions(user: Dict[str, Any] = Depends(require_google_user)):
-    return {"sessions": scan_sessions(), "user": user}
+    all_sessions = scan_sessions()
+    visible = [s for s in all_sessions if _can_read_session(s["id"], user, None)]
+    return {"sessions": visible, "user": user}
 
 
 @app.post("/api/upload-photos")
@@ -599,21 +768,32 @@ async def api_upload_photos(
     session_id: Optional[str] = Form(None),
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    """Upload multiple JPG/PNG/WEBP photos from phone or computer (requires Google login)."""
+    """Upload multiple JPG/PNG/WEBP photos from phone or computer (requires login & ownership)."""
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 ảnh để tải lên")
     if len(files) > 20:
         raise HTTPException(status_code=400, detail="Tối đa 20 ảnh mỗi lượt tải lên")
 
+    if session_id and not _can_mutate_session(session_id, user):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền thêm ảnh vào phiên chụp này.")
+
     session_dir = _make_safe_session_dir("Upload", session_id)
+    register_session_owner(session_dir.name, user["id"])
     saved_items: List[Dict[str, str]] = []
 
     for up in files:
-        raw = await up.read()
-        if not raw or len(raw) > 25 * 1024 * 1024:
+        try:
+            raw = await _read_upload_limited(up, MAX_USER_PHOTO_BYTES)
+        except HTTPException:
+            continue
+        if not raw:
             continue
         try:
             with Image.open(BytesIO(raw)) as img:
+                if (img.format or "").upper() not in ALLOWED_PHOTO_FORMATS:
+                    continue
+                if img.width > MAX_USER_PHOTO_DIMENSION or img.height > MAX_USER_PHOTO_DIMENSION:
+                    continue
                 img = ImageOps.exif_transpose(img).convert("RGB")
                 img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
                 fname = f"UP_{uuid.uuid4().hex[:8]}.jpg"
@@ -623,13 +803,14 @@ async def api_upload_photos(
                     "url": f"/api/photo/{quote(session_dir.name)}/{quote(fname)}",
                     "thumb_url": f"/api/thumb/{quote(session_dir.name)}/{quote(fname)}",
                 })
-        except Exception:
+        except (Image.DecompressionBombError, Exception):
             continue
 
     if not saved_items:
         if not list(session_dir.iterdir()):
             shutil.rmtree(session_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail="Không có file ảnh hợp lệ nào (hãy chọn JPG, PNG hoặc WEBP)")
+            remove_session_owner(session_dir.name)
+        raise HTTPException(status_code=400, detail="Không có file ảnh hợp lệ nào (hãy chọn JPG, PNG hoặc WEBP tối đa 15MB)")
 
     _broadcast_event("sessions_updated", {"session_id": session_dir.name})
     return {
@@ -647,18 +828,33 @@ async def api_camera_capture(
     session_id: Optional[str] = Form(None),
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    """Save a single live webcam/selfie capture (already filtered on client canvas) into the active camera tray."""
-    raw = await file.read()
-    if not raw or len(raw) > 20 * 1024 * 1024:
+    """Save a single live webcam/selfie capture into the student's own active camera session."""
+    if session_id and not _can_mutate_session(session_id, user):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền thêm ảnh vào phiên chụp này.")
+
+    raw = await _read_upload_limited(file, MAX_USER_PHOTO_BYTES)
+    if not raw:
         raise HTTPException(status_code=400, detail="Ảnh chụp không hợp lệ")
 
     session_dir = _make_safe_session_dir("Camera", session_id)
+    register_session_owner(session_dir.name, user["id"])
     try:
         with Image.open(BytesIO(raw)) as img:
+            if (img.format or "").upper() not in ALLOWED_PHOTO_FORMATS:
+                raise HTTPException(status_code=400, detail="Định dạng ảnh chụp không hợp lệ")
+            if img.width > MAX_USER_PHOTO_DIMENSION or img.height > MAX_USER_PHOTO_DIMENSION:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Kích thước ảnh vượt quá giới hạn tối đa ({MAX_USER_PHOTO_DIMENSION}×{MAX_USER_PHOTO_DIMENSION}px)",
+                )
             img = ImageOps.exif_transpose(img).convert("RGB")
             img.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
             fname = f"CAM_{uuid.uuid4().hex[:8]}.jpg"
             img.save(session_dir / fname, "JPEG", quality=93, optimize=True)
+    except HTTPException:
+        raise
+    except Image.DecompressionBombError:
+        raise HTTPException(status_code=400, detail="Ảnh có độ phân giải quá lớn, không được phép xử lý.")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh chụp: {exc}")
 
@@ -680,7 +876,12 @@ async def api_user_delete_photo(
     filename: str,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    """Allow logged-in student to delete a shot from their tray and retake it."""
+    """Allow logged-in student to delete a shot ONLY from their own session (IDOR protected)."""
+    if not _can_mutate_session(session_id, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Bạn chỉ có thể xóa ảnh trong phiên chụp của chính mình.",
+        )
     path = resolve_photo_path(session_id, filename)
     if not path:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
@@ -695,7 +896,7 @@ async def api_user_delete_photo(
 # ---------- Persistent Frames CRUD (PostgreSQL/SQLite + Cloudinary, Admin RBAC Protected) ----------
 
 async def _upload_frame_asset(upload: UploadFile) -> Dict[str, Any]:
-    content = await upload.read()
+    content = await _read_upload_limited(upload, MAX_FRAME_UPLOAD_BYTES)
     try:
         return upload_frame_png(content)
     except ValueError as exc:
@@ -873,6 +1074,9 @@ async def api_export(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
+    if not _can_read_session(payload.session_id, user, _get_session_admin(request)):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ phiên chụp này.")
+
     frame = get_db_frame(payload.frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")

@@ -422,8 +422,8 @@
     if (authErr) {
       loginAlert.classList.remove("hidden");
       if (authErr === "not_configured") {
-        loginAlert.innerHTML =
-          "⚠️ <strong>Đăng nhập Google chưa được cấu hình.</strong> Bạn vẫn có thể <strong>Tạo tài khoản mới / Đăng nhập bằng MSSV hoặc Email</strong> ở trên!";
+        loginAlert.textContent =
+          "⚠️ Đăng nhập Google chưa được cấu hình. Bạn vẫn có thể Tạo tài khoản mới / Đăng nhập bằng MSSV hoặc Email ở trên!";
       } else {
         loginAlert.textContent = "⚠️ Đăng nhập Google không thành công hoặc đã bị hủy. Vui lòng thử lại.";
       }
@@ -766,29 +766,41 @@
     }
   }
 
+  // ---------- Safe URL & Empty State Helpers (XSS-proof DOM API) ----------
+  function safeUrl(u) {
+    if (typeof u !== "string") return "";
+    if (u.startsWith("/") || u.startsWith("https://") || u.startsWith("http://") || u.startsWith("blob:")) {
+      return u;
+    }
+    return "";
+  }
+
+  function createEmptyState(titleText, bodyText, fullSpan = true) {
+    const box = document.createElement("div");
+    box.className = "empty-state";
+    if (fullSpan) box.style.gridColumn = "1 / -1";
+    const strong = document.createElement("strong");
+    strong.textContent = titleText;
+    box.appendChild(strong);
+    if (bodyText) {
+      box.appendChild(document.createTextNode(bodyText));
+    }
+    return box;
+  }
+
   // ---------- Render Sessions Bar & Photo Tray ----------
   function renderSessionsBar() {
-    if (!state.sessions.length) {
-      sessionsMiniBar.innerHTML = "";
-      return;
-    }
-    sessionsMiniBar.innerHTML = state.sessions
-      .slice(0, 10)
-      .map((s) => {
-        const active = s.id === state.selectedSessionId;
-        return `
-          <button class="session-pill-btn ${active ? "active" : ""}" data-sid="${escapeHtml(s.id)}" type="button">
-            📂 ${escapeHtml(s.name)} (${s.photo_count})
-          </button>
-        `;
-      })
-      .join("");
+    sessionsMiniBar.replaceChildren();
+    if (!state.sessions.length) return;
 
-    sessionsMiniBar.querySelectorAll(".session-pill-btn").forEach((btn) => {
+    state.sessions.slice(0, 10).forEach((s) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "session-pill-btn" + (s.id === state.selectedSessionId ? " active" : "");
+      btn.textContent = `📂 ${s.name} (${s.photo_count})`;
       btn.addEventListener("click", () => {
-        const sid = btn.getAttribute("data-sid");
-        if (sid !== state.selectedSessionId) {
-          state.selectedSessionId = sid;
+        if (s.id !== state.selectedSessionId) {
+          state.selectedSessionId = s.id;
           state.selectedPhotos = [];
           state.swapSlotIndex = null;
           renderSessionsBar();
@@ -796,6 +808,7 @@
           renderPreview();
         }
       });
+      sessionsMiniBar.appendChild(btn);
     });
   }
 
@@ -810,7 +823,6 @@
     selectedCountPill.textContent = `Đã chọn ${count} / ${needed}`;
     selectedCountPill.classList.toggle("ready", count === needed);
 
-    // Show prominent "Chuyển sang chọn khung" button when enough shots exist in tray
     if (totalInTray >= needed) {
       readyBannerTitle.textContent = `🎉 Đã có ${totalInTray} ảnh (đủ ${needed} tấm cho khung)!`;
       readyToFrameBanner.classList.remove("hidden");
@@ -818,56 +830,70 @@
       readyToFrameBanner.classList.add("hidden");
     }
 
+    photoGrid.replaceChildren();
     if (!session || !session.photos.length) {
-      photoGrid.innerHTML = `
-        <div class="empty-state" style="grid-column:1/-1;">
-          <strong>Chưa có ảnh nào trong phiên chụp này</strong>
-          Bật Camera để chụp trực tiếp hoặc chuyển sang tab "Tải ảnh từ điện thoại / máy tính".
-        </div>`;
+      photoGrid.appendChild(
+        createEmptyState(
+          "Chưa có ảnh nào trong phiên chụp này",
+          'Bật Camera để chụp trực tiếp hoặc chuyển sang tab "Tải ảnh từ điện thoại / máy tính".'
+        )
+      );
       updateExportButton();
       return;
     }
 
-    photoGrid.innerHTML = session.photos
-      .map((p) => {
-        const orderIdx = state.selectedPhotos.indexOf(p.filename);
-        const isSelected = orderIdx !== -1;
-        return `
-          <div class="photo-tile ${isSelected ? "selected" : ""}" data-filename="${escapeHtml(p.filename)}">
-            <img src="${p.thumb_url}" alt="${escapeHtml(p.filename)}" loading="lazy" />
-            <button class="photo-del-btn" data-del-photo="${escapeHtml(p.filename)}" type="button" title="Xóa để chụp lại">✕</button>
-            ${isSelected ? `<div class="photo-order">${orderIdx + 1}</div>` : ""}
-          </div>
-        `;
-      })
-      .join("");
+    session.photos.forEach((p) => {
+      const orderIdx = state.selectedPhotos.indexOf(p.filename);
+      const isSelected = orderIdx !== -1;
 
-    photoGrid.querySelectorAll(".photo-tile").forEach((tile) => {
-      tile.addEventListener("click", (e) => {
-        if (e.target.closest(".photo-del-btn")) return;
-        togglePhotoSelection(tile.getAttribute("data-filename"));
-      });
-    });
+      const tile = document.createElement("div");
+      tile.className = "photo-tile" + (isSelected ? " selected" : "");
 
-    photoGrid.querySelectorAll(".photo-del-btn").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
+      const img = document.createElement("img");
+      img.src = safeUrl(p.thumb_url);
+      img.alt = p.filename || "";
+      img.loading = "lazy";
+      tile.appendChild(img);
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "photo-del-btn";
+      delBtn.type = "button";
+      delBtn.title = "Xóa để chụp lại";
+      delBtn.textContent = "✕";
+      delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const fn = btn.getAttribute("data-del-photo");
-        if (!session) return;
         try {
           const res = await fetch(
-            `/api/user/photo/${encodeURIComponent(session.id)}/${encodeURIComponent(fn)}`,
+            `/api/user/photo/${encodeURIComponent(session.id)}/${encodeURIComponent(p.filename)}`,
             { method: "DELETE" }
           );
           if (handleAuthFailure(res.status)) return;
-          if (!res.ok) throw new Error("Không thể xóa ảnh");
-          state.selectedPhotos = state.selectedPhotos.filter((x) => x !== fn);
+          if (!res.ok) {
+            const errBody = await res.json().catch(() => ({}));
+            throw new Error(errBody.detail || "Không thể xóa ảnh");
+          }
+          state.selectedPhotos = state.selectedPhotos.filter((x) => x !== p.filename);
           await fetchSessions(false);
           showToast("🗑️ Đã xóa ảnh — bạn có thể chụp lại!");
         } catch (err) {
           showToast("❌ " + err.message);
         }
       });
+      tile.appendChild(delBtn);
+
+      if (isSelected) {
+        const ord = document.createElement("div");
+        ord.className = "photo-order";
+        ord.textContent = String(orderIdx + 1);
+        tile.appendChild(ord);
+      }
+
+      tile.addEventListener("click", (e) => {
+        if (e.target.closest(".photo-del-btn")) return;
+        togglePhotoSelection(p.filename);
+      });
+
+      photoGrid.appendChild(tile);
     });
 
     updateExportButton();
@@ -921,31 +947,38 @@
   // ---------- Render Frames ----------
   function renderFrames() {
     frameCountPill.textContent = `${state.frames.length} mẫu khung`;
+    frameGrid.replaceChildren();
     if (!state.frames.length) {
-      frameGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>Chưa có mẫu khung nào</strong></div>`;
+      frameGrid.appendChild(createEmptyState("Chưa có mẫu khung nào", ""));
       return;
     }
 
-    frameGrid.innerHTML = state.frames
-      .map((fr) => {
-        const active = fr.id === state.selectedFrameId;
-        return `
-          <div class="frame-card ${active ? "active" : ""}" data-frame-id="${escapeHtml(fr.id)}">
-            <div class="frame-thumb-wrap">
-              <img src="${fr.image_url}" alt="${escapeHtml(fr.name)}" loading="lazy" />
-            </div>
-            <div class="frame-card-title" title="${escapeHtml(fr.name)}">${escapeHtml(fr.name)}</div>
-            <div class="frame-card-sub">${fr.slots.length} ô ảnh</div>
-          </div>
-        `;
-      })
-      .join("");
+    state.frames.forEach((fr) => {
+      const active = fr.id === state.selectedFrameId;
+      const card = document.createElement("div");
+      card.className = "frame-card" + (active ? " active" : "");
 
-    frameGrid.querySelectorAll(".frame-card").forEach((card) => {
+      const wrap = document.createElement("div");
+      wrap.className = "frame-thumb-wrap";
+      const img = document.createElement("img");
+      img.src = safeUrl(fr.image_url);
+      img.alt = fr.name || "";
+      img.loading = "lazy";
+      wrap.appendChild(img);
+
+      const title = document.createElement("div");
+      title.className = "frame-card-title";
+      title.title = fr.name || "";
+      title.textContent = fr.name || "";
+
+      const sub = document.createElement("div");
+      sub.className = "frame-card-sub";
+      sub.textContent = `${(fr.slots || []).length} ô ảnh`;
+
+      card.append(wrap, title, sub);
       card.addEventListener("click", () => {
-        const fid = card.getAttribute("data-frame-id");
-        if (fid !== state.selectedFrameId) {
-          state.selectedFrameId = fid;
+        if (fr.id !== state.selectedFrameId) {
+          state.selectedFrameId = fr.id;
           const needed = getRequiredSlotCount();
           if (state.selectedPhotos.length > needed) {
             state.selectedPhotos = state.selectedPhotos.slice(0, needed);
@@ -956,6 +989,7 @@
           renderPreview();
         }
       });
+      frameGrid.appendChild(card);
     });
   }
 
@@ -1603,52 +1637,66 @@
 
   // ---------- My Album Modal ----------
   function renderAlbumGrid() {
+    albumGrid.replaceChildren();
     if (!state.album.length) {
-      albumGrid.innerHTML = `
-        <div class="empty-state" style="grid-column:1/-1;">
-          <strong>Album của bạn chưa có ảnh nào</strong>
-          Sau khi bấm "Xuất ảnh &amp; Tạo QR", toàn bộ ảnh 300 DPI và Boomerang GIF sẽ tự động lưu tại đây!
-        </div>`;
+      albumGrid.appendChild(
+        createEmptyState(
+          "Album của bạn chưa có ảnh nào",
+          'Sau khi bấm "Xuất ảnh & Tạo QR", toàn bộ ảnh 300 DPI và Boomerang GIF sẽ tự động lưu tại đây!'
+        )
+      );
       return;
     }
 
-    albumGrid.innerHTML = state.album
-      .map((item) => {
-        const dt = (item.created_at || "").replace("T", " • ");
-        return `
-          <div class="album-card">
-            <div class="album-thumb" data-open-album="${escapeHtml(item.export_id)}">
-              <img src="${item.image_url}" alt="${escapeHtml(item.frame_name)}" loading="lazy" />
-            </div>
-            <div style="font-weight:800; font-size:13.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
-              ${escapeHtml(item.frame_name)}
-            </div>
-            <div class="album-meta">${escapeHtml(dt)}</div>
-            <div class="album-actions">
-              <button class="btn btn-sm btn-primary" data-open-album="${escapeHtml(item.export_id)}" type="button">🔍 Xem &amp; QR</button>
-              <button class="btn btn-sm btn-danger" data-del-album="${escapeHtml(item.export_id)}" type="button">🗑️ Xóa</button>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
+    state.album.forEach((item) => {
+      const dt = (item.created_at || "").replace("T", " • ");
+      const card = document.createElement("div");
+      card.className = "album-card";
 
-    albumGrid.querySelectorAll("[data-open-album]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const eid = el.getAttribute("data-open-album");
-        const found = state.album.find((x) => x.export_id === eid);
-        if (!found) return;
+      const thumb = document.createElement("div");
+      thumb.className = "album-thumb";
+      const img = document.createElement("img");
+      img.src = safeUrl(item.image_url);
+      img.alt = item.frame_name || "";
+      img.loading = "lazy";
+      thumb.appendChild(img);
+      thumb.addEventListener("click", () => {
         albumModal.classList.add("hidden");
-        showExportModalWithData(found, `📁 ${found.frame_name}`);
+        showExportModalWithData(item, `📁 ${item.frame_name}`);
       });
-    });
 
-    albumGrid.querySelectorAll("[data-del-album]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const eid = btn.getAttribute("data-del-album");
+      const title = document.createElement("div");
+      title.style.fontWeight = "800";
+      title.style.fontSize = "13.5px";
+      title.style.whiteSpace = "nowrap";
+      title.style.overflow = "hidden";
+      title.style.textOverflow = "ellipsis";
+      title.textContent = item.frame_name || "";
+
+      const meta = document.createElement("div");
+      meta.className = "album-meta";
+      meta.textContent = dt;
+
+      const actions = document.createElement("div");
+      actions.className = "album-actions";
+
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn btn-sm btn-primary";
+      openBtn.type = "button";
+      openBtn.textContent = "🔍 Xem & QR";
+      openBtn.addEventListener("click", () => {
+        albumModal.classList.add("hidden");
+        showExportModalWithData(item, `📁 ${item.frame_name}`);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-sm btn-danger";
+      delBtn.type = "button";
+      delBtn.textContent = "🗑️ Xóa";
+      delBtn.addEventListener("click", async () => {
         if (!confirm("Xóa bộ ảnh này khỏi Album của bạn?")) return;
         try {
-          const res = await fetch(`/api/album/${encodeURIComponent(eid)}`, { method: "DELETE" });
+          const res = await fetch(`/api/album/${encodeURIComponent(item.export_id)}`, { method: "DELETE" });
           if (handleAuthFailure(res.status)) return;
           if (!res.ok) throw new Error("Xóa thất bại");
           showToast("🗑️ Đã xóa khỏi Album!");
@@ -1657,6 +1705,10 @@
           showToast("❌ " + err.message);
         }
       });
+
+      actions.append(openBtn, delBtn);
+      card.append(thumb, title, meta, actions);
+      albumGrid.appendChild(card);
     });
   }
 

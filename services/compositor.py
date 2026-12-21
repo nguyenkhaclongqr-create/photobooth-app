@@ -12,6 +12,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 from .storage import DATA_DIR, EXPORTS_DIR, FRAMES_DIR
 
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = [

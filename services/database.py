@@ -278,17 +278,25 @@ def authenticate_local_user(identifier: str, password: str) -> Dict[str, Any]:
         raise ValueError("Vui lòng nhập đầy đủ Email/MSSV và mật khẩu.")
 
     with SessionLocal() as db:
+        # Prefer exact local account (identifier match with a local password)
         user = (
             db.query(User)
-            .filter(or_(User.identifier == ident_clean, User.email == ident_clean))
+            .filter(User.identifier == ident_clean, User.password_hash.isnot(None))
             .first()
         )
         if not user:
-            raise ValueError("Tài khoản không tồn tại hoặc sai mật khẩu.")
-        if not user.password_hash and user.google_id:
-            raise ValueError(
-                "Tài khoản này được tạo qua Google. Vui lòng bấm nút 'Đăng nhập bằng Google'."
+            # Check if only a Google account exists for this email
+            g_only = (
+                db.query(User)
+                .filter(or_(User.identifier == ident_clean, User.email == ident_clean), User.google_id.isnot(None))
+                .first()
             )
+            if g_only:
+                raise ValueError(
+                    "Tài khoản này được tạo qua Google. Vui lòng bấm nút 'Đăng nhập bằng Google'."
+                )
+            raise ValueError("Tài khoản không tồn tại hoặc sai mật khẩu.")
+
         if not verify_password(password, user.password_hash):
             raise ValueError("Tài khoản không tồn tại hoặc sai mật khẩu.")
         return to_session_user(user, provider="local")
@@ -299,24 +307,26 @@ def upsert_google_user(
     email: str,
     full_name: str,
     avatar_url: str = "",
+    email_verified: bool = True,
 ) -> Dict[str, Any]:
+    """
+    Create or update a Google OAuth user WITHOUT auto-linking onto an unverified local
+    password account (prevents account pre-hijacking attacks).
+    """
     gid = str(google_id or "").strip()
+    if not gid:
+        raise ValueError("Thiếu Google User ID.")
+    if not email_verified:
+        raise ValueError("Email Google chưa được xác minh.")
+
     mail = _normalize_identifier(email)
     name_clean = (full_name or "").strip() or (mail.split("@")[0] if mail else "Google User")
     avatar = (avatar_url or "").strip()
 
     with SessionLocal() as db:
+        # 1. Always look up strictly by cryptographic Google `sub` (google_id)
         user = db.query(User).filter(User.google_id == gid).first()
-        if not user and mail:
-            user = (
-                db.query(User)
-                .filter(or_(User.email == mail, User.identifier == mail))
-                .first()
-            )
-
         if user:
-            if not user.google_id and gid:
-                user.google_id = gid
             if mail and not user.email:
                 user.email = mail
             if name_clean:
@@ -326,20 +336,28 @@ def upsert_google_user(
             user.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(user)
-            # Google sign-in always returns student session role="user" unless already seeded admin
             sess = to_session_user(user, provider="google")
             sess["role"] = "user"
             return sess
+
+        # 2. Check whether an unverified local password account pre-registered this email.
+        #    NEVER attach google_id onto that local password account!
+        #    Give the Google account a distinct unique identifier ("google:<gid>") so the
+        #    attacker's local password can NEVER access this Google user's sessions or album.
+        identifier_value = mail or f"google:{gid}"
+        conflict = db.query(User).filter(User.identifier == identifier_value).first()
+        if conflict is not None:
+            identifier_value = f"google:{gid}"
 
         # Hardcode role="user" for Google sign-in
         user = User(
             id=f"usr_{uuid.uuid4().hex[:12]}",
             full_name=name_clean,
-            identifier=mail or f"google_{gid}",
+            identifier=identifier_value,
             email=mail or None,
             mssv=None,
             password_hash=None,
-            google_id=gid or None,
+            google_id=gid,
             avatar_url=avatar,
             role="user",
         )

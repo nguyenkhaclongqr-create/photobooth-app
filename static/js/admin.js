@@ -639,58 +639,81 @@
     }
   }
 
+  function safeUrl(u) {
+    if (typeof u !== "string") return "";
+    if (u.startsWith("/") || u.startsWith("https://") || u.startsWith("http://") || u.startsWith("blob:")) {
+      return u;
+    }
+    return "";
+  }
+
   function renderSavedFrames() {
     savedFramesCount.textContent = `${state.frames.length} khung`;
+    savedFramesGrid.replaceChildren();
     if (!state.frames.length) {
-      savedFramesGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1"><strong>Chưa có khung nào được lưu</strong></div>`;
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.style.gridColumn = "1 / -1";
+      const strong = document.createElement("strong");
+      strong.textContent = "Chưa có khung nào được lưu";
+      empty.appendChild(strong);
+      savedFramesGrid.appendChild(empty);
       return;
     }
 
-    savedFramesGrid.innerHTML = state.frames
-      .map((fr) => {
-        const isEditing = fr.id === state.editingFrameId;
-        const badge = fr.storage === "cloudinary" ? "☁️ Cloud" : (fr.is_default ? "⭐ Mặc định" : "💾 Local");
-        return `
-          <div class="saved-frame-card ${isEditing ? "editing" : ""}">
-            <div class="frame-thumb-wrap">
-              <img src="${fr.image_url}" alt="${escapeHtml(fr.name)}" loading="lazy" />
-            </div>
-            <div class="frame-card-title">${escapeHtml(fr.name)}</div>
-            <div class="frame-card-sub">${fr.slots.length} ô ảnh • ${badge}</div>
-            <div class="saved-frame-actions">
-              <button class="btn btn-sm" data-edit="${escapeHtml(fr.id)}" type="button">✏️ Sửa</button>
-              <button class="btn btn-sm btn-danger" data-delete="${escapeHtml(fr.id)}" type="button">🗑️ Xóa</button>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
+    state.frames.forEach((fr) => {
+      const isEditing = fr.id === state.editingFrameId;
+      const badge = fr.storage === "cloudinary" ? "☁️ Cloud" : (fr.is_default ? "⭐ Mặc định" : "💾 Local");
 
-    savedFramesGrid.querySelectorAll("button[data-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.getAttribute("data-edit");
-        const fr = state.frames.find((x) => x.id === id);
-        if (fr) loadFrameIntoEditor(fr);
-      });
-    });
+      const card = document.createElement("div");
+      card.className = "saved-frame-card" + (isEditing ? " editing" : "");
 
-    savedFramesGrid.querySelectorAll("button[data-delete]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-delete");
-        const fr = state.frames.find((x) => x.id === id);
-        if (!fr) return;
+      const wrap = document.createElement("div");
+      wrap.className = "frame-thumb-wrap";
+      const img = document.createElement("img");
+      img.src = safeUrl(fr.image_url);
+      img.alt = fr.name || "";
+      img.loading = "lazy";
+      wrap.appendChild(img);
+
+      const title = document.createElement("div");
+      title.className = "frame-card-title";
+      title.textContent = fr.name || "";
+
+      const sub = document.createElement("div");
+      sub.className = "frame-card-sub";
+      sub.textContent = `${(fr.slots || []).length} ô ảnh • ${badge}`;
+
+      const actions = document.createElement("div");
+      actions.className = "saved-frame-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.className = "btn btn-sm";
+      editBtn.type = "button";
+      editBtn.textContent = "✏️ Sửa";
+      editBtn.addEventListener("click", () => loadFrameIntoEditor(fr));
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-sm btn-danger";
+      delBtn.type = "button";
+      delBtn.textContent = "🗑️ Xóa";
+      delBtn.addEventListener("click", async () => {
         if (!confirm(`Bạn có chắc muốn xóa mẫu khung "${fr.name}"?`)) return;
         try {
-          const res = await fetch(`/api/frames/${encodeURIComponent(id)}`, { method: "DELETE" });
+          const res = await fetch(`/api/frames/${encodeURIComponent(fr.id)}`, { method: "DELETE" });
           if (handleAdminAuthError(res.status)) return;
           if (!res.ok) throw new Error("Xóa thất bại");
-          if (state.editingFrameId === id) resetEditorToNew();
+          if (state.editingFrameId === fr.id) resetEditorToNew();
           showToast("🗑️ Đã xóa mẫu khung!");
           await fetchFrames();
         } catch (err) {
           showToast("❌ " + err.message);
         }
       });
+
+      actions.append(editBtn, delBtn);
+      card.append(wrap, title, sub, actions);
+      savedFramesGrid.appendChild(card);
     });
   }
 
@@ -740,41 +763,56 @@
   }
 
   function renderAdminSessions() {
+    adminSessionList.replaceChildren();
     if (!state.sessions.length) {
-      adminSessionList.innerHTML = `
-        <div class="empty-state">
-          <strong>Chưa có lượt chụp nào trong hot_folder</strong>
-          Bấm nút <strong>"📷 Chụp giả lập / Tạo ảnh test"</strong> ở trên để tạo ngay 1 bộ ảnh mẫu!
-        </div>`;
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const strong = document.createElement("strong");
+      strong.textContent = "Chưa có lượt chụp nào trong hot_folder";
+      empty.appendChild(strong);
+      empty.appendChild(document.createTextNode('Bấm nút "📷 Chụp giả lập / Tạo ảnh test" ở trên để tạo ngay 1 bộ ảnh mẫu!'));
+      adminSessionList.appendChild(empty);
       return;
     }
 
-    adminSessionList.innerHTML = state.sessions
-      .map((s) => {
-        const firstThumb = s.photos[0] ? s.photos[0].thumb_url : "";
-        return `
-          <div class="session-manage-row">
-            <div class="session-manage-left">
-              ${firstThumb ? `<img class="session-mini-thumb" src="${firstThumb}" alt="" />` : ""}
-              <div>
-                <div style="font-weight:800; font-size:15px;">${escapeHtml(s.name)}</div>
-                <div style="font-size:12.5px; color:var(--text-muted); margin-top:3px;">
-                  🖼️ ${s.photo_count} ảnh • 🕒 ${escapeHtml(s.updated_label)}
-                </div>
-              </div>
-            </div>
-            <button class="btn btn-sm btn-danger" data-del-session="${escapeHtml(s.id)}" type="button">🗑️ Xóa phiên</button>
-          </div>
-        `;
-      })
-      .join("");
+    state.sessions.forEach((s) => {
+      const firstThumb = s.photos[0] ? safeUrl(s.photos[0].thumb_url) : "";
+      const row = document.createElement("div");
+      row.className = "session-manage-row";
 
-    adminSessionList.querySelectorAll("button[data-del-session]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.getAttribute("data-del-session");
-        if (!confirm(`Xóa lượt chụp "${sid}" khỏi hot_folder?`)) return;
+      const left = document.createElement("div");
+      left.className = "session-manage-left";
+      if (firstThumb) {
+        const img = document.createElement("img");
+        img.className = "session-mini-thumb";
+        img.src = firstThumb;
+        img.alt = "";
+        left.appendChild(img);
+      }
+
+      const infoDiv = document.createElement("div");
+      const nameDiv = document.createElement("div");
+      nameDiv.style.fontWeight = "800";
+      nameDiv.style.fontSize = "15px";
+      nameDiv.textContent = s.name || "";
+
+      const metaDiv = document.createElement("div");
+      metaDiv.style.fontSize = "12.5px";
+      metaDiv.style.color = "var(--text-muted)";
+      metaDiv.style.marginTop = "3px";
+      metaDiv.textContent = `🖼️ ${s.photo_count} ảnh • 🕒 ${s.updated_label || ""}`;
+
+      infoDiv.append(nameDiv, metaDiv);
+      left.appendChild(infoDiv);
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-sm btn-danger";
+      delBtn.type = "button";
+      delBtn.textContent = "🗑️ Xóa phiên";
+      delBtn.addEventListener("click", async () => {
+        if (!confirm(`Xóa lượt chụp "${s.id}" khỏi hot_folder?`)) return;
         try {
-          const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+          const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
           if (handleAdminAuthError(res.status)) return;
           if (!res.ok) throw new Error("Không thể xóa phiên");
           showToast("🗑️ Đã xóa lượt chụp!");
@@ -783,6 +821,9 @@
           showToast("❌ " + err.message);
         }
       });
+
+      row.append(left, delBtn);
+      adminSessionList.appendChild(row);
     });
   }
 
@@ -905,8 +946,8 @@
         adminAppShell.classList.add("hidden");
         adminLoginGate.classList.remove("hidden");
         if (!data.admin_configured) {
-          adminLoginAlert.innerHTML =
-            "⚠️ <strong>Chưa cấu hình tài khoản Admin trên máy chủ.</strong> Hãy thêm biến môi trường <code>ADMIN_USERNAME</code> và <code>ADMIN_PASSWORD</code> (trên Render hoặc môi trường máy bạn) rồi khởi động lại.";
+          adminLoginAlert.textContent =
+            "⚠️ Chưa cấu hình tài khoản Admin trên máy chủ. Hãy thêm biến môi trường ADMIN_USERNAME và ADMIN_PASSWORD rồi khởi động lại.";
           adminLoginAlert.classList.remove("hidden");
         }
         return;

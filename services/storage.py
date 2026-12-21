@@ -17,6 +17,7 @@ THUMBS_DIR = BASE_DIR / "data" / "thumbs"
 FRAMES_JSON = DATA_DIR / "frames.json"
 SETTINGS_JSON = DATA_DIR / "settings.json"
 EXPORTS_JSON = DATA_DIR / "exports.json"
+SESSION_OWNERS_JSON = DATA_DIR / "session_owners.json"
 
 _lock = threading.RLock()
 
@@ -261,16 +262,14 @@ def get_export(export_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _matches_owner(rec: Dict[str, Any], user_id: str, user_email: str = "", google_id: str = "") -> bool:
+    """
+    Strictly match album ownership by unique user_id (or legacy google_id).
+    Never match solely by unverified email to prevent pre-hijacking cross-account album leakage.
+    """
     uid = str(user_id or "").strip()
-    email = str(user_email or "").strip().lower()
     gid = str(google_id or "").strip()
     rec_uid = str(rec.get("user_id") or "")
-    rec_email = str(rec.get("user_email") or "").lower()
-    return bool(
-        (uid and rec_uid == uid)
-        or (gid and rec_uid == gid)
-        or (email and rec_email == email)
-    )
+    return bool((uid and rec_uid == uid) or (gid and rec_uid == gid))
 
 
 def list_user_exports(user_id: str, user_email: str = "", google_id: str = "") -> List[Dict[str, Any]]:
@@ -311,3 +310,38 @@ def delete_user_export(export_id: str, user_id: str, user_email: str = "", googl
                     except OSError:
                         pass
         return True
+
+
+# ---------- Session Ownership Registry (IDOR Protection) ----------
+
+def register_session_owner(session_id: str, owner_user_id: str) -> None:
+    """Bind a user-created upload/camera session to its owner's user_id."""
+    if not session_id or not owner_user_id:
+        return
+    with _lock:
+        owners = _read_json(SESSION_OWNERS_JSON, {})
+        owners[session_id] = str(owner_user_id)
+        if len(owners) > 2000:
+            # Keep most recent 2000 entries
+            keys = list(owners.keys())[:-2000]
+            for k in keys:
+                owners.pop(k, None)
+        _write_json(SESSION_OWNERS_JSON, owners)
+
+
+def get_session_owner(session_id: str) -> Optional[str]:
+    """Return owner user_id for a private user session, or None for shared studio/mock sessions."""
+    if not session_id:
+        return None
+    with _lock:
+        owners = _read_json(SESSION_OWNERS_JSON, {})
+        val = owners.get(session_id)
+        return str(val) if val else None
+
+
+def remove_session_owner(session_id: str) -> None:
+    with _lock:
+        owners = _read_json(SESSION_OWNERS_JSON, {})
+        if session_id in owners:
+            owners.pop(session_id, None)
+            _write_json(SESSION_OWNERS_JSON, owners)

@@ -9,6 +9,12 @@ from PIL import Image
 
 from .storage import FRAMES_DIR
 
+# Defensive limits against oversized uploads & decompression bombs
+MAX_FRAME_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB max for a PNG frame
+MAX_FRAME_DIMENSION = 5000
+MIN_FRAME_DIMENSION = 100
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 
 def _get_cloudinary_creds():
     cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
@@ -35,23 +41,51 @@ def _configure_cloudinary() -> None:
 
 def upload_frame_png(raw_bytes: bytes) -> Dict[str, Any]:
     """
-    Validate PNG bytes via Pillow (convert to RGBA PNG).
-    - If Cloudinary env vars are set: upload to Cloudinary and return secure_url + public_id.
-    - Otherwise (local dev fallback): save inside local frames_assets/ directory.
+    Strictly validate uploaded frame via Pillow:
+    - Enforces 10 MB max byte size
+    - Verifies actual PNG binary signature/format (rejects disguised non-PNG files)
+    - Enforces safe pixel bounds against decompression bombs
+    - Re-encodes cleanly to RGBA PNG (stripping untrusted ancillary chunks/metadata)
+    Uploads to Cloudinary when configured, otherwise falls back to local frames_assets/.
     """
     if not raw_bytes:
         raise ValueError("File ảnh trống")
-    if len(raw_bytes) > 30 * 1024 * 1024:
-        raise ValueError("File ảnh quá lớn (tối đa 30MB)")
+    if len(raw_bytes) > MAX_FRAME_UPLOAD_BYTES:
+        raise ValueError("File khung PNG quá lớn (tối đa 10MB)")
 
-    # Validate & normalize to clean RGBA PNG
+    # Quick PNG magic bytes check before Pillow decode
+    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Chỉ chấp nhận file khung định dạng PNG hợp lệ (.png)")
+
+    # Structural verification pass
+    try:
+        with Image.open(BytesIO(raw_bytes)) as probe:
+            if (probe.format or "").upper() != "PNG":
+                raise ValueError("File tải lên không phải định dạng PNG hợp lệ")
+            probe.verify()
+    except ValueError:
+        raise
+    except Image.DecompressionBombError:
+        raise ValueError("File PNG có độ phân giải quá lớn (nghi ngờ decompression bomb)")
+    except Exception as exc:
+        raise ValueError(f"File PNG bị hỏng hoặc không hợp lệ: {exc}")
+
+    # Full decode + dimension check + clean RGBA re-encode
     png_buf = BytesIO()
     try:
         with Image.open(BytesIO(raw_bytes)) as img:
+            w, h = img.size
+            if w < MIN_FRAME_DIMENSION or h < MIN_FRAME_DIMENSION:
+                raise ValueError(f"Kích thước khung quá nhỏ (tối thiểu {MIN_FRAME_DIMENSION}×{MIN_FRAME_DIMENSION}px)")
+            if w > MAX_FRAME_DIMENSION or h > MAX_FRAME_DIMENSION:
+                raise ValueError(f"Kích thước khung quá lớn (tối đa {MAX_FRAME_DIMENSION}×{MAX_FRAME_DIMENSION}px)")
             rgba = img.convert("RGBA")
             rgba.save(png_buf, format="PNG")
+    except ValueError:
+        raise
     except Exception as exc:
-        raise ValueError(f"File ảnh không hợp lệ (hãy chọn file PNG): {exc}")
+        raise ValueError(f"Không thể xử lý file PNG: {exc}")
+
     png_bytes = png_buf.getvalue()
 
     if is_cloudinary_configured():

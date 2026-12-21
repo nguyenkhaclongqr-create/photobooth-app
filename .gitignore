@@ -32,5 +32,6 @@ data/thumbs/
 data/frame_cache/
 data/exports.json
 data/settings.json
+data/session_owners.json
 data/photobooth.db
 data/*.db-journal

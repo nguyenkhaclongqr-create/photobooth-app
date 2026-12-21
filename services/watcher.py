@@ -12,6 +12,8 @@ from watchdog.observers import Observer
 
 from .storage import HOT_FOLDER_DIR, THUMBS_DIR
 
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 ROOT_SESSION_ID = "__root__"
 
