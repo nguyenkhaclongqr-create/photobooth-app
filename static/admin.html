@@ -64,7 +64,8 @@
     <!-- Tabs -->
     <div class="admin-tabs">
       <button class="tab-btn active" data-tab="editor" type="button">🖼️ Trình Tạo &amp; Quản Lý Khung</button>
-      <button class="tab-btn" data-tab="sessions" type="button">📸 Chụp Giả Lập &amp; Thư Mục Ảnh</button>
+      <button class="tab-btn" data-tab="tether" type="button">📷 Máy Ảnh (Tether Mode)</button>
+      <button class="tab-btn" data-tab="sessions" type="button">📁 Chụp Giả Lập &amp; Thư Mục Ảnh</button>
       <button class="tab-btn" data-tab="settings" type="button">⚙️ Cài Đặt Studio &amp; Mã QR</button>
     </div>
 
@@ -199,6 +200,111 @@
           <span class="pill" id="savedFramesCount">0 khung</span>
         </div>
         <div class="saved-frames-grid" id="savedFramesGrid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 1B: CAMERA TETHER MODE (ADMIN ONLY) -->
+    <section class="tab-panel hidden" id="tab-tether">
+      <div class="section-card">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">📷</span>
+            Chế độ chụp bằng máy ảnh (Camera Tether Mode)
+          </h2>
+          <span class="pill" id="tetherWatcherPill">⚪ Đang chờ watcher.py...</span>
+        </div>
+
+        <!-- Master ON/OFF Toggle -->
+        <div class="tether-hero" id="tetherHeroBox">
+          <div>
+            <div style="font-size:17px; font-weight:800;" id="tetherModeHeadline">
+              Chế độ chụp bằng máy ảnh đang TẮT
+            </div>
+            <div style="font-size:13px; color:var(--text-muted); margin-top:4px;" id="tetherModeSub">
+              Bật công tắc để nhận ảnh tự động từ Canon EOS Utility / Nikon NX Tether qua <code>C:\Photobooth_HotFolder</code> và tạo Video MP4 3 vòng bằng FFmpeg.
+            </div>
+          </div>
+          <label class="switch-wrap">
+            <span style="font-weight:800; font-size:15px;" id="tetherSwitchLabel">TẮT</span>
+            <input type="checkbox" class="switch-input" id="chkTetherMode" />
+          </label>
+        </div>
+
+        <!-- Active Session Controls & QR -->
+        <div class="tether-grid" id="tetherActiveArea">
+          <div>
+            <div class="tether-status-cards">
+              <div class="tether-stat">
+                <div class="tether-stat-label">Trạng thái kết nối</div>
+                <div class="tether-stat-val" id="tetherConnVal">Chưa bật</div>
+              </div>
+              <div class="tether-stat">
+                <div class="tether-stat-label">Thư mục Hot-Folder (Windows)</div>
+                <div class="tether-stat-val" style="font-size:13.5px;">C:\Photobooth_HotFolder</div>
+              </div>
+              <div class="tether-stat">
+                <div class="tether-stat-label">Số ảnh đã nhận lượt này</div>
+                <div class="tether-stat-val" id="tetherPhotoProgress">0 / 6 ảnh</div>
+              </div>
+              <div class="tether-stat">
+                <div class="tether-stat-label">Video MP4 (3 vòng)</div>
+                <div class="tether-stat-val" id="tetherVideoStatus">⏳ Chờ đủ ảnh</div>
+              </div>
+            </div>
+
+            <!-- New Session Action Bar -->
+            <div style="background:rgba(15,23,42,0.68); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:16px;">
+              <label class="form-label" for="tetherLabelInput">Tách lượt chụp cho sinh viên tiếp theo</label>
+              <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                <input class="form-input" id="tetherLabelInput" type="text" placeholder="Tên sinh viên / nhóm (tùy chọn)..." style="flex:1; min-width:180px;" />
+                <input class="form-input" id="tetherLimitInput" type="number" min="2" max="20" value="6" title="Số ảnh tạo video MP4" style="width:92px;" />
+                <button class="btn btn-success" id="btnNewTetherSession" type="button">➕ Tạo lượt chụp mới</button>
+              </div>
+            </div>
+
+            <!-- Live Received Photos & Video Preview -->
+            <div style="margin-bottom:16px;">
+              <div style="font-weight:800; font-size:14.5px; margin-bottom:6px;">
+                🖼️ Ảnh vừa nhận từ máy ảnh (<span id="tetherActiveIdLabel">chưa có lượt</span>)
+              </div>
+              <div class="tether-photos-grid" id="tetherPhotosGrid"></div>
+              <div id="tetherVideoPreviewWrap" class="hidden" style="margin-top:14px;">
+                <video id="tetherAdminVideo" controls loop muted playsinline style="width:100%; max-height:320px; border-radius:12px; background:#000;"></video>
+              </div>
+            </div>
+
+            <!-- Watcher.py Token & Setup Box -->
+            <div class="info-box">
+              <strong>🔑 Mã xác thực cho script <code>watcher.py</code> trên Laptop Windows:</strong>
+              <div class="token-row" style="margin-top:8px;">
+                <input class="form-input" id="tetherTokenInput" type="password" readonly style="flex:1; min-width:200px; font-family:monospace;" />
+                <button class="btn btn-sm" id="btnToggleTokenVis" type="button">👁️ Hiện</button>
+                <button class="btn btn-sm btn-primary" id="btnCopyTetherToken" type="button">📋 Copy Token</button>
+                <button class="btn btn-sm btn-danger" id="btnRotateTetherToken" type="button">🔄 Tạo lại</button>
+              </div>
+              <div style="margin-top:8px; font-size:12.5px; color:#bae6fd;">
+                Lệnh chạy nhanh trên laptop Windows:<br />
+                <code id="watcherCmdHint">python watcher.py --server ... --token ...</code>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Column: Student QR Code for Tether Album & MP4 -->
+          <div class="tether-qr-card">
+            <span class="pill ready">📱 QR Tải Album &amp; Video MP4</span>
+            <strong style="font-size:16px;" id="tetherQrSessionTitle">Chưa có lượt chụp</strong>
+            <div class="qr-box hidden" id="tetherQrBox">
+              <img id="tetherQrImg" src="" alt="Mã QR Album Máy Ảnh" />
+            </div>
+            <div class="qr-url hidden" id="tetherQrUrl"></div>
+            <a class="btn btn-primary btn-sm hidden" id="btnOpenTetherAlbum" href="#" target="_blank" rel="noopener">
+              🔗 Mở trang tải Album lượt này
+            </a>
+            <div style="font-size:12.5px; color:var(--text-muted);">
+              Sinh viên quét mã QR này để tải toàn bộ ảnh gốc từ máy ảnh và Video MP4 3 vòng ngay trên điện thoại!
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 

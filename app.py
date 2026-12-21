@@ -1,8 +1,10 @@
 import asyncio
+import hmac
 import json
 import os
 import secrets
 import shutil
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -36,13 +38,24 @@ from services.database import (
     authenticate_admin_user,
     authenticate_local_user,
     create_db_frame,
+    create_tether_session,
     delete_db_frame,
+    get_active_tether_session_id,
+    get_camera_tether_mode,
     get_db_frame,
+    get_or_create_tether_token,
+    get_tether_photo_limit,
+    get_tether_session,
     init_db,
     is_admin_env_configured,
     list_db_frames,
+    list_tether_sessions,
     register_local_user,
+    rotate_tether_token,
     seed_admin_from_env,
+    set_camera_tether_mode,
+    set_tether_photo_limit,
+    set_tether_session_video,
     update_db_frame,
     upsert_google_user,
 )
@@ -94,9 +107,14 @@ IS_HTTPS_ENV = bool(
 )
 
 MAX_USER_PHOTO_BYTES = 15 * 1024 * 1024  # 15 MB per uploaded/captured student photo
+MAX_TETHER_PHOTO_BYTES = 20 * 1024 * 1024  # 20 MB per DSLR JPEG upload
+MAX_TETHER_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB per FFmpeg MP4 upload
 MAX_USER_PHOTO_DIMENSION = 5000  # Max width or height (px) against decompression bombs
 ALLOWED_PHOTO_FORMATS = {"JPEG", "PNG", "WEBP", "BMP"}
 Image.MAX_IMAGE_PIXELS = 25_000_000
+
+# Live heartbeat timestamp from laptop watcher.py (monotonic seconds)
+_watcher_last_heartbeat: float = 0.0
 
 
 def _build_allowed_cors_origins() -> List[str]:
@@ -322,6 +340,27 @@ def require_admin_user(request: Request) -> Dict[str, Any]:
     )
 
 
+def require_tether_or_admin(request: Request) -> Dict[str, Any]:
+    """
+    Authenticate requests from the laptop watcher.py script (via X-Tether-Token header)
+    or from a logged-in Admin session. Constant-time comparison prevents timing attacks.
+    """
+    admin = _get_session_admin(request)
+    if admin:
+        return admin
+
+    provided = (request.headers.get("x-tether-token") or "").strip()
+    if provided:
+        expected = get_or_create_tether_token()
+        if expected and hmac.compare_digest(provided, expected):
+            return {"id": "tether_watcher", "role": "admin", "provider": "tether_token"}
+        raise HTTPException(status_code=401, detail="Tether API Token không hợp lệ.")
+
+    if _get_session_user(request):
+        raise HTTPException(status_code=403, detail="Chỉ Admin hoặc Tether Watcher được phép truy cập.")
+    raise HTTPException(status_code=401, detail="Thiếu X-Tether-Token hoặc phiên đăng nhập Admin.")
+
+
 class AdminLoginPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str
@@ -522,6 +561,11 @@ async def page_download(export_id: str):
     return FileResponse(STATIC_DIR / "download.html")
 
 
+@app.get("/tether/{session_id}", response_class=HTMLResponse)
+async def page_tether_album(session_id: str):
+    return FileResponse(STATIC_DIR / "tether_album.html")
+
+
 # ---------- Live SSE Stream ----------
 
 @app.get("/api/events")
@@ -560,8 +604,11 @@ async def sse_events(request: Request):
 # ---------- System Info & Settings (Admin-compatible) ----------
 
 class SettingsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     public_base_url: Optional[str] = None
     studio_name: Optional[str] = None
+    camera_tether_mode: Optional[bool] = None
+    tether_photo_limit: Optional[int] = None
 
 
 @app.get("/api/info")
@@ -594,9 +641,332 @@ async def api_save_settings(
     payload: SettingsPayload,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    updated = save_settings(payload.model_dump(exclude_none=True))
+    data = payload.model_dump(exclude_none=True)
+    if "camera_tether_mode" in data:
+        set_camera_tether_mode(bool(data.pop("camera_tether_mode")))
+    if "tether_photo_limit" in data:
+        set_tether_photo_limit(int(data.pop("tether_photo_limit")))
+    updated = save_settings(data)
+    updated["camera_tether_mode"] = get_camera_tether_mode()
+    updated["tether_photo_limit"] = get_tether_photo_limit()
     _broadcast_event("settings_updated")
+    _broadcast_event("tether_updated")
     return {"ok": True, "settings": updated}
+
+
+# ---------- Camera Tether Mode (Admin-Only Control + Watcher Upload APIs) ----------
+
+def _get_tether_session_photos(session_id: str) -> List[Dict[str, Any]]:
+    if not session_id:
+        return []
+    safe_id = Path(session_id).name
+    if safe_id != session_id or safe_id.startswith("."):
+        return []
+    folder = (HOT_FOLDER_DIR / safe_id).resolve()
+    if folder.parent != HOT_FOLDER_DIR.resolve() or not folder.exists() or not folder.is_dir():
+        return []
+    imgs = sorted(
+        [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}],
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    return [
+        {
+            "filename": p.name,
+            "url": f"/api/tether/album/{quote(safe_id)}/photo/{quote(p.name)}",
+            "admin_thumb_url": f"/api/thumb/{quote(safe_id)}/{quote(p.name)}",
+        }
+        for p in imgs
+    ]
+
+
+def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
+    enabled = get_camera_tether_mode()
+    photo_limit = get_tether_photo_limit()
+    active_sid = get_active_tether_session_id()
+    active_meta = get_tether_session(active_sid) if active_sid else None
+
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+
+    now_mono = time.monotonic()
+    last_seen_sec = int(now_mono - _watcher_last_heartbeat) if _watcher_last_heartbeat > 0 else None
+    watcher_connected = bool(last_seen_sec is not None and last_seen_sec <= 12)
+
+    active_photos = _get_tether_session_photos(active_sid) if active_meta else []
+    video_fname = (active_meta or {}).get("video_filename") or ""
+    has_video = bool(video_fname and (EXPORTS_DIR / video_fname).exists())
+
+    qr_url = f"{base_url}/tether/{active_sid}" if active_meta else ""
+    qr_data_uri = generate_qr_data_uri(qr_url) if qr_url else ""
+
+    recent = []
+    for item in list_tether_sessions(limit=10):
+        p_list = _get_tether_session_photos(item["id"])
+        vf = item.get("video_filename") or ""
+        recent.append({
+            **item,
+            "photo_count": len(p_list),
+            "has_video": bool(vf and (EXPORTS_DIR / vf).exists()),
+            "qr_url": f"{base_url}/tether/{item['id']}",
+        })
+
+    return {
+        "ok": True,
+        "camera_tether_mode": enabled,
+        "tether_photo_limit": photo_limit,
+        "active_session_id": active_sid if active_meta else "",
+        "active_session": {
+            **(active_meta or {}),
+            "photo_count": len(active_photos),
+            "photos": active_photos,
+            "has_video": has_video,
+            "video_url": f"/api/tether/album/{quote(active_sid)}/video" if (active_meta and has_video) else None,
+            "qr_url": qr_url,
+            "qr_data_uri": qr_data_uri,
+        } if active_meta else None,
+        "watcher_connected": watcher_connected,
+        "watcher_last_seen_seconds": last_seen_sec,
+        "tether_token": get_or_create_tether_token(),
+        "tether_token_from_env": bool(os.environ.get("TETHER_API_KEY", "").strip()),
+        "server_base_url": base_url,
+        "recent_sessions": recent,
+    }
+
+
+class TetherModePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    photo_limit: Optional[int] = None
+
+
+class NewTetherSessionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = ""
+    photo_limit: Optional[int] = None
+
+
+@app.get("/api/admin/tether")
+async def api_admin_get_tether(
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    return _build_tether_admin_snapshot(request)
+
+
+@app.post("/api/admin/tether-mode")
+async def api_admin_set_tether_mode(
+    payload: TetherModePayload,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    if payload.photo_limit is not None:
+        set_tether_photo_limit(payload.photo_limit)
+    set_camera_tether_mode(payload.enabled)
+
+    # Auto-create an active tether session when turning ON if none exists yet
+    if payload.enabled:
+        active_sid = get_active_tether_session_id()
+        if not active_sid or not get_tether_session(active_sid):
+            created = create_tether_session(photo_limit=get_tether_photo_limit())
+            (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
+
+    _broadcast_event("tether_updated")
+    _broadcast_event("sessions_updated")
+    return _build_tether_admin_snapshot(request)
+
+
+@app.post("/api/admin/tether/new-session")
+async def api_admin_new_tether_session(
+    request: Request,
+    payload: Optional[NewTetherSessionPayload] = None,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    limit = payload.photo_limit if (payload and payload.photo_limit is not None) else get_tether_photo_limit()
+    if payload and payload.photo_limit is not None:
+        set_tether_photo_limit(limit)
+    label = payload.label if payload else ""
+    created = create_tether_session(label=label, photo_limit=limit)
+    (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
+    _broadcast_event("tether_updated")
+    _broadcast_event("sessions_updated")
+    return _build_tether_admin_snapshot(request)
+
+
+@app.post("/api/admin/tether/rotate-token")
+async def api_admin_rotate_tether_token(
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    rotate_tether_token()
+    return _build_tether_admin_snapshot(request)
+
+
+@app.get("/api/tether/status")
+async def api_tether_watcher_status(
+    caller: Dict[str, Any] = Depends(require_tether_or_admin),
+):
+    """Polled by laptop watcher.py to check camera_tether_mode & active_session_id."""
+    global _watcher_last_heartbeat
+    _watcher_last_heartbeat = time.monotonic()
+
+    enabled = get_camera_tether_mode()
+    active_sid = get_active_tether_session_id()
+    meta = get_tether_session(active_sid) if active_sid else None
+    photos = _get_tether_session_photos(active_sid) if meta else []
+    vf = (meta or {}).get("video_filename") or ""
+    return {
+        "ok": True,
+        "camera_tether_mode": enabled,
+        "active_session_id": active_sid if meta else "",
+        "photo_limit": (meta or {}).get("photo_limit") or get_tether_photo_limit(),
+        "current_photo_count": len(photos),
+        "has_video": bool(vf and (EXPORTS_DIR / vf).exists()),
+    }
+
+
+@app.post("/api/tether/upload-photo")
+async def api_tether_upload_photo(
+    file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    caller: Dict[str, Any] = Depends(require_tether_or_admin),
+):
+    """Receive DSLR JPG/JPEG shot automatically from Windows watcher.py into active_session_id."""
+    global _watcher_last_heartbeat
+    _watcher_last_heartbeat = time.monotonic()
+
+    if not get_camera_tether_mode():
+        raise HTTPException(status_code=409, detail="Chế độ chụp máy ảnh (Tether Mode) đang TẮT trên /admin.")
+
+    target_sid = (session_id or get_active_tether_session_id() or "").strip()
+    meta = get_tether_session(target_sid)
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh (active_session_id) hợp lệ.")
+
+    raw = await _read_upload_limited(file, MAX_TETHER_PHOTO_BYTES)
+    if not raw:
+        raise HTTPException(status_code=400, detail="File ảnh trống")
+
+    session_dir = (HOT_FOLDER_DIR / target_sid).resolve()
+    if session_dir.parent != HOT_FOLDER_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Tên phiên không hợp lệ")
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with Image.open(BytesIO(raw)) as img:
+            if (img.format or "").upper() not in ALLOWED_PHOTO_FORMATS:
+                raise HTTPException(status_code=400, detail="Chỉ chấp nhận ảnh JPG/PNG/WEBP hợp lệ")
+            if img.width > 8000 or img.height > 8000:
+                raise HTTPException(status_code=400, detail="Độ phân giải ảnh vượt giới hạn cho phép")
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+            existing_count = len(_get_tether_session_photos(target_sid))
+            fname = f"DSLR_{existing_count + 1:02d}_{uuid.uuid4().hex[:6]}.jpg"
+            img.save(session_dir / fname, "JPEG", quality=93, optimize=True)
+    except HTTPException:
+        raise
+    except Image.DecompressionBombError:
+        raise HTTPException(status_code=400, detail="Ảnh vượt quá giới hạn pixel an toàn")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh DSLR: {exc}")
+
+    total_now = len(_get_tether_session_photos(target_sid))
+    _broadcast_event("sessions_updated", {"session_id": target_sid})
+    _broadcast_event("tether_updated", {"session_id": target_sid})
+    return {
+        "ok": True,
+        "session_id": target_sid,
+        "filename": fname,
+        "current_photo_count": total_now,
+        "photo_limit": meta["photo_limit"],
+    }
+
+
+@app.post("/api/tether/upload-video")
+async def api_tether_upload_video(
+    file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    caller: Dict[str, Any] = Depends(require_tether_or_admin),
+):
+    """Receive auto-generated 3-loop H.264 MP4 video from Windows watcher.py for a tether session."""
+    global _watcher_last_heartbeat
+    _watcher_last_heartbeat = time.monotonic()
+
+    target_sid = (session_id or get_active_tether_session_id() or "").strip()
+    meta = get_tether_session(target_sid)
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh hợp lệ.")
+
+    raw = await _read_upload_limited(file, MAX_TETHER_VIDEO_BYTES)
+    if len(raw) < 16 or b"ftyp" not in raw[:32]:
+        raise HTTPException(status_code=400, detail="File video không đúng định dạng MP4 hợp lệ.")
+
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    video_fname = f"tether_video_{target_sid}.mp4"
+    dest = (EXPORTS_DIR / video_fname).resolve()
+    if dest.parent != EXPORTS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Tên file video không hợp lệ")
+    dest.write_bytes(raw)
+    set_tether_session_video(target_sid, video_fname)
+
+    _broadcast_event("tether_updated", {"session_id": target_sid})
+    return {
+        "ok": True,
+        "session_id": target_sid,
+        "video_url": f"/api/tether/album/{quote(target_sid)}/video",
+    }
+
+
+# ---------- Public QR Tether Album Downloads (Only for DB-registered Tether Sessions) ----------
+
+@app.get("/api/tether/album/{session_id}")
+async def api_public_tether_album(session_id: str):
+    meta = get_tether_session(session_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh này.")
+    photos = _get_tether_session_photos(session_id)
+    vf = meta.get("video_filename") or ""
+    has_video = bool(vf and (EXPORTS_DIR / vf).exists())
+    return {
+        "ok": True,
+        "session_id": meta["id"],
+        "label": meta["label"],
+        "photo_limit": meta["photo_limit"],
+        "created_at": meta["created_at"],
+        "photos": [
+            {
+                "filename": p["filename"],
+                "url": p["url"],
+            }
+            for p in photos
+        ],
+        "video_url": f"/api/tether/album/{quote(session_id)}/video" if has_video else None,
+    }
+
+
+@app.get("/api/tether/album/{session_id}/photo/{filename}")
+async def api_public_tether_photo(session_id: str, filename: str):
+    if not get_tether_session(session_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp")
+    path = resolve_photo_path(session_id, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
+    return FileResponse(path, media_type="image/jpeg", filename=path.name)
+
+
+@app.get("/api/tether/album/{session_id}/video")
+async def api_public_tether_video(session_id: str):
+    meta = get_tether_session(session_id)
+    if not meta or not meta.get("video_filename"):
+        raise HTTPException(status_code=404, detail="Video lượt chụp chưa sẵn sàng.")
+    vpath = (EXPORTS_DIR / meta["video_filename"]).resolve()
+    if vpath.parent != EXPORTS_DIR.resolve() or not vpath.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file video.")
+    return FileResponse(
+        vpath,
+        media_type="video/mp4",
+        filename=f"Photobooth_DSLR_{session_id}.mp4",
+        headers={"Content-Disposition": f'inline; filename="Photobooth_DSLR_{session_id}.mp4"'},
+    )
 
 
 # ---------- Admin Sessions & Photo Serving (Protected RBAC for /admin) ----------

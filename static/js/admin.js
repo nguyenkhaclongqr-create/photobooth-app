@@ -84,6 +84,33 @@
   const settingPublicUrl = document.getElementById("settingPublicUrl");
   const btnSaveSettings = document.getElementById("btnSaveSettings");
 
+  // DOM: Camera Tether Mode
+  const chkTetherMode = document.getElementById("chkTetherMode");
+  const tetherHeroBox = document.getElementById("tetherHeroBox");
+  const tetherModeHeadline = document.getElementById("tetherModeHeadline");
+  const tetherSwitchLabel = document.getElementById("tetherSwitchLabel");
+  const tetherWatcherPill = document.getElementById("tetherWatcherPill");
+  const tetherConnVal = document.getElementById("tetherConnVal");
+  const tetherPhotoProgress = document.getElementById("tetherPhotoProgress");
+  const tetherVideoStatus = document.getElementById("tetherVideoStatus");
+  const tetherLabelInput = document.getElementById("tetherLabelInput");
+  const tetherLimitInput = document.getElementById("tetherLimitInput");
+  const btnNewTetherSession = document.getElementById("btnNewTetherSession");
+  const tetherActiveIdLabel = document.getElementById("tetherActiveIdLabel");
+  const tetherPhotosGrid = document.getElementById("tetherPhotosGrid");
+  const tetherVideoPreviewWrap = document.getElementById("tetherVideoPreviewWrap");
+  const tetherAdminVideo = document.getElementById("tetherAdminVideo");
+  const tetherTokenInput = document.getElementById("tetherTokenInput");
+  const btnToggleTokenVis = document.getElementById("btnToggleTokenVis");
+  const btnCopyTetherToken = document.getElementById("btnCopyTetherToken");
+  const btnRotateTetherToken = document.getElementById("btnRotateTetherToken");
+  const watcherCmdHint = document.getElementById("watcherCmdHint");
+  const tetherQrSessionTitle = document.getElementById("tetherQrSessionTitle");
+  const tetherQrBox = document.getElementById("tetherQrBox");
+  const tetherQrImg = document.getElementById("tetherQrImg");
+  const tetherQrUrl = document.getElementById("tetherQrUrl");
+  const btnOpenTetherAlbum = document.getElementById("btnOpenTetherAlbum");
+
   const toastEl = document.getElementById("toast");
   let toastTimer = null;
 
@@ -862,6 +889,172 @@
     }
   });
 
+  // ---------- Camera Tether Mode (Admin Only) ----------
+  let tetherPollTimer = null;
+
+  function renderTetherSnapshot(data) {
+    if (!data) return;
+    const on = Boolean(data.camera_tether_mode);
+    chkTetherMode.checked = on;
+    tetherHeroBox.classList.toggle("active", on);
+    tetherSwitchLabel.textContent = on ? "ĐANG BẬT" : "TẮT";
+    tetherModeHeadline.textContent = on
+      ? "🟢 Chế độ chụp bằng máy ảnh đang BẬT — Sẵn sàng nhận ảnh DSLR"
+      : "Chế độ chụp bằng máy ảnh đang TẮT";
+
+    if (data.watcher_connected) {
+      tetherWatcherPill.textContent = `🟢 Laptop watcher.py đã kết nối (${data.watcher_last_seen_seconds}s trước)`;
+      tetherWatcherPill.classList.add("ready");
+      tetherConnVal.textContent = on ? "🟢 Đang kết nối máy ảnh" : "🟡 Watcher sẵn sàng (Tether TẮT)";
+    } else {
+      tetherWatcherPill.textContent = "⚪ Đang chờ watcher.py trên laptop...";
+      tetherWatcherPill.classList.remove("ready");
+      tetherConnVal.textContent = on ? "🟡 Chờ watcher.py kết nối" : "⚪ Đang tắt";
+    }
+
+    tetherLimitInput.value = String(data.tether_photo_limit || 6);
+    tetherTokenInput.value = data.tether_token || "";
+    btnRotateTetherToken.disabled = Boolean(data.tether_token_from_env);
+    watcherCmdHint.textContent = `python watcher.py --server ${data.server_base_url || window.location.origin} --token <TETHER_TOKEN>`;
+
+    const sess = data.active_session;
+    tetherPhotosGrid.replaceChildren();
+    if (!sess) {
+      tetherActiveIdLabel.textContent = "chưa có lượt";
+      tetherPhotoProgress.textContent = `0 / ${data.tether_photo_limit || 6} ảnh`;
+      tetherVideoStatus.textContent = "⏳ Chưa tạo lượt";
+      tetherQrSessionTitle.textContent = "Bật Tether Mode hoặc bấm 'Tạo lượt chụp mới'";
+      tetherQrBox.classList.add("hidden");
+      tetherQrUrl.classList.add("hidden");
+      btnOpenTetherAlbum.classList.add("hidden");
+      tetherVideoPreviewWrap.classList.add("hidden");
+      return;
+    }
+
+    tetherActiveIdLabel.textContent = sess.id;
+    tetherPhotoProgress.textContent = `${sess.photo_count || 0} / ${sess.photo_limit || 6} ảnh`;
+    tetherVideoStatus.textContent = sess.has_video ? "✅ Video MP4 đã sẵn sàng" : `⏳ Chờ đủ ${sess.photo_limit || 6} ảnh`;
+    tetherQrSessionTitle.textContent = sess.label || sess.id;
+
+    if (sess.qr_data_uri) {
+      tetherQrImg.src = sess.qr_data_uri;
+      tetherQrUrl.textContent = sess.qr_url || "";
+      btnOpenTetherAlbum.href = safeUrl(sess.qr_url || "");
+      tetherQrBox.classList.remove("hidden");
+      tetherQrUrl.classList.remove("hidden");
+      btnOpenTetherAlbum.classList.remove("hidden");
+    }
+
+    (sess.photos || []).forEach((p) => {
+      const img = document.createElement("img");
+      img.src = safeUrl(p.admin_thumb_url || p.url);
+      img.alt = p.filename || "";
+      img.loading = "lazy";
+      tetherPhotosGrid.appendChild(img);
+    });
+
+    if (sess.has_video && sess.video_url) {
+      if (tetherAdminVideo.getAttribute("data-src") !== sess.video_url) {
+        tetherAdminVideo.setAttribute("data-src", sess.video_url);
+        tetherAdminVideo.src = safeUrl(sess.video_url);
+      }
+      tetherVideoPreviewWrap.classList.remove("hidden");
+    } else {
+      tetherVideoPreviewWrap.classList.add("hidden");
+    }
+  }
+
+  async function fetchTetherStatus() {
+    try {
+      const res = await fetch("/api/admin/tether");
+      if (handleAdminAuthError(res.status)) return;
+      if (!res.ok) return;
+      const data = await res.json();
+      renderTetherSnapshot(data);
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  chkTetherMode.addEventListener("change", async () => {
+    const enabled = chkTetherMode.checked;
+    const limit = Number(tetherLimitInput.value) || 6;
+    chkTetherMode.disabled = true;
+    try {
+      const res = await fetch("/api/admin/tether-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, photo_limit: limit }),
+      });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể đổi chế độ Tether");
+      renderTetherSnapshot(data);
+      showToast(enabled ? "🟢 Đã BẬT Chế độ chụp bằng máy ảnh!" : "⚪ Đã TẮT Chế độ chụp bằng máy ảnh.");
+    } catch (err) {
+      chkTetherMode.checked = !enabled;
+      showToast("❌ " + err.message);
+    } finally {
+      chkTetherMode.disabled = false;
+    }
+  });
+
+  btnNewTetherSession.addEventListener("click", async () => {
+    btnNewTetherSession.disabled = true;
+    try {
+      const res = await fetch("/api/admin/tether/new-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          label: tetherLabelInput.value.trim(),
+          photo_limit: Number(tetherLimitInput.value) || 6,
+        }),
+      });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo lượt mới");
+      tetherLabelInput.value = "";
+      renderTetherSnapshot(data);
+      await fetchSessions();
+      showToast("📸 Đã tạo lượt chụp mới & sinh mã QR Album!");
+    } catch (err) {
+      showToast("❌ " + err.message);
+    } finally {
+      btnNewTetherSession.disabled = false;
+    }
+  });
+
+  btnToggleTokenVis.addEventListener("click", () => {
+    const hidden = tetherTokenInput.type === "password";
+    tetherTokenInput.type = hidden ? "text" : "password";
+    btnToggleTokenVis.textContent = hidden ? "🙈 Ẩn" : "👁️ Hiện";
+  });
+
+  btnCopyTetherToken.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(tetherTokenInput.value);
+      showToast("📋 Đã copy Tether API Token!");
+    } catch (_) {
+      tetherTokenInput.type = "text";
+      tetherTokenInput.select();
+      document.execCommand("copy");
+      showToast("📋 Đã copy Tether API Token!");
+    }
+  });
+
+  btnRotateTetherToken.addEventListener("click", async () => {
+    if (!confirm("Tạo mã Tether Token mới? Bạn sẽ cần cập nhật lại token cho watcher.py trên laptop.")) return;
+    try {
+      const res = await fetch("/api/admin/tether/rotate-token", { method: "POST" });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      renderTetherSnapshot(data);
+      showToast("🔄 Đã tạo Tether Token mới!");
+    } catch (err) {
+      showToast("❌ " + err.message);
+    }
+  });
+
   // ---------- SSE Live Updates ----------
   function connectSSE() {
     const es = new EventSource("/api/events");
@@ -870,6 +1063,7 @@
         const msg = JSON.parse(event.data);
         if (msg.type === "sessions_updated") fetchSessions();
         if (msg.type === "frames_updated") fetchFrames();
+        if (msg.type === "tether_updated") fetchTetherStatus();
       } catch (_) {}
     };
   }
@@ -888,11 +1082,18 @@
     adminLoginGate.classList.add("hidden");
     adminAppShell.classList.remove("hidden");
 
-    await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchSessions()]);
+    await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchSessions(), fetchTetherStatus()]);
     renderStage();
     if (!sseStarted) {
       sseStarted = true;
       connectSSE();
+    }
+    if (!tetherPollTimer) {
+      tetherPollTimer = setInterval(() => {
+        if (!adminAppShell.classList.contains("hidden")) {
+          fetchTetherStatus();
+        }
+      }, 5000);
     }
   }
 

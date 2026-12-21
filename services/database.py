@@ -85,6 +85,35 @@ class Frame(Base):
     )
 
 
+class AppSetting(Base):
+    __tablename__ = "settings"
+
+    key = Column(String(64), primary_key=True)
+    value = Column(Text, nullable=False, default="")
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class TetherSession(Base):
+    __tablename__ = "tether_sessions"
+
+    id = Column(String(64), primary_key=True)
+    label = Column(String(160), nullable=False)
+    photo_limit = Column(Integer, default=6, nullable=False)
+    video_filename = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
@@ -560,3 +589,140 @@ def delete_db_frame(frame_id: str) -> Optional[Dict[str, Any]]:
         db.delete(fr)
         db.commit()
         return snapshot
+
+
+# ---------- Persistent Settings & Camera Tether Mode (PostgreSQL / SQLite) ----------
+
+def get_db_setting(key: str, default: str = "") -> str:
+    with SessionLocal() as db:
+        row = db.query(AppSetting).filter(AppSetting.key == key).first()
+        return row.value if row is not None else default
+
+
+def set_db_setting(key: str, value: str) -> str:
+    val_str = str(value)
+    with SessionLocal() as db:
+        row = db.query(AppSetting).filter(AppSetting.key == key).first()
+        if row:
+            row.value = val_str
+            row.updated_at = datetime.now(timezone.utc)
+        else:
+            row = AppSetting(key=key, value=val_str)
+            db.add(row)
+        db.commit()
+        return val_str
+
+
+def get_camera_tether_mode() -> bool:
+    return get_db_setting("camera_tether_mode", "false").strip().lower() == "true"
+
+
+def set_camera_tether_mode(enabled: bool) -> bool:
+    set_db_setting("camera_tether_mode", "true" if enabled else "false")
+    return bool(enabled)
+
+
+def get_tether_photo_limit() -> int:
+    try:
+        v = int(get_db_setting("tether_photo_limit", "6"))
+        return max(2, min(20, v))
+    except ValueError:
+        return 6
+
+
+def set_tether_photo_limit(limit: int) -> int:
+    clamped = max(2, min(20, int(limit)))
+    set_db_setting("tether_photo_limit", str(clamped))
+    return clamped
+
+
+def get_active_tether_session_id() -> str:
+    return get_db_setting("active_session_id", "").strip()
+
+
+def set_active_tether_session_id(session_id: str) -> str:
+    return set_db_setting("active_session_id", (session_id or "").strip())
+
+
+def get_or_create_tether_token() -> str:
+    """
+    Return the active Tether API token:
+    - If TETHER_API_KEY env var is set on Render, always use it.
+    - Otherwise auto-generate and persist a strong random token in DB `settings` table.
+    """
+    env_key = os.environ.get("TETHER_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    existing = get_db_setting("tether_api_token", "").strip()
+    if existing:
+        return existing
+    import secrets as _secrets
+    token = f"pb_tether_{_secrets.token_urlsafe(24)}"
+    set_db_setting("tether_api_token", token)
+    return token
+
+
+def rotate_tether_token() -> str:
+    env_key = os.environ.get("TETHER_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    import secrets as _secrets
+    token = f"pb_tether_{_secrets.token_urlsafe(24)}"
+    set_db_setting("tether_api_token", token)
+    return token
+
+
+def _tether_session_to_dict(ts: TetherSession) -> Dict[str, Any]:
+    return {
+        "id": ts.id,
+        "label": ts.label,
+        "photo_limit": ts.photo_limit or 6,
+        "video_filename": ts.video_filename or "",
+        "created_at": ts.created_at.isoformat(timespec="seconds") if ts.created_at else "",
+        "updated_at": ts.updated_at.isoformat(timespec="seconds") if ts.updated_at else "",
+    }
+
+
+def create_tether_session(label: str = "", photo_limit: int = 6) -> Dict[str, Any]:
+    now_local = datetime.now()
+    sid = f"Tether_{now_local.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    clean_label = (label or "").strip()[:120] or f"Lượt chụp máy ảnh • {now_local.strftime('%H:%M:%S')}"
+    clamped_limit = max(2, min(20, int(photo_limit or 6)))
+    with SessionLocal() as db:
+        row = TetherSession(
+            id=sid,
+            label=clean_label,
+            photo_limit=clamped_limit,
+            video_filename=None,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        set_active_tether_session_id(sid)
+        return _tether_session_to_dict(row)
+
+
+def get_tether_session(session_id: str) -> Optional[Dict[str, Any]]:
+    if not session_id:
+        return None
+    with SessionLocal() as db:
+        row = db.query(TetherSession).filter(TetherSession.id == session_id).first()
+        return _tether_session_to_dict(row) if row else None
+
+
+def set_tether_session_video(session_id: str, video_filename: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(TetherSession).filter(TetherSession.id == session_id).first()
+        if not row:
+            return None
+        row.video_filename = video_filename
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _tether_session_to_dict(row)
+
+
+def list_tether_sessions(limit: int = 20) -> List[Dict[str, Any]]:
+    with SessionLocal() as db:
+        rows = db.query(TetherSession).order_by(TetherSession.created_at.desc()).limit(limit).all()
+        return [_tether_session_to_dict(r) for r in rows]

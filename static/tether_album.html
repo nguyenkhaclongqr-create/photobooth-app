@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Album Ảnh Máy Ảnh &amp; Video — Photobooth Studio</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 14px 48px;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: linear-gradient(160deg, #0b0f19 0%, #1a1033 100%);
+      color: #f8fafc;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 680px;
+      background: rgba(18, 24, 41, 0.94);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 24px;
+      padding: 22px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+      align-self: flex-start;
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; font-weight: 800; text-align: center; }
+    .sub { font-size: 13.5px; color: #94a3b8; text-align: center; margin-bottom: 18px; }
+    .video-box {
+      background: #090d16;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 18px;
+      padding: 14px;
+      margin-bottom: 18px;
+      text-align: center;
+    }
+    .video-box video {
+      width: 100%;
+      max-height: 460px;
+      border-radius: 12px;
+      background: #000;
+      display: block;
+      margin: 0 auto 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 13px 18px;
+      border-radius: 14px;
+      font-weight: 800;
+      font-size: 15px;
+      text-decoration: none;
+      border: none;
+      cursor: pointer;
+    }
+    .btn-primary {
+      width: 100%;
+      background: linear-gradient(135deg, #ec4899, #8b5cf6);
+      color: #fff;
+      box-shadow: 0 10px 26px rgba(236, 72, 153, 0.35);
+    }
+    .btn-dl {
+      width: 100%;
+      padding: 9px 12px;
+      font-size: 13px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #e0f2fe;
+      margin-top: 8px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 12px;
+    }
+    .tile {
+      background: #141b2d;
+      border: 1px solid rgba(255,255,255,0.09);
+      border-radius: 14px;
+      padding: 8px;
+    }
+    .tile img {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      object-fit: cover;
+      border-radius: 10px;
+      display: block;
+    }
+    .empty {
+      text-align: center;
+      padding: 28px 16px;
+      color: #94a3b8;
+      border: 1.5px dashed rgba(255,255,255,0.16);
+      border-radius: 14px;
+    }
+    .err { color: #fca5a5; text-align: center; padding: 24px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 id="title">📸 Album Ảnh Máy Ảnh DSLR</h1>
+    <div class="sub" id="meta">Đang tải lượt chụp...</div>
+    <div id="content"></div>
+  </div>
+  <script>
+    (async () => {
+      function safeUrl(u) {
+        if (typeof u !== "string") return "";
+        if (u.startsWith("/") || u.startsWith("https://") || u.startsWith("http://")) return u;
+        return "";
+      }
+
+      const parts = window.location.pathname.split("/").filter(Boolean);
+      const sid = parts[parts.length - 1] || "";
+      const titleEl = document.getElementById("title");
+      const metaEl = document.getElementById("meta");
+      const content = document.getElementById("content");
+
+      async function loadAlbum() {
+        try {
+          const res = await fetch(`/api/tether/album/${encodeURIComponent(sid)}`);
+          if (!res.ok) throw new Error("Không tìm thấy lượt chụp máy ảnh này.");
+          const data = await res.json();
+
+          titleEl.textContent = `📸 ${data.label || "Album Chụp Máy Ảnh"}`;
+          metaEl.textContent = `Đã có ${(data.photos || []).length} / ${data.photo_limit || 6} ảnh${data.video_url ? " • 🎞️ Đã có Video MP4 3 vòng" : " • Đang cập nhật tự động..."}`;
+          content.replaceChildren();
+
+          if (data.video_url) {
+            const vBox = document.createElement("div");
+            vBox.className = "video-box";
+
+            const vid = document.createElement("video");
+            vid.src = safeUrl(data.video_url);
+            vid.controls = true;
+            vid.autoplay = true;
+            vid.loop = true;
+            vid.muted = true;
+            vid.playsInline = true;
+            vBox.appendChild(vid);
+
+            const vDl = document.createElement("a");
+            vDl.className = "btn btn-primary";
+            vDl.href = safeUrl(data.video_url);
+            vDl.setAttribute("download", `Photobooth_DSLR_${sid}.mp4`);
+            vDl.textContent = "🎞️ TẢI VIDEO MP4 (LẶP 3 VÒNG)";
+            vBox.appendChild(vDl);
+
+            content.appendChild(vBox);
+          }
+
+          const photos = data.photos || [];
+          if (!photos.length) {
+            const emp = document.createElement("div");
+            emp.className = "empty";
+            emp.textContent = "📷 Chưa có ảnh nào — ảnh chụp từ máy ảnh sẽ tự động hiện ra tại đây sau vài giây!";
+            content.appendChild(emp);
+            return;
+          }
+
+          const grid = document.createElement("div");
+          grid.className = "grid";
+
+          photos.forEach((p, idx) => {
+            const tile = document.createElement("div");
+            tile.className = "tile";
+
+            const img = document.createElement("img");
+            img.src = safeUrl(p.url);
+            img.alt = `Ảnh ${idx + 1}`;
+            img.loading = "lazy";
+            tile.appendChild(img);
+
+            const dl = document.createElement("a");
+            dl.className = "btn btn-dl";
+            dl.href = safeUrl(p.url);
+            dl.setAttribute("download", p.filename || `photo_${idx + 1}.jpg`);
+            dl.textContent = `⬇️ Tải ảnh #${idx + 1}`;
+            tile.appendChild(dl);
+
+            grid.appendChild(tile);
+          });
+
+          content.appendChild(grid);
+        } catch (err) {
+          metaEl.textContent = "";
+          const errBox = document.createElement("div");
+          errBox.className = "err";
+          errBox.textContent = `⚠️ ${err.message || "Có lỗi xảy ra"}`;
+          content.replaceChildren(errBox);
+        }
+      }
+
+      await loadAlbum();
+      // Auto-refresh every 5s while waiting for all photos & MP4 video
+      setInterval(loadAlbum, 5000);
+    })();
+  </script>
+</body>
+</html>
