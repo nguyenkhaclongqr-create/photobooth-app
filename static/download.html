@@ -230,7 +230,74 @@
       font-weight: 700;
       line-height: 1.5;
     }
-    .hidden { display: none; }
+    .prepaid-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 9999px;
+      background: #ECFDF5;
+      border: 1px solid #A7F3D0;
+      color: #065F46;
+      font-size: 12.5px;
+      font-weight: 800;
+      margin-bottom: 10px;
+    }
+    .qr-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(26, 26, 26, 0.52);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .qr-modal-card {
+      width: 100%;
+      max-width: 400px;
+      background: #FFFFFF;
+      border-radius: 20px;
+      padding: 20px;
+      text-align: center;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18);
+      max-height: 92vh;
+      overflow-y: auto;
+    }
+    .qr-modal-card h3 {
+      margin: 0 0 8px;
+      font-size: 17px;
+      font-weight: 800;
+    }
+    .qr-modal-img {
+      width: 220px;
+      max-width: 100%;
+      height: auto;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      padding: 8px;
+      background: var(--bg);
+      margin: 8px auto 12px;
+      display: block;
+    }
+    .qr-info-line {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: var(--subtle);
+      font-size: 13px;
+      margin-bottom: 6px;
+      text-align: left;
+    }
+    .qr-info-line.highlight {
+      background: #FFFBEB;
+      border: 1px solid #FDE68A;
+      color: #92400E;
+    }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
@@ -361,7 +428,7 @@
           content.appendChild(gifLink);
         }
 
-        // Batch Print Queue Request Box (uses live DB `/api/print-packages`)
+        // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)
         if (data.can_request_print && data.session_token) {
           let printPkgs = [];
           let printPricingOn = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
@@ -380,114 +447,251 @@
           pCard.className = "print-card";
 
           const pTitle = document.createElement("h3");
-          pTitle.textContent = "🖨️ Yêu cầu in ảnh cứng tại quầy";
+          pTitle.textContent = "🖨️ Print / In ảnh cứng 300 DPI";
           pCard.appendChild(pTitle);
 
           const pBody = document.createElement("div");
           pCard.appendChild(pBody);
 
-          function renderPrintStatus(job) {
+          let pollTimer = null;
+          function stopPrintPoll() {
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+          }
+
+          function renderPrintReadyStatus(job) {
+            stopPrintPoll();
             pBody.replaceChildren();
             const done = document.createElement("div");
             done.className = "print-done-box";
             const stText =
               job.status === "printed"
                 ? "Đã in xong — mời bạn nhận ảnh tại quầy!"
-                : job.status === "cancelled"
-                ? "Đơn in đã hủy."
-                : "Đang trong hàng chờ in theo đợt — báo mã này cho nhân viên quầy nhé!";
-            const priceNote = job.price > 0 ? ` • ${Number(job.price).toLocaleString("vi-VN")}đ` : "";
-            done.textContent = `✅ Mã đơn in: #${job.print_code} (${job.copies} bản${priceNote}) • ${stText}`;
+                : "Đã vào Hàng chờ in theo đợt — báo mã này cho nhân viên quầy nhé!";
+            done.textContent = `✅ Đã xác nhận in! Mã đơn in: #${job.print_code} (${job.copies} bản) • ${stText}`;
             pBody.appendChild(done);
           }
 
-          if (data.print_job && data.print_job.status !== "cancelled") {
-            renderPrintStatus(data.print_job);
+          function openPayToPrintQrModal(job, order, pay, pkgObj) {
+            const backdrop = document.createElement("div");
+            backdrop.className = "qr-modal-backdrop";
+
+            const mcard = document.createElement("div");
+            mcard.className = "qr-modal-card";
+
+            const h = document.createElement("h3");
+            h.textContent = "💳 Thanh toán VietQR để in ảnh";
+
+            const stPill = document.createElement("div");
+            stPill.className = "expiry-badge";
+            stPill.style.marginBottom = "8px";
+            stPill.textContent = "⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...";
+
+            const qImg = document.createElement("img");
+            qImg.className = "qr-modal-img";
+            qImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
+            qImg.alt = "Mã VietQR thanh toán in ảnh";
+
+            const rowPkg = document.createElement("div");
+            rowPkg.className = "qr-info-line";
+            rowPkg.innerHTML = "";
+            const r1L = document.createElement("span"); r1L.textContent = "Gói in:";
+            const r1R = document.createElement("strong"); r1R.textContent = `${(pkgObj && pkgObj.name) || ""} (${job.copies} bản)`;
+            rowPkg.append(r1L, r1R);
+
+            const rowAmt = document.createElement("div");
+            rowAmt.className = "qr-info-line";
+            const r2L = document.createElement("span"); r2L.textContent = "Số tiền:";
+            const r2R = document.createElement("strong"); r2R.textContent = `${Number(order.amount || 0).toLocaleString("vi-VN")}đ`;
+            rowAmt.append(r2L, r2R);
+
+            const rowCode = document.createElement("div");
+            rowCode.className = "qr-info-line highlight";
+            const r3L = document.createElement("span"); r3L.textContent = "Nội dung CK:";
+            const r3R = document.createElement("strong"); r3R.textContent = order.order_code;
+            rowCode.append(r3L, r3R);
+
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "btn-download";
+            copyBtn.style.marginTop = "10px";
+            copyBtn.style.minHeight = "44px";
+            copyBtn.textContent = `📋 Copy nội dung: ${order.order_code}`;
+            copyBtn.addEventListener("click", async () => {
+              try {
+                await navigator.clipboard.writeText(order.order_code);
+                copyBtn.textContent = "✅ Đã copy nội dung CK!";
+              } catch (_) {}
+            });
+
+            const closeBtn = document.createElement("button");
+            closeBtn.type = "button";
+            closeBtn.className = "btn-gif";
+            closeBtn.style.marginTop = "6px";
+            closeBtn.style.minHeight = "42px";
+            closeBtn.textContent = "Đóng";
+            closeBtn.addEventListener("click", () => {
+              stopPrintPoll();
+              backdrop.remove();
+            });
+
+            mcard.append(h, stPill, qImg, rowPkg, rowAmt, rowCode, copyBtn, closeBtn);
+            backdrop.appendChild(mcard);
+            document.body.appendChild(backdrop);
+
+            stopPrintPoll();
+            pollTimer = setInterval(async () => {
+              try {
+                const sr = await fetch(`/api/print-jobs/${encodeURIComponent(job.id)}/status`);
+                if (!sr.ok) return;
+                const sd = await sr.json();
+                if (sd.unlocked && sd.print_job) {
+                  stopPrintPoll();
+                  stPill.textContent = `✅ Đã thanh toán! Mã đơn in: #${sd.print_job.print_code}`;
+                  setTimeout(() => {
+                    backdrop.remove();
+                    renderPrintReadyStatus(sd.print_job);
+                  }, 650);
+                }
+              } catch (_) {}
+            }, 3000);
+          }
+
+          const existingJob = data.print_job || null;
+          if (existingJob && existingJob.status !== "cancelled" && ["paid", "free_mode"].includes(existingJob.payment_status)) {
+            renderPrintReadyStatus(existingJob);
           } else {
             const prepaid = data.prepaid_print_package || null;
-            const pSub = document.createElement("p");
-            pSub.textContent = prepaid
-              ? `Bạn đã chọn kèm gói "${prepaid.name}" (${prepaid.copies} bản) khi thanh toán — bấm gửi lệnh in ngay bên dưới!`
-              : "Chọn gói in ảnh cứng 300 DPI bên dưới rồi gửi về quầy in theo đợt.";
-            pBody.appendChild(pSub);
+            if (prepaid) {
+              const badge = document.createElement("div");
+              badge.className = "prepaid-pill";
+              badge.textContent = `✅ Đã bao gồm ${prepaid.copies} bản in (${prepaid.name})`;
+              pBody.appendChild(badge);
 
-            let selectedPkgId = prepaid ? prepaid.id : (printPkgs[0] ? printPkgs[0].id : "");
-            let selectedCopies = prepaid ? prepaid.copies : (printPkgs[0] ? printPkgs[0].copies : 1);
-
-            const pills = document.createElement("div");
-            pills.className = "copy-pills";
-
-            const optionsList = printPkgs.length
-              ? printPkgs
-              : [
-                  { id: "", name: "In lẻ 1 bản", copies: 1, effective_price: 0 },
-                  { id: "", name: "Combo 2 bản", copies: 2, effective_price: 0 },
-                  { id: "", name: "Combo 4 bản", copies: 4, effective_price: 0 },
-                ];
-
-            optionsList.forEach((pp) => {
-              const btn = document.createElement("button");
-              btn.type = "button";
-              const isAct = (pp.id && pp.id === selectedPkgId) || (!pp.id && pp.copies === selectedCopies);
-              btn.className = "copy-pill" + (isAct ? " active" : "");
-
-              const leftSpan = document.createElement("span");
-              leftSpan.textContent = `${pp.name} (${pp.copies} bản)`;
-
-              const rightSpan = document.createElement("span");
-              const isPrepaidThis = Boolean(prepaid && pp.id && prepaid.id === pp.id);
-              const eff = Number(pp.effective_price !== undefined ? pp.effective_price : pp.price || 0);
-              if (isPrepaidThis) {
-                rightSpan.textContent = "✅ Đã thanh toán";
-              } else if (!printPricingOn || eff <= 0) {
-                rightSpan.textContent = "FREE";
-              } else {
-                rightSpan.textContent = `${eff.toLocaleString("vi-VN")}đ`;
-              }
-
-              btn.append(leftSpan, rightSpan);
-              btn.addEventListener("click", () => {
-                selectedPkgId = pp.id || "";
-                selectedCopies = pp.copies || 1;
-                pills.querySelectorAll(".copy-pill").forEach((b) => b.classList.remove("active"));
-                btn.classList.add("active");
+              const sendPrepaidBtn = document.createElement("button");
+              sendPrepaidBtn.type = "button";
+              sendPrepaidBtn.className = "btn-print-req";
+              sendPrepaidBtn.textContent = `🖨️ Đẩy vào Hàng chờ in ngay (${prepaid.copies} bản)`;
+              sendPrepaidBtn.addEventListener("click", async () => {
+                sendPrepaidBtn.disabled = true;
+                sendPrepaidBtn.textContent = "⏳ Đang gửi...";
+                try {
+                  const pr = await fetch(`/api/sessions/${encodeURIComponent(data.session_token)}/request-print`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ print_package_id: prepaid.id }),
+                  });
+                  const pd = await pr.json().catch(() => ({}));
+                  if (!pr.ok) throw new Error(pd.detail || "Không thể gửi yêu cầu in.");
+                  renderPrintReadyStatus(pd.print_job);
+                } catch (e) {
+                  sendPrepaidBtn.disabled = false;
+                  sendPrepaidBtn.textContent = `⚠️ ${e.message}`;
+                }
               });
-              pills.appendChild(btn);
-            });
-            pBody.appendChild(pills);
+              pBody.appendChild(sendPrepaidBtn);
+            } else {
+              // Customer chose "Không in" upfront -> clean Pay-to-Print trigger + quick package picker
+              const intro = document.createElement("p");
+              intro.textContent = "Bạn muốn in ảnh giấy 300 DPI lấy ngay? Chọn gói in bên dưới và thanh toán VietQR.";
+              pBody.appendChild(intro);
 
-            const reqBtn = document.createElement("button");
-            reqBtn.type = "button";
-            reqBtn.className = "btn-print-req";
-            reqBtn.textContent = "🖨️ Gửi yêu cầu in ảnh";
-            const msgEl = document.createElement("div");
-            msgEl.style.fontSize = "12.5px";
-            msgEl.style.marginTop = "8px";
-            msgEl.style.color = "#991B1B";
+              const openPickerBtn = document.createElement("button");
+              openPickerBtn.type = "button";
+              openPickerBtn.className = "btn-print-req";
+              openPickerBtn.textContent = "🖨️ Print / In ảnh";
+              pBody.appendChild(openPickerBtn);
 
-            reqBtn.addEventListener("click", async () => {
-              reqBtn.disabled = true;
-              reqBtn.textContent = "⏳ Đang gửi về quầy in...";
-              msgEl.textContent = "";
-              try {
-                const bodyPayload = selectedPkgId
-                  ? { print_package_id: selectedPkgId, copies: selectedCopies }
-                  : { copies: selectedCopies };
-                const pr = await fetch(`/api/sessions/${encodeURIComponent(data.session_token)}/request-print`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify(bodyPayload),
+              const pickerWrap = document.createElement("div");
+              pickerWrap.className = "hidden";
+              pickerWrap.style.marginTop = "12px";
+
+              let selectedPkgId = printPkgs[0] ? printPkgs[0].id : "";
+              let selectedCopies = printPkgs[0] ? printPkgs[0].copies : 1;
+
+              const pills = document.createElement("div");
+              pills.className = "copy-pills";
+
+              const optionsList = printPkgs.length
+                ? printPkgs
+                : [
+                    { id: "", name: "In lẻ 1 bản", copies: 1, effective_price: 0 },
+                    { id: "", name: "In đôi 2 bản", copies: 2, effective_price: 0 },
+                    { id: "", name: "Combo Nhóm 4 bản", copies: 4, effective_price: 0 },
+                  ];
+
+              optionsList.forEach((pp) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                const isAct = (pp.id && pp.id === selectedPkgId) || (!pp.id && pp.copies === selectedCopies);
+                btn.className = "copy-pill" + (isAct ? " active" : "");
+
+                const leftSpan = document.createElement("span");
+                leftSpan.textContent = `${pp.name} (${pp.copies} bản)`;
+
+                const rightSpan = document.createElement("span");
+                const eff = Number(pp.effective_price !== undefined ? pp.effective_price : pp.price || 0);
+                rightSpan.textContent = !printPricingOn || eff <= 0 ? "FREE" : `${eff.toLocaleString("vi-VN")}đ`;
+
+                btn.append(leftSpan, rightSpan);
+                btn.addEventListener("click", () => {
+                  selectedPkgId = pp.id || "";
+                  selectedCopies = pp.copies || 1;
+                  pills.querySelectorAll(".copy-pill").forEach((b) => b.classList.remove("active"));
+                  btn.classList.add("active");
                 });
-                const pd = await pr.json().catch(() => ({}));
-                if (!pr.ok) throw new Error(pd.detail || "Không thể gửi yêu cầu in.");
-                renderPrintStatus(pd.print_job);
-              } catch (e) {
-                msgEl.textContent = "⚠️ " + e.message;
-                reqBtn.disabled = false;
-                reqBtn.textContent = "🖨️ Gửi yêu cầu in ảnh";
-              }
-            });
-            pBody.append(reqBtn, msgEl);
+                pills.appendChild(btn);
+              });
+              pickerWrap.appendChild(pills);
+
+              const payPrintBtn = document.createElement("button");
+              payPrintBtn.type = "button";
+              payPrintBtn.className = "btn-print-req";
+              payPrintBtn.textContent = printPricingOn ? "💳 Tiếp tục thanh toán" : "🖨️ Gửi lệnh in ngay (FREE)";
+              const msgEl = document.createElement("div");
+              msgEl.style.fontSize = "12.5px";
+              msgEl.style.marginTop = "8px";
+              msgEl.style.color = "#991B1B";
+
+              openPickerBtn.addEventListener("click", () => {
+                openPickerBtn.classList.add("hidden");
+                pickerWrap.classList.remove("hidden");
+              });
+
+              payPrintBtn.addEventListener("click", async () => {
+                payPrintBtn.disabled = true;
+                payPrintBtn.textContent = "⏳ Đang xử lý...";
+                msgEl.textContent = "";
+                try {
+                  const bodyPayload = selectedPkgId
+                    ? { print_package_id: selectedPkgId, copies: selectedCopies }
+                    : { copies: selectedCopies };
+                  const pr = await fetch(`/api/sessions/${encodeURIComponent(data.session_token)}/request-print`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(bodyPayload),
+                  });
+                  const pd = await pr.json().catch(() => ({}));
+                  if (!pr.ok) throw new Error(pd.detail || "Không thể gửi yêu cầu in.");
+                  if (pd.requires_payment && pd.order && pd.payment) {
+                    payPrintBtn.disabled = false;
+                    payPrintBtn.textContent = "💳 Tiếp tục thanh toán";
+                    openPayToPrintQrModal(pd.print_job, pd.order, pd.payment, pd.print_package);
+                  } else {
+                    renderPrintReadyStatus(pd.print_job);
+                  }
+                } catch (e) {
+                  msgEl.textContent = "⚠️ " + e.message;
+                  payPrintBtn.disabled = false;
+                  payPrintBtn.textContent = printPricingOn ? "💳 Tiếp tục thanh toán" : "🖨️ Gửi lệnh in ngay (FREE)";
+                }
+              });
+
+              pickerWrap.append(payPrintBtn, msgEl);
+              pBody.appendChild(pickerWrap);
+            }
           }
 
           content.appendChild(pCard);

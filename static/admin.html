@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222a" />
-  <link rel="stylesheet" href="/static/css/admin.css?v=20261222a" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222b" />
+  <link rel="stylesheet" href="/static/css/admin.css?v=20261222b" />
 </head>
 <body>
   <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
@@ -425,13 +425,32 @@
       </div>
     </section>
 
-    <!-- TAB: BATCH PRINT QUEUE (HÀNG CHỜ IN THEO ĐỢT) -->
+    <!-- TAB: BATCH PRINT QUEUE (HÀNG CHỜ IN THEO ĐỢT + DOANH THU + CHỜ THANH TOÁN IN) -->
     <section class="tab-panel hidden" id="tab-print-queue">
-      <div class="section-card">
+      <!-- Separated Revenue Summary Strip -->
+      <div class="revenue-stats-grid" id="revenueStatsGrid">
+        <div class="rev-stat-card">
+          <div class="rev-stat-label">📸 Doanh thu Gói Chụp (File mềm)</div>
+          <div class="rev-stat-val" id="revShootAmount">0đ</div>
+          <div class="rev-stat-sub" id="revShootCount">0 phiên đã thanh toán</div>
+        </div>
+        <div class="rev-stat-card">
+          <div class="rev-stat-label">🖨️ Doanh thu Gói In (Ảnh cứng)</div>
+          <div class="rev-stat-val" id="revPrintAmount">0đ</div>
+          <div class="rev-stat-sub" id="revPrintCount">0 đơn in đã thanh toán</div>
+        </div>
+        <div class="rev-stat-card total">
+          <div class="rev-stat-label">💰 Tổng Doanh Thu</div>
+          <div class="rev-stat-val" id="revTotalAmount">0đ</div>
+          <div class="rev-stat-sub">Tự động tách rõ tiền chụp &amp; tiền in</div>
+        </div>
+      </div>
+
+      <div class="section-card" style="margin-bottom:22px;">
         <div class="section-header">
           <h2 class="step-title">
             <span class="step-badge">🖨️</span>
-            Hàng chờ in ảnh theo đợt (Batch Print Queue)
+            Hàng chờ in ảnh đã thanh toán (Batch Print Queue)
           </h2>
           <div class="btn-row">
             <span class="pill" id="printQueueCountPill">0 đơn chờ in</span>
@@ -450,16 +469,28 @@
               <input type="checkbox" id="chkSelectAllPrintJobs" />
               Chọn tất cả
             </label>
-            <button class="btn btn-primary btn-sm" id="btnExportPrintZip" type="button">📦 Tải file ZIP in cả đợt</button>
+            <button class="btn btn-primary btn-sm" id="btnExportPrintZip" type="button">📦 Tải file ZIP in cả đợt (300 DPI)</button>
             <button class="btn btn-success btn-sm" id="btnMarkPrintedBulk" type="button">✅ Đánh dấu đã in</button>
           </div>
         </div>
 
         <div class="info-box" style="margin-bottom:16px;">
-          💡 Ảnh khổ <strong>Strip 2×6 (600×1800)</strong> khi xuất file <code>.ZIP</code> hoặc tải lẻ sẽ <strong>tự động ghép đôi 2 dải cạnh nhau thành 1 tờ 1200×1800</strong> kèm vạch cắt mờ ở giữa, sẵn sàng mang in ngay!
+          💡 Chỉ hiển thị đơn in <strong>đã thanh toán (paid / Free Mode)</strong>. File <code>.ZIP</code> xuất chuẩn <strong>ZIP_STORED lossless PNG 300 DPI RGB/sRGB (1200×1800)</strong>, tự ghép đôi dải <strong>Strip 2×6</strong> có vạch cắt mờ + kèm file <code>README_DANH_SACH_IN.txt</code>!
         </div>
 
         <div class="print-queue-list" id="printQueueList"></div>
+      </div>
+
+      <!-- Separate Sub-section: Awaiting Print Payment (`awaiting_payment`) -->
+      <div class="section-card" id="awaitingPrintSection">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">⏳</span>
+            Chờ thanh toán in (Pay-to-Print chưa vào Hàng chờ chính)
+          </h2>
+          <span class="pill" id="awaitingPrintCountPill">0 đơn chờ thanh toán</span>
+        </div>
+        <div class="print-queue-list" id="awaitingPrintQueueList"></div>
       </div>
     </section>
 
@@ -675,6 +706,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/admin.js?v=20261222a"></script>
+  <script src="/static/js/admin.js?v=20261222b"></script>
 </body>
 </html>

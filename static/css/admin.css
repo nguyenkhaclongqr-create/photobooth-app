@@ -1026,6 +1026,58 @@
   color: #B91C1C;
 }
 
+/* Separated Revenue Summary Cards */
+.revenue-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.rev-stat-card {
+  padding: 16px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-xs);
+}
+
+.rev-stat-card.total {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #FFFFFF;
+}
+
+.rev-stat-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.rev-stat-card.total .rev-stat-label,
+.rev-stat-card.total .rev-stat-sub {
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.rev-stat-val {
+  font-size: 24px;
+  font-weight: 800;
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rev-stat-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+@media (max-width: 980px) {
+  .revenue-stats-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Responsive Admin */
 @media (max-width: 980px) {
   .switches-deck,

@@ -33,6 +33,7 @@
     sessions: [],
     boothSessions: [],
     printJobs: [],
+    awaitingPrintJobs: [],
     printQueueFilter: "pending",
     selectedPrintJobIds: new Set(),
     showSamples: true,
@@ -148,6 +149,13 @@
   const btnExportPrintZip = document.getElementById("btnExportPrintZip");
   const btnMarkPrintedBulk = document.getElementById("btnMarkPrintedBulk");
   const printQueueList = document.getElementById("printQueueList");
+  const awaitingPrintCountPill = document.getElementById("awaitingPrintCountPill");
+  const awaitingPrintQueueList = document.getElementById("awaitingPrintQueueList");
+  const revShootAmount = document.getElementById("revShootAmount");
+  const revShootCount = document.getElementById("revShootCount");
+  const revPrintAmount = document.getElementById("revPrintAmount");
+  const revPrintCount = document.getElementById("revPrintCount");
+  const revTotalAmount = document.getElementById("revTotalAmount");
 
   const lanAutoUrl = document.getElementById("lanAutoUrl");
   const settingStudioName = document.getElementById("settingStudioName");
@@ -2081,9 +2089,11 @@
 
       const pkgTxt = document.createElement("strong");
       pkgTxt.style.fontSize = "14px";
-      pkgTxt.textContent = bs.package_name
-        ? `${bs.package_name} (${Number(bs.package_effective_price || 0).toLocaleString("vi-VN")}đ)`
+      const custHead = [bs.customer_class, bs.customer_name].filter(Boolean).join(" - ");
+      const pkgLabel = bs.package_name
+        ? `${bs.package_name}${bs.print_package_name ? ` + ${bs.print_package_name}` : ""} (${Number(bs.total_effective_price || bs.package_effective_price || 0).toLocaleString("vi-VN")}đ)`
         : "Chưa chọn gói";
+      pkgTxt.textContent = custHead ? `${custHead} • ${pkgLabel}` : pkgLabel;
 
       titleRow.append(codeBadge, stBadge, pkgTxt);
 
@@ -2135,6 +2145,16 @@
         right.appendChild(openKiosk);
       }
 
+      if (bs.drive_folder_url) {
+        const driveBtn = document.createElement("a");
+        driveBtn.className = "btn btn-sm";
+        driveBtn.href = safeUrl(bs.drive_folder_url);
+        driveBtn.target = "_blank";
+        driveBtn.rel = "noopener";
+        driveBtn.textContent = "📂 Mở Drive";
+        right.appendChild(driveBtn);
+      }
+
       if (bs.download_url) {
         const openQr = document.createElement("a");
         openQr.className = "btn btn-primary btn-sm";
@@ -2165,7 +2185,9 @@
       if (!res.ok) return;
       const data = await res.json();
       state.printJobs = data.jobs || [];
+      state.awaitingPrintJobs = data.awaiting_payment_jobs || [];
       const pendingCount = Number(data.pending_count || 0);
+      const awaitingCount = Number(data.awaiting_payment_count || 0);
       if (printQueuePendingBadge) {
         printQueuePendingBadge.textContent = String(pendingCount);
         printQueuePendingBadge.classList.toggle("hidden", pendingCount <= 0);
@@ -2173,13 +2195,127 @@
       if (printQueueCountPill) {
         printQueueCountPill.textContent = `${pendingCount} đơn chờ in`;
       }
+      if (awaitingPrintCountPill) {
+        awaitingPrintCountPill.textContent = `${awaitingCount} đơn chờ thanh toán`;
+      }
+      if (data.revenue_stats) {
+        const rs = data.revenue_stats;
+        if (revShootAmount) revShootAmount.textContent = `${Number(rs.shoot_revenue || 0).toLocaleString("vi-VN")}đ`;
+        if (revShootCount) revShootCount.textContent = `${rs.paid_sessions_count || 0} phiên đã thanh toán`;
+        if (revPrintAmount) revPrintAmount.textContent = `${Number(rs.print_revenue || 0).toLocaleString("vi-VN")}đ`;
+        if (revPrintCount) revPrintCount.textContent = `${rs.paid_prints_count || 0} đơn in đã thanh toán`;
+        if (revTotalAmount) revTotalAmount.textContent = `${Number(rs.total_revenue || 0).toLocaleString("vi-VN")}đ`;
+      }
       // Keep only selections still visible
       const visibleIds = new Set(state.printJobs.map((j) => j.id));
       state.selectedPrintJobIds = new Set([...state.selectedPrintJobIds].filter((id) => visibleIds.has(id)));
       renderPrintQueue();
+      renderAwaitingPrintQueue();
     } catch (e) {
       console.error(e);
     }
+  }
+
+  function renderAwaitingPrintQueue() {
+    if (!awaitingPrintQueueList) return;
+    awaitingPrintQueueList.replaceChildren();
+    if (!state.awaitingPrintJobs.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const strong = document.createElement("strong");
+      strong.textContent = "Không có đơn in nào đang chờ thanh toán";
+      empty.appendChild(strong);
+      empty.appendChild(
+        document.createTextNode('Các đơn khách bấm "Print" trên trang QR nhưng chưa quét VietQR sẽ hiện ở đây để Admin xác nhận tiền mặt nếu cần.')
+      );
+      awaitingPrintQueueList.appendChild(empty);
+      return;
+    }
+
+    state.awaitingPrintJobs.forEach((job) => {
+      const row = document.createElement("div");
+      row.className = "print-job-row";
+
+      const left = document.createElement("div");
+      left.className = "print-job-left";
+
+      const thumb = document.createElement("img");
+      thumb.className = "print-job-thumb";
+      thumb.src = safeUrl(job.image_url);
+      thumb.alt = job.print_code;
+      thumb.loading = "lazy";
+
+      const info = document.createElement("div");
+      const topLine = document.createElement("div");
+      topLine.style.display = "flex";
+      topLine.style.alignItems = "center";
+      topLine.style.gap = "8px";
+      topLine.style.flexWrap = "wrap";
+
+      const custStrong = document.createElement("strong");
+      custStrong.style.fontSize = "14px";
+      custStrong.textContent = job.customer_label || `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()}`;
+
+      const amtPill = document.createElement("span");
+      amtPill.className = "status-badge pending";
+      amtPill.textContent = `⏳ Chờ ${Number(job.price || 0).toLocaleString("vi-VN")}đ (${job.copies} bản)`;
+
+      topLine.append(custStrong, amtPill);
+
+      const subLine = document.createElement("div");
+      subLine.style.fontSize = "12px";
+      subLine.style.color = "var(--text-muted)";
+      subLine.style.marginTop = "4px";
+      const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
+      const ordStr = job.order_code ? `Mã CK: ${job.order_code} • ` : "";
+      subLine.textContent = `${ordStr}${job.print_package_name || ""} • 🕒 ${createdFmt}`;
+
+      info.append(topLine, subLine);
+      left.append(thumb, info);
+
+      const right = document.createElement("div");
+      right.className = "btn-row";
+
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-success btn-sm";
+      confirmBtn.textContent = "💵 Xác nhận thu tiền mặt";
+      confirmBtn.addEventListener("click", async () => {
+        confirmBtn.disabled = true;
+        try {
+          const res = await fetch(`/api/admin/print-queue/${encodeURIComponent(job.id)}/confirm-payment`, {
+            method: "POST",
+          });
+          if (handleAdminAuthError(res.status)) return;
+          const d = await res.json();
+          if (!res.ok) throw new Error(d.detail || "Không thể xác nhận thanh toán");
+          showToast(`✅ Đã xác nhận tiền mặt — Cấp mã #${d.print_job.print_code} vào Hàng chờ in!`);
+          await fetchPrintQueue();
+        } catch (err) {
+          showToast("❌ " + err.message);
+          confirmBtn.disabled = false;
+        }
+      });
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-danger btn-sm";
+      cancelBtn.textContent = "✕ Hủy";
+      cancelBtn.addEventListener("click", async () => {
+        if (!confirm("Hủy yêu cầu in chưa thanh toán này?")) return;
+        try {
+          const res = await fetch(`/api/admin/print-queue/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+          if (handleAdminAuthError(res.status)) return;
+          await fetchPrintQueue();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        }
+      });
+
+      right.append(confirmBtn, cancelBtn);
+      row.append(left, right);
+      awaitingPrintQueueList.appendChild(row);
+    });
   }
 
   function renderPrintQueue() {
@@ -2241,6 +2377,10 @@
       codeEl.className = "print-code-badge";
       codeEl.textContent = `#${job.print_code}`;
 
+      const custEl = document.createElement("strong");
+      custEl.style.fontSize = "14px";
+      custEl.textContent = job.customer_label || `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()}`;
+
       const fmtEl = document.createElement("span");
       fmtEl.className = "pill";
       fmtEl.style.fontSize = "11.5px";
@@ -2248,27 +2388,41 @@
 
       const copiesEl = document.createElement("strong");
       copiesEl.style.fontSize = "13.5px";
-      copiesEl.textContent = `Số bản: x${job.copies}`;
+      copiesEl.textContent = `x${job.copies} bản`;
+
+      const payEl = document.createElement("span");
+      payEl.className = "status-badge paid";
+      payEl.textContent = job.payment_status === "free_mode" ? "🎁 Free Mode" : "💳 Đã thanh toán";
 
       const stEl = document.createElement("span");
       stEl.className = `status-badge ${job.status}`;
       stEl.textContent =
         job.status === "pending" ? "⏳ Đang chờ" : job.status === "printed" ? "✅ Đã in" : "✕ Đã hủy";
 
-      topLine.append(codeEl, fmtEl, copiesEl, stEl);
+      topLine.append(codeEl, custEl, fmtEl, copiesEl, payEl, stEl);
 
       const subLine = document.createElement("div");
       subLine.style.fontSize = "12px";
       subLine.style.color = "var(--text-muted)";
       subLine.style.marginTop = "4px";
       const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
-      subLine.textContent = `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()} • 🕒 ${createdFmt}`;
+      subLine.textContent = `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()} • ${job.print_package_name || ""} • 🕒 ${createdFmt}`;
 
       info.append(topLine, subLine);
       left.append(cb, thumb, info);
 
       const right = document.createElement("div");
       right.className = "btn-row";
+
+      if (job.drive_folder_url) {
+        const driveBtn = document.createElement("a");
+        driveBtn.className = "btn btn-sm";
+        driveBtn.href = safeUrl(job.drive_folder_url);
+        driveBtn.target = "_blank";
+        driveBtn.rel = "noopener";
+        driveBtn.textContent = "📂 Mở Drive";
+        right.appendChild(driveBtn);
+      }
 
       const dlSingle = document.createElement("a");
       dlSingle.className = "btn btn-sm";

@@ -460,6 +460,15 @@ def compose_photobooth_image(
 
     final_rgb = canvas.convert("RGB")
     eid = export_id or uuid.uuid4().hex[:10]
+
+    # Save 100% lossless 300 DPI RGB/sRGB PNG master (for Batch Print Queue & Google Drive archive)
+    lossless_png_path = EXPORTS_DIR / f"photobooth_{eid}.png"
+    final_rgb.save(
+        lossless_png_path,
+        format="PNG",
+        dpi=(dpi, dpi),
+    )
+
     filename = f"photobooth_{eid}.jpg"
     output_path = EXPORTS_DIR / filename
 
@@ -474,9 +483,18 @@ def compose_photobooth_image(
     return eid, output_path
 
 
+def render_lossless_300dpi_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
+    """Convert raw image bytes into a lossless RGB/sRGB PNG with explicit 300 DPI metadata."""
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        rgb = ImageOps.exif_transpose(im).convert("RGB")
+    buf = io.BytesIO()
+    rgb.save(buf, format="PNG", dpi=(dpi, dpi))
+    return buf.getvalue()
+
+
 def render_paired_strip_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
     """
-    Pair two identical 600×1800 strips side-by-side into a single 1200×1800 PNG (300 DPI)
+    Pair two identical 600×1800 strips side-by-side into a single 1200×1800 lossless PNG (300 DPI, RGB/sRGB)
     with a faint dashed center cut-guide line at x = 600 for batch printing.
     """
     with Image.open(io.BytesIO(img_bytes)) as im:
@@ -494,18 +512,18 @@ def render_paired_strip_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
         d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
 
     buf = io.BytesIO()
-    sheet.save(buf, format="PNG", dpi=(dpi, dpi), optimize=True)
+    sheet.save(buf, format="PNG", dpi=(dpi, dpi))
     return buf.getvalue()
 
 
 def render_sheet_4x6_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
-    """Normalize a 4×6 print image cleanly to 1200×1800 PNG (300 DPI) for batch printing."""
+    """Normalize a 4×6 print image cleanly to 1200×1800 lossless PNG (300 DPI, RGB/sRGB) for batch printing."""
     with Image.open(io.BytesIO(img_bytes)) as im:
         sheet = im.convert("RGB")
         if sheet.size != (1200, 1800):
             sheet = ImageOps.fit(sheet, (1200, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
     buf = io.BytesIO()
-    sheet.save(buf, format="PNG", dpi=(dpi, dpi), optimize=True)
+    sheet.save(buf, format="PNG", dpi=(dpi, dpi))
     return buf.getvalue()
 
 

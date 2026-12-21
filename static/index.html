@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222a" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222b" />
 </head>
 <body>
 
@@ -138,16 +138,30 @@
         <div class="section-header">
           <h2 class="step-title">
             <span class="step-badge">1</span>
-            Chọn Gói Chụp (File mềm + Video QR)
+            Thông tin nhóm &amp; Chọn Gói Chụp
           </h2>
           <span class="pill" id="activePackagePill">Đang tải gói chụp...</span>
         </div>
+
+        <!-- Required Customer Name & Class Inputs (used for Print Queue & Google Drive folder) -->
+        <div class="customer-info-grid" id="customerInfoBox">
+          <div class="customer-field">
+            <label for="customerNameInput">👤 Tên nhóm / Họ tên đại diện <span class="req-star">*</span></label>
+            <input class="caption-input" id="customerNameInput" type="text" maxlength="100" required placeholder="VD: Minh Quang hoặc Nhóm 3 Bạn Thân" />
+          </div>
+          <div class="customer-field">
+            <label for="customerClassInput">🏫 Lớp / CLB <span class="req-star">*</span></label>
+            <input class="caption-input" id="customerClassInput" type="text" maxlength="60" required placeholder="VD: DH15SNV1" />
+          </div>
+        </div>
+
+        <div class="pkg-sub-heading">Phần 1 — Chọn Gói Chụp (File mềm + Video QR) <span class="req-star">*</span></div>
         <div class="package-grid" id="packageGrid"></div>
 
         <!-- Optional Hardcopy Print Package Add-On -->
         <div class="print-addon-section" id="printAddonSection">
           <div class="print-addon-header">
-            <div style="font-weight:800; font-size:15px;">🖨️ Chọn thêm Gói In ảnh cứng 300 DPI (Tùy chọn)</div>
+            <div style="font-weight:800; font-size:15px;">Phần 2 — Tùy chọn In ảnh cứng 300 DPI</div>
             <span class="pill" id="activePrintPackagePill">Không in (0đ)</span>
           </div>
           <div class="print-package-grid" id="printPackageGrid"></div>
@@ -553,6 +567,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222a"></script>
+  <script src="/static/js/client.js?v=20261222b"></script>
 </body>
 </html>

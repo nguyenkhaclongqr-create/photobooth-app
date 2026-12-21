@@ -1778,6 +1778,47 @@ code {
   gap: 8px;
 }
 
+/* Required Customer Name / Class Form before Payment */
+.customer-info-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.customer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.customer-field label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.req-star {
+  color: #DC2626;
+}
+
+.pkg-sub-heading {
+  font-size: 14.5px;
+  font-weight: 800;
+  margin-bottom: 10px;
+  color: var(--text);
+}
+
+@media (max-width: 767px) {
+  .customer-info-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Separated Print Package Add-On & Order Summary Bar */
 .print-addon-section {
   margin-top: 18px;

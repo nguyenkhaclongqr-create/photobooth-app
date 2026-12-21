@@ -158,6 +158,8 @@
   const stepIntake = document.getElementById("stepIntake");
   const activePackagePill = document.getElementById("activePackagePill");
   const packageGrid = document.getElementById("packageGrid");
+  const customerNameInput = document.getElementById("customerNameInput");
+  const customerClassInput = document.getElementById("customerClassInput");
   const activePrintPackagePill = document.getElementById("activePrintPackagePill");
   const printPackageGrid = document.getElementById("printPackageGrid");
   const packageCheckoutBreakdown = document.getElementById("packageCheckoutBreakdown");
@@ -429,6 +431,9 @@
     const displayName = user.name || user.email || user.identifier || "Sinh viên";
     userNameText.textContent = displayName;
     userChip.title = user.email || user.identifier || displayName;
+    if (customerNameInput && !customerNameInput.value.trim() && user.name) {
+      customerNameInput.value = user.name;
+    }
 
     if (user.picture) {
       userAvatarImg.src = user.picture;
@@ -833,7 +838,7 @@
     noneTop.className = "package-card-top";
     const noneTitle = document.createElement("div");
     noneTitle.className = "package-card-title";
-    noneTitle.textContent = "📱 Chỉ lấy File mềm";
+    noneTitle.textContent = "📱 Không in (Chỉ file mềm & QR)";
     const noneBadge = document.createElement("span");
     noneBadge.className = "frame-price-badge unlocked";
     noneBadge.textContent = "0đ";
@@ -969,6 +974,19 @@
   }
 
   async function handleSelectPackageStep(pkg) {
+    const custName = customerNameInput ? customerNameInput.value.trim() : "";
+    const custClass = customerClassInput ? customerClassInput.value.trim() : "";
+    if (customerNameInput && !custName) {
+      showToast("⚠️ Vui lòng nhập Tên nhóm / Họ tên đại diện trước khi tiếp tục!");
+      customerNameInput.focus();
+      return;
+    }
+    if (customerClassInput && !custClass) {
+      showToast("⚠️ Vui lòng nhập Lớp / CLB (VD: DH15SNV1) trước khi tiếp tục!");
+      customerClassInput.focus();
+      return;
+    }
+
     const pp = getSelectedPrintPackage();
     const printPkgId = pp ? pp.id : null;
     if (!state.boothToken) {
@@ -987,6 +1005,8 @@
         body: JSON.stringify({
           package_id: pkg.id,
           print_package_id: printPkgId,
+          customer_name: custName,
+          customer_class: custClass,
         }),
       });
       if (handleAuthFailure(res.status)) return;

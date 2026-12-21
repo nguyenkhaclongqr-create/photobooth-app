@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import httpx
 from authlib.integrations.starlette_client import OAuth
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -41,9 +41,11 @@ from services.compositor import (
     compose_photobooth_image,
     compose_strip_double_sheet,
     generate_qr_data_uri,
+    render_lossless_300dpi_png_bytes,
     render_paired_strip_png_bytes,
     render_sheet_4x6_png_bytes,
 )
+from services.google_drive import upload_session_to_google_drive
 from services.database import (
     FRAME_CATEGORIES,
     IS_SQLITE,
@@ -51,6 +53,8 @@ from services.database import (
     authenticate_local_user,
     complete_booth_session,
     confirm_booth_session_payment,
+    confirm_print_job_payment,
+    count_awaiting_payment_print_jobs,
     count_pending_print_jobs,
     create_booth_session,
     create_db_frame,
@@ -83,7 +87,9 @@ from services.database import (
     get_pending_print_job_for_session,
     get_pricing_enabled,
     get_print_job,
+    get_print_job_by_order_code,
     get_print_jobs_by_ids,
+    get_revenue_stats,
     get_tether_photo_limit,
     get_tether_session,
     has_paid_order,
@@ -110,6 +116,7 @@ from services.database import (
     seed_default_packages,
     seed_default_print_packages,
     set_active_tether_frame_id,
+    set_booth_session_drive,
     set_camera_tether_mode,
     set_free_watermark_enabled,
     set_online_mode,
@@ -2388,6 +2395,12 @@ async def api_payment_webhook(request: Request):
         confirm_booth_session_payment(linked_bs["session_token"], updated["order_code"])
         _broadcast_event("booth_sessions_updated", {"session_token": linked_bs["session_token"]})
 
+    linked_pj = get_print_job_by_order_code(updated["order_code"])
+    if linked_pj:
+        confirmed_pj = confirm_print_job_payment(linked_pj["id"])
+        if confirmed_pj:
+            _broadcast_event("print_queue_updated", {"print_code": confirmed_pj["print_code"]})
+
     _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
     return {"ok": True, "matched": True, "order_code": updated["order_code"], "status": updated["status"]}
 
@@ -2721,6 +2734,8 @@ class SelectSessionPackagePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     package_id: str
     print_package_id: Optional[str] = None
+    customer_name: str = ""
+    customer_class: str = ""
 
 
 class CompleteSessionPayload(BaseModel):
@@ -2920,6 +2935,11 @@ async def api_select_booth_session_package(
             session_token=token,
             package_id=pkg["id"],
             print_package_id=chosen_print_id,
+            customer_name=payload.customer_name,
+            customer_class=payload.customer_class,
+            shoot_price=0,
+            print_price=0,
+            print_paid=bool(chosen_print_id),
             auto_paid=True,
             user_id=user["id"] if user else None,
         )
@@ -2947,6 +2967,11 @@ async def api_select_booth_session_package(
             session_token=token,
             package_id=pkg["id"],
             print_package_id=chosen_print_id,
+            customer_name=payload.customer_name,
+            customer_class=payload.customer_class,
+            shoot_price=shoot_price,
+            print_price=print_price,
+            print_paid=bool(chosen_print_id),
             auto_paid=True,
             user_id=user["id"] if user else None,
         )
@@ -2977,6 +3002,11 @@ async def api_select_booth_session_package(
         session_token=token,
         package_id=pkg["id"],
         print_package_id=chosen_print_id,
+        customer_name=payload.customer_name,
+        customer_class=payload.customer_class,
+        shoot_price=shoot_price,
+        print_price=print_price,
+        print_paid=False,
         order_code=order["order_code"],
         auto_paid=False,
         user_id=user["id"] if user else None,
@@ -3058,11 +3088,37 @@ async def api_finish_booth_session_capture(token: str, request: Request):
     return {"ok": True, "session": _enrich_booth_session(updated, base_url)}
 
 
+def _archive_session_to_drive_bg(
+    session_token: str,
+    customer_class: str,
+    customer_name: str,
+    lossless_png_bytes: bytes,
+    paired_strip_png_bytes: Optional[bytes],
+    process_video_path: Optional[Path],
+    original_photo_paths: List[Path],
+) -> None:
+    """Background task: create Google Drive folder `{class}_{name}_{token}` and upload lossless assets."""
+    res = upload_session_to_google_drive(
+        session_token=session_token,
+        customer_class=customer_class,
+        customer_name=customer_name,
+        composed_png_bytes=lossless_png_bytes,
+        paired_strip_png_bytes=paired_strip_png_bytes,
+        process_video_path=process_video_path,
+        original_photo_paths=original_photo_paths,
+    )
+    if res and res.get("folder_id"):
+        set_booth_session_drive(session_token, res["folder_id"], res["folder_url"])
+        _broadcast_event("booth_sessions_updated", {"session_token": session_token})
+        _broadcast_event("print_queue_updated")
+
+
 @app.post("/api/sessions/{token}/complete")
 async def api_complete_booth_session(
     token: str,
     payload: CompleteSessionPayload,
     request: Request,
+    background_tasks: BackgroundTasks,
 ):
     """Compose 300 DPI framed photo (strict ImageOps.fit cover crop + Korean filter) + process video + 24h QR."""
     user = _get_session_user(request)
@@ -3250,6 +3306,52 @@ async def api_complete_booth_session(
         expires_hours=24,
     )
 
+    # Prepare lossless 300 DPI PNG bytes & schedule background Google Drive upload
+    lossless_png_path = EXPORTS_DIR / f"photobooth_{export_id}.png"
+    lossless_png_bytes = (
+        lossless_png_path.read_bytes()
+        if lossless_png_path.exists()
+        else render_lossless_300dpi_png_bytes(output_path.read_bytes(), dpi=300)
+    )
+    has_upfront_print = bool(
+        completed_bs.get("print_package_id")
+        and (completed_bs.get("print_paid") or not pricing_on)
+    )
+    paired_strip_bytes = (
+        render_paired_strip_png_bytes(lossless_png_bytes, dpi=300)
+        if (is_strip and has_upfront_print)
+        else None
+    )
+    video_bg_path = mp4_path if (mp4_path and mp4_path.exists()) else (gif_path if (gif_path and gif_path.exists()) else None)
+    background_tasks.add_task(
+        _archive_session_to_drive_bg,
+        token,
+        completed_bs.get("customer_class") or "",
+        completed_bs.get("customer_name") or (actor.get("name") or ""),
+        lossless_png_bytes,
+        paired_strip_bytes,
+        video_bg_path,
+        photo_paths,
+    )
+
+    # Auto-enqueue into Admin Print Queue immediately if customer pre-selected & paid for a Print Package upfront!
+    auto_print_job = None
+    if has_upfront_print and not get_pending_print_job_for_session(token, ready_only=True):
+        upfront_pp = get_db_print_package(completed_bs["print_package_id"])
+        copies_up = max(1, min(20, int((upfront_pp or {}).get("copies") or 1)))
+        auto_print_job = create_print_job(
+            session_token=token,
+            image_url=final_img_url,
+            filename=lossless_png_path.name if lossless_png_path.exists() else output_path.name,
+            format_type=fmt_type,
+            copies=copies_up,
+            print_package_id=completed_bs["print_package_id"],
+            price=int(completed_bs.get("print_price") or 0) if pricing_on else 0,
+            order_code=completed_bs.get("order_code") or "",
+            payment_status="paid" if pricing_on else "free_mode",
+        )
+        _broadcast_event("print_queue_updated", {"print_code": auto_print_job["print_code"]})
+
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     qr_page_url = f"{base_url}/d/{token}"
@@ -3259,6 +3361,7 @@ async def api_complete_booth_session(
         "ok": True,
         "session_token": token,
         "session": _enrich_booth_session(completed_bs, base_url),
+        "print_job": auto_print_job,
         "export_id": token,
         "frame_name": frame["name"],
         "footer_text": payload.footer_text,
@@ -3285,32 +3388,71 @@ async def api_complete_booth_session(
     }
 
 
-# ---------- Batch Print Queue (`print_jobs`) ----------
+# ---------- Batch Print Queue & Pay-to-Print (`print_jobs`) ----------
+
+def _strip_cloudinary_transforms(url: str) -> str:
+    """Ensure Cloudinary download fetches the ORIGINAL lossless asset (strip q_auto / f_auto transforms)."""
+    if not url or "res.cloudinary.com" not in url or "/upload/" not in url:
+        return url
+    prefix, rest = url.split("/upload/", 1)
+    parts = rest.split("/")
+    if parts and any(k in parts[0] for k in ("q_", "f_", "w_", "h_", "c_", "fl_")):
+        rest = "/".join(parts[1:])
+    return f"{prefix}/upload/{rest}"
+
 
 async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
+    # 1. Prefer 100% lossless local PNG master if available
     fname = (job.get("filename") or "").strip()
     if fname:
-        p = (EXPORTS_DIR / Path(fname).name).resolve()
+        base_name = Path(fname).name
+        png_cand = (EXPORTS_DIR / Path(base_name).with_suffix(".png").name).resolve()
+        if png_cand.parent == EXPORTS_DIR.resolve() and png_cand.exists():
+            return png_cand.read_bytes()
+        p = (EXPORTS_DIR / base_name).resolve()
         if p.parent == EXPORTS_DIR.resolve() and p.exists():
             return p.read_bytes()
     url = (job.get("image_url") or "").strip()
     if url.startswith("/exports/"):
-        p = (EXPORTS_DIR / Path(url).name).resolve()
+        base_name = Path(url).name
+        png_cand = (EXPORTS_DIR / Path(base_name).with_suffix(".png").name).resolve()
+        if png_cand.parent == EXPORTS_DIR.resolve() and png_cand.exists():
+            return png_cand.read_bytes()
+        p = (EXPORTS_DIR / base_name).resolve()
         if p.parent == EXPORTS_DIR.resolve() and p.exists():
             return p.read_bytes()
     if url.startswith(("http://", "https://")):
+        clean_url = _strip_cloudinary_transforms(url)
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
-            resp = await client.get(url)
+            resp = await client.get(clean_url)
             resp.raise_for_status()
             return resp.content
     raise FileNotFoundError(f"Không tìm thấy ảnh gốc cho đơn in {job.get('print_code')}")
 
 
+def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    bs = get_booth_session(job.get("session_token") or "")
+    pp = get_db_print_package(job["print_package_id"]) if job.get("print_package_id") else None
+    cls_str = (bs.get("customer_class") if bs else "") or ""
+    name_str = (bs.get("customer_name") if bs else "") or ""
+    customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên #{(job.get('session_token') or '')[:6].upper()}"
+    return {
+        **job,
+        "customer_class": cls_str,
+        "customer_name": name_str,
+        "customer_label": customer_label,
+        "drive_folder_url": (bs.get("drive_folder_url") if bs else "") or "",
+        "print_package_name": pp["name"] if pp else f"In {job.get('copies', 1)} bản",
+    }
+
+
 @app.post("/api/sessions/{token}/request-print")
 async def api_request_print_job(token: str, payload: RequestPrintPayload, request: Request):
     """
-    Customer requests physical printing from `/d/{session_token}` using live DB `print_packages` (anti-spam).
-    Always queries latest `print_package` price & copies from DB on the server side.
+    Pay-to-Print flow on `/d/{session_token}`:
+    - If customer already pre-paid print upfront OR Free Mode is ON -> push directly into Admin Print Queue (`#Pxx`).
+    - If Paid Mode is ON & customer selected 'Không in' initially -> create `print_jobs(payment_status='awaiting_payment')`
+      + VietQR order calculated from real-time DB `print_packages` price. Job enters Print Queue ONLY after payment!
     """
     bs = get_booth_session(token)
     if not bs:
@@ -3320,11 +3462,11 @@ async def api_request_print_job(token: str, payload: RequestPrintPayload, reques
     if bs.get("status") != "completed" or not bs.get("result_image_url"):
         raise HTTPException(status_code=400, detail="Phiên chụp chưa hoàn tất ghép ảnh.")
 
-    existing_pending = get_pending_print_job_for_session(token)
-    if existing_pending:
+    existing_ready = get_pending_print_job_for_session(token, ready_only=True)
+    if existing_ready:
         raise HTTPException(
             status_code=409,
-            detail=f"Phiên này đã có đơn in #{existing_pending['print_code']} đang chờ xử lý.",
+            detail=f"Phiên này đã có đơn in #{existing_ready['print_code']} đang chờ xử lý.",
         )
 
     pricing_on = get_pricing_enabled()
@@ -3333,35 +3475,130 @@ async def api_request_print_job(token: str, payload: RequestPrintPayload, reques
         print_pkg = get_db_print_package(payload.print_package_id)
         if not print_pkg or not print_pkg.get("is_active", True):
             raise HTTPException(status_code=404, detail="Không tìm thấy gói in ảnh hợp lệ.")
-        copies = max(1, min(20, int(print_pkg["copies"])))
-        prepaid = bool(bs.get("print_package_id") and bs["print_package_id"] == print_pkg["id"] and bs.get("paid_at"))
-        job_price = 0 if (not pricing_on or prepaid) else max(0, int(print_pkg["price"]))
-        chosen_pp_id = print_pkg["id"]
     elif bs.get("print_package_id"):
         print_pkg = get_db_print_package(bs["print_package_id"])
-        copies = max(1, min(20, int((print_pkg or {}).get("copies") or payload.copies or 1)))
-        job_price = 0  # already included in session upfront payment
-        chosen_pp_id = bs["print_package_id"]
-    else:
-        copies = max(1, min(20, int(payload.copies or 1)))
-        job_price = 0
-        chosen_pp_id = ""
+
+    copies = max(1, min(20, int((print_pkg or {}).get("copies") or payload.copies or 1)))
+    chosen_pp_id = print_pkg["id"] if print_pkg else (bs.get("print_package_id") or "")
+    prepaid_same = bool(
+        bs.get("print_paid")
+        and bs.get("print_package_id")
+        and (not chosen_pp_id or chosen_pp_id == bs["print_package_id"])
+    )
+    raw_print_price = max(0, int((print_pkg or {}).get("price") or 0))
+    need_pay_now = bool(pricing_on and not prepaid_same and raw_print_price > 0)
+
+    # Prefer lossless PNG filename when stored locally
+    res_fname = bs.get("result_filename") or ""
+    if res_fname:
+        png_alt = Path(res_fname).with_suffix(".png").name
+        if (EXPORTS_DIR / png_alt).exists():
+            res_fname = png_alt
+
+    if not need_pay_now:
+        pay_st = "paid" if prepaid_same else "free_mode"
+        job = create_print_job(
+            session_token=token,
+            image_url=bs["result_image_url"],
+            filename=res_fname,
+            format_type=bs.get("format_type") or "sheet_4x6",
+            copies=copies,
+            print_package_id=chosen_pp_id,
+            price=0 if not pricing_on else (int(bs.get("print_price") or 0) if prepaid_same else 0),
+            order_code=bs.get("order_code") or "",
+            payment_status=pay_st,
+        )
+        _broadcast_event("print_queue_updated", {"print_code": job["print_code"]})
+        return {
+            "ok": True,
+            "requires_payment": False,
+            "print_code": job["print_code"],
+            "print_job": _enrich_print_job(job),
+            "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
+        }
+
+    # Paid Mode & customer chose "Không in" upfront -> create VietQR + awaiting_payment job
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    owner_uid = bs.get("user_id") or f"guest_{token}"
+    order = create_payment_order(
+        user_id=owner_uid,
+        frame_id=f"print:{chosen_pp_id or 'custom'}",
+        package_id=chosen_pp_id or None,
+        session_id=bs.get("photo_folder_id") or token,
+        amount=raw_print_price,
+    )
+    qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
 
     job = create_print_job(
         session_token=token,
         image_url=bs["result_image_url"],
-        filename=bs.get("result_filename") or "",
+        filename=res_fname,
         format_type=bs.get("format_type") or "sheet_4x6",
         copies=copies,
         print_package_id=chosen_pp_id,
-        price=job_price,
+        price=raw_print_price,
+        order_code=order["order_code"],
+        payment_status="awaiting_payment",
     )
-    _broadcast_event("print_queue_updated", {"print_code": job["print_code"]})
+    _broadcast_event("print_queue_updated", {"job_id": job["id"], "payment_status": "awaiting_payment"})
     return {
         "ok": True,
+        "requires_payment": True,
         "print_code": job["print_code"],
-        "print_job": job,
+        "print_job": _enrich_print_job(job),
+        "order": order,
+        "payment": qr_info,
         "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
+    }
+
+
+@app.get("/api/print-jobs/{job_id}/status")
+async def api_public_print_job_status(job_id: str):
+    """Polled every 3s by `/d/{session_token}` during Pay-to-Print VietQR payment."""
+    job = get_print_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+    unlocked = job["payment_status"] in ("paid", "free_mode")
+    return {
+        "ok": True,
+        "print_job": _enrich_print_job(job),
+        "payment_status": job["payment_status"],
+        "print_code": job["print_code"],
+        "status": job["status"],
+        "unlocked": unlocked,
+    }
+
+
+@app.post("/api/admin/print-queue/{job_id}/confirm-payment")
+async def api_admin_confirm_print_job_payment(
+    job_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin confirms cash payment at counter for an `awaiting_payment` print job -> assigns `#Pxx` & moves to main queue."""
+    job = get_print_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+    if job.get("order_code"):
+        ord_row = get_order_by_code(job["order_code"])
+        if ord_row and ord_row.get("status") != "paid":
+            mark_order_paid(
+                order_code=ord_row["order_code"],
+                received_amount=int(ord_row["amount"] or 0),
+                provider="admin_cash",
+                provider_tx_id=f"pcash_{uuid.uuid4().hex[:8]}",
+            )
+    confirmed = confirm_print_job_payment(job_id)
+    if not confirmed:
+        raise HTTPException(status_code=404, detail="Không thể xác nhận thanh toán cho đơn in.")
+    _broadcast_event("print_queue_updated", {"print_code": confirmed["print_code"]})
+    _broadcast_event("booth_sessions_updated", {"session_token": confirmed["session_token"]})
+    return {
+        "ok": True,
+        "print_job": _enrich_print_job(confirmed),
+        "pending_count": count_pending_print_jobs(),
+        "awaiting_payment_count": count_awaiting_payment_print_jobs(),
+        "revenue_stats": get_revenue_stats(),
     }
 
 
@@ -3370,11 +3607,24 @@ async def api_admin_list_print_queue(
     status: str = "pending",
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    jobs = list_print_jobs(status_filter=status, limit=150)
+    """
+    Main Admin Print Queue:
+    - `jobs`: ONLY paid / free_mode jobs ready to print.
+    - `awaiting_payment_jobs`: separate list of Pay-to-Print orders waiting for VietQR / cash confirmation.
+    - `revenue_stats`: separated shoot_revenue vs print_revenue.
+    """
+    ready_jobs = [_enrich_print_job(j) for j in list_print_jobs(status_filter=status, payment_filter="ready", limit=150)]
+    awaiting_jobs = [
+        _enrich_print_job(j)
+        for j in list_print_jobs(status_filter="pending", payment_filter="awaiting_payment", limit=100)
+    ]
     return {
         "ok": True,
-        "jobs": jobs,
+        "jobs": ready_jobs,
+        "awaiting_payment_jobs": awaiting_jobs,
         "pending_count": count_pending_print_jobs(),
+        "awaiting_payment_count": count_awaiting_payment_print_jobs(),
+        "revenue_stats": get_revenue_stats(),
     }
 
 
@@ -3384,38 +3634,65 @@ async def api_admin_export_print_queue_zip(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     """
-    Package selected (or all pending) print jobs into a single `.ZIP` file ready for batch printing.
-    `strip_2x6` (600x1800) images are automatically paired side-by-side into `1200x1800` PNG with a faint cut line.
+    Package ready (paid/free_mode) print jobs into a lossless `ZIP_STORED` `.ZIP` archive:
+    - All PNGs strictly RGB/sRGB, 1200×1800px, metadata dpi=(300, 300).
+    - `strip_2x6` (600×1800) auto-paired side-by-side into 1200×1800 with faint dashed center cut line at x=600.
+    - Includes `README_DANH_SACH_IN.txt` listing all print jobs with Class, Name, Filename, Format, Copies & Payment status.
     """
     jobs = get_print_jobs_by_ids(payload.job_ids)
     if not jobs:
-        raise HTTPException(status_code=400, detail="Không có đơn in nào trong hàng chờ để xuất file ZIP.")
+        raise HTTPException(status_code=400, detail="Không có đơn in đã thanh toán nào trong hàng chờ để xuất file ZIP.")
 
     zip_buf = BytesIO()
     added = 0
-    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+    readme_lines = [
+        "======================================================================================",
+        "                     DANH SACH IN ANH PHOTOBOOTH STUDIO (300 DPI)                     ",
+        f"                     Xuat luc: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}                                ",
+        "======================================================================================",
+        "Ma don | Lop - Ten nhom            | Ten file                     | Kho giay        | So ban | Thanh toan  | Gio dat",
+        "-------+---------------------------+------------------------------+-----------------+--------+-------------+-------------------",
+    ]
+    pay_labels = {"paid": "Da thanh toan", "free_mode": "Free Mode", "awaiting_payment": "Cho thanh toan"}
+
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
         for job in jobs:
             try:
                 raw_bytes = await _fetch_print_job_image_bytes(job)
             except Exception:
                 continue
-            code = job["print_code"]
-            copies = max(1, min(20, int(job.get("copies") or 1)))
-            if job.get("format_type") == "strip_2x6":
+            enriched = _enrich_print_job(job)
+            code = enriched["print_code"]
+            copies = max(1, min(20, int(enriched.get("copies") or 1)))
+            if enriched.get("format_type") == "strip_2x6":
                 png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
                 entry_name = f"{code}_strip_paired_x{copies}.png"
+                fmt_txt = "Strip ghep doi"
             else:
                 png_bytes = render_sheet_4x6_png_bytes(raw_bytes, dpi=300)
                 entry_name = f"{code}_4x6_x{copies}.png"
+                fmt_txt = "4x6 (1200x1800)"
             zf.writestr(entry_name, png_bytes)
             added += 1
+
+            cust = (enriched.get("customer_label") or "-")[:25]
+            pstat = pay_labels.get(enriched.get("payment_status", "paid"), "Da thanh toan")
+            ctime = (enriched.get("created_at") or "").replace("T", " ")[:19]
+            readme_lines.append(
+                f"#{code:<5} | {cust:<25} | {entry_name:<28} | {fmt_txt:<15} | x{copies:<5} | {pstat:<11} | {ctime}"
+            )
+
+        if added > 0:
+            readme_lines.append("--------------------------------------------------------------------------------------")
+            readme_lines.append(f"Tong so file in: {added} file PNG lossless 300 DPI (1200x1800px, he mau RGB/sRGB).")
+            zf.writestr("README_DANH_SACH_IN.txt", ("\n".join(readme_lines) + "\n").encode("utf-8"))
 
     if added == 0:
         raise HTTPException(status_code=500, detail="Không thể tải ảnh nguồn cho các đơn in đã chọn.")
 
     zip_buf.seek(0)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    zip_name = f"Photobooth_PrintBatch_{stamp}.zip"
+    zip_name = f"Photobooth_PrintBatch_300DPI_{stamp}.zip"
     return StreamingResponse(
         zip_buf,
         media_type="application/zip",
@@ -3459,10 +3736,15 @@ async def api_admin_mark_print_jobs_printed(
 ):
     ids = payload.job_ids
     if not ids:
-        ids = [j["id"] for j in list_print_jobs(status_filter="pending", limit=200)]
+        ids = [j["id"] for j in list_print_jobs(status_filter="pending", payment_filter="ready", limit=200)]
     updated = mark_print_jobs_status(ids, "printed")
     _broadcast_event("print_queue_updated")
-    return {"ok": True, "updated": updated, "pending_count": count_pending_print_jobs()}
+    return {
+        "ok": True,
+        "updated": updated,
+        "pending_count": count_pending_print_jobs(),
+        "awaiting_payment_count": count_awaiting_payment_print_jobs(),
+    }
 
 
 @app.post("/api/admin/print-queue/{job_id}/cancel")
@@ -3518,10 +3800,15 @@ async def api_get_export(export_id: str):
         out_h = int(bs.get("result_height") or (fr_meta.get("height") if fr_meta else 1800) or 1800)
         pricing_on = get_pricing_enabled()
         prepaid_pp = get_db_print_package(bs["print_package_id"]) if bs.get("print_package_id") else None
+        latest_pj = get_latest_print_job_for_session(bs["session_token"])
         return {
             "ok": True,
             "export_id": bs["session_token"],
             "session_token": bs["session_token"],
+            "customer_name": bs.get("customer_name") or "",
+            "customer_class": bs.get("customer_class") or "",
+            "print_paid": bool(bs.get("print_paid")),
+            "drive_folder_url": bs.get("drive_folder_url") or "",
             "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
             "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
             "created_at": bs.get("completed_at") or bs.get("created_at") or "",
@@ -3540,8 +3827,8 @@ async def api_get_export(export_id: str):
             "mp4_download_url": f"/api/exports/{bs['session_token']}/mp4" if mp4_url else None,
             "process_video_url": process_video_url,
             "process_video_download_url": process_video_dl,
-            "print_job": get_latest_print_job_for_session(bs["session_token"]),
-            "prepaid_print_package": _decorate_packages([prepaid_pp], pricing_on)[0] if prepaid_pp else None,
+            "print_job": latest_pj,
+            "prepaid_print_package": _decorate_packages([prepaid_pp], pricing_on)[0] if (prepaid_pp and bs.get("print_paid")) else None,
             "pricing_enabled": pricing_on,
             "can_request_print": True,
         }

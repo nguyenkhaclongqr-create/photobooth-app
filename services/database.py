@@ -195,8 +195,15 @@ class BoothSession(Base):
     session_token = Column(String(32), unique=True, index=True, nullable=False)
     status = Column(String(32), default="created", index=True, nullable=False)
     user_id = Column(String(64), index=True, nullable=True)
+    customer_name = Column(String(160), nullable=True)
+    customer_class = Column(String(80), nullable=True)
     package_id = Column(String(64), nullable=True)
+    shoot_price = Column(Integer, default=0, nullable=False)
     print_package_id = Column(String(64), nullable=True)
+    print_price = Column(Integer, default=0, nullable=False)
+    print_paid = Column(Boolean, default=False, nullable=False)
+    drive_folder_id = Column(String(255), nullable=True)
+    drive_folder_url = Column(String(1000), nullable=True)
     frame_id = Column(String(64), nullable=True)
     filter_preset = Column(String(32), default="original", nullable=False)
     photo_folder_id = Column(String(128), index=True, nullable=True)
@@ -257,6 +264,7 @@ class PrintJob(Base):
     filename = Column(String(255), nullable=True)
     format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
     copies = Column(Integer, default=1, nullable=False)
+    payment_status = Column(String(24), default="paid", index=True, nullable=False)  # awaiting_payment / paid / free_mode
     status = Column(String(24), default="pending", index=True, nullable=False)  # pending / printed / cancelled
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     printed_at = Column(DateTime, nullable=True)
@@ -285,9 +293,17 @@ def init_db() -> None:
         ("orders", "package_id", "ALTER TABLE orders ADD COLUMN package_id VARCHAR(64)"),
         ("shoot_packages", "customized_by_admin", "ALTER TABLE shoot_packages ADD COLUMN customized_by_admin BOOLEAN NOT NULL DEFAULT FALSE"),
         ("sessions", "print_package_id", "ALTER TABLE sessions ADD COLUMN print_package_id VARCHAR(64)"),
+        ("sessions", "customer_name", "ALTER TABLE sessions ADD COLUMN customer_name VARCHAR(160)"),
+        ("sessions", "customer_class", "ALTER TABLE sessions ADD COLUMN customer_class VARCHAR(80)"),
+        ("sessions", "shoot_price", "ALTER TABLE sessions ADD COLUMN shoot_price INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "print_price", "ALTER TABLE sessions ADD COLUMN print_price INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "print_paid", "ALTER TABLE sessions ADD COLUMN print_paid BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("sessions", "drive_folder_id", "ALTER TABLE sessions ADD COLUMN drive_folder_id VARCHAR(255)"),
+        ("sessions", "drive_folder_url", "ALTER TABLE sessions ADD COLUMN drive_folder_url VARCHAR(1000)"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
+        ("print_jobs", "payment_status", "ALTER TABLE print_jobs ADD COLUMN payment_status VARCHAR(24) NOT NULL DEFAULT 'paid'"),
     ]
     try:
         insp = inspect(engine)
@@ -1431,18 +1447,18 @@ DEFAULT_PRINT_PACKAGES: List[Dict[str, Any]] = [
     },
     {
         "id": "print_2",
-        "name": "Combo 2 bản",
+        "name": "In đôi 2 bản",
         "copies": 2,
         "price": 15000,
-        "description": "Tiết kiệm hơn — chia sẻ cùng bạn bè",
+        "description": "Tiết kiệm 5.000đ — chia sẻ cùng bạn bè",
         "sort_order": 2,
     },
     {
         "id": "print_4",
-        "name": "Combo 4 bản",
+        "name": "Combo Nhóm 4 bản",
         "copies": 4,
         "price": 25000,
-        "description": "Siêu hời cho nhóm bạn thân / cả nhóm chụp",
+        "description": "Siêu hời (~6.250đ/tờ) cho nhóm bạn thân / cả nhóm chụp",
         "sort_order": 3,
     },
 ]
@@ -1911,8 +1927,15 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "session_token": s.session_token,
         "status": s.status,
         "user_id": s.user_id or "",
+        "customer_name": getattr(s, "customer_name", None) or "",
+        "customer_class": getattr(s, "customer_class", None) or "",
         "package_id": s.package_id or "",
+        "shoot_price": max(0, int(getattr(s, "shoot_price", 0) or 0)),
         "print_package_id": getattr(s, "print_package_id", None) or "",
+        "print_price": max(0, int(getattr(s, "print_price", 0) or 0)),
+        "print_paid": bool(getattr(s, "print_paid", False)),
+        "drive_folder_id": getattr(s, "drive_folder_id", None) or "",
+        "drive_folder_url": getattr(s, "drive_folder_url", None) or "",
         "frame_id": s.frame_id or "",
         "filter_preset": s.filter_preset or "original",
         "photo_folder_id": s.photo_folder_id or "",
@@ -2002,14 +2025,29 @@ def update_booth_session_package(
     auto_paid: bool = False,
     user_id: Optional[str] = None,
     print_package_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    customer_class: Optional[str] = None,
+    shoot_price: Optional[int] = None,
+    print_price: Optional[int] = None,
+    print_paid: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
         if not row:
             return None
         row.package_id = package_id
+        if customer_name is not None:
+            row.customer_name = customer_name.strip()[:160] or row.customer_name
+        if customer_class is not None:
+            row.customer_class = customer_class.strip()[:80] or row.customer_class
+        if shoot_price is not None:
+            row.shoot_price = max(0, int(shoot_price))
         if print_package_id is not None:
             row.print_package_id = (print_package_id or "").strip() or None
+        if print_price is not None:
+            row.print_price = max(0, int(print_price))
+        if print_paid is not None:
+            row.print_paid = bool(print_paid)
         if user_id and not row.user_id:
             row.user_id = user_id
         if order_code:
@@ -2017,6 +2055,8 @@ def update_booth_session_package(
         if auto_paid:
             row.status = "paid"
             row.paid_at = datetime.now(timezone.utc)
+            if row.print_package_id:
+                row.print_paid = True
         elif row.status in ("created", "package_selected"):
             row.status = "package_selected"
         row.updated_at = datetime.now(timezone.utc)
@@ -2036,6 +2076,25 @@ def confirm_booth_session_payment(session_token: str, order_code: str = "") -> O
             row.status = "paid"
         if not row.paid_at:
             row.paid_at = datetime.now(timezone.utc)
+        if row.print_package_id:
+            row.print_paid = True
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def set_booth_session_drive(
+    session_token: str,
+    drive_folder_id: str,
+    drive_folder_url: str,
+) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        row.drive_folder_id = (drive_folder_id or "").strip() or None
+        row.drive_folder_url = (drive_folder_url or "").strip() or None
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)
@@ -2117,7 +2176,21 @@ def complete_booth_session(
 
 # ---------- Batch Print Queue (`print_jobs`) ----------
 
+READY_PRINT_PAYMENT_STATUSES = ("paid", "free_mode")
+
+
+def _allocate_next_print_code(db) -> str:
+    existing_codes = [r[0] for r in db.query(PrintJob.print_code).all() if r[0]]
+    max_num = 0
+    for code in existing_codes:
+        m = re.match(r"^P(\d+)$", code.strip().upper())
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return f"P{max_num + 1:02d}"
+
+
 def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
+    pay_st = (getattr(j, "payment_status", None) or "paid").strip().lower()
     return {
         "id": j.id,
         "print_code": j.print_code,
@@ -2129,23 +2202,22 @@ def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
         "filename": j.filename or "",
         "format_type": j.format_type or "sheet_4x6",
         "copies": max(1, min(20, int(j.copies or 1))),
+        "payment_status": pay_st,
         "status": j.status,
         "created_at": _iso_utc(j.created_at),
         "printed_at": _iso_utc(j.printed_at),
     }
 
 
-def get_pending_print_job_for_session(session_token: str) -> Optional[Dict[str, Any]]:
+def get_pending_print_job_for_session(session_token: str, ready_only: bool = True) -> Optional[Dict[str, Any]]:
     tok = (session_token or "").strip()
     if not tok:
         return None
     with SessionLocal() as db:
-        row = (
-            db.query(PrintJob)
-            .filter(PrintJob.session_token == tok, PrintJob.status == "pending")
-            .order_by(PrintJob.created_at.desc())
-            .first()
-        )
+        q = db.query(PrintJob).filter(PrintJob.session_token == tok, PrintJob.status == "pending")
+        if ready_only:
+            q = q.filter(PrintJob.payment_status.in_(READY_PRINT_PAYMENT_STATUSES))
+        row = q.order_by(PrintJob.created_at.desc()).first()
         return _print_job_to_dict(row) if row else None
 
 
@@ -2163,6 +2235,15 @@ def get_latest_print_job_for_session(session_token: str) -> Optional[Dict[str, A
         return _print_job_to_dict(row) if row else None
 
 
+def get_print_job_by_order_code(order_code: str) -> Optional[Dict[str, Any]]:
+    code = (order_code or "").strip().upper()
+    if not code:
+        return None
+    with SessionLocal() as db:
+        row = db.query(PrintJob).filter(PrintJob.order_code == code).first()
+        return _print_job_to_dict(row) if row else None
+
+
 def create_print_job(
     session_token: str,
     image_url: str,
@@ -2172,22 +2253,23 @@ def create_print_job(
     print_package_id: Optional[str] = None,
     price: int = 0,
     order_code: str = "",
+    payment_status: str = "paid",
 ) -> Dict[str, Any]:
     clamped_copies = max(1, min(20, int(copies or 1)))
     fmt = "strip_2x6" if (format_type or "").strip().lower() == "strip_2x6" else "sheet_4x6"
+    pay_st = (payment_status or "paid").strip().lower()
+    if pay_st not in ("awaiting_payment", "paid", "free_mode"):
+        pay_st = "paid"
     with SessionLocal() as db:
-        # Allocate sequential P01, P02, P03...
-        existing_codes = [r[0] for r in db.query(PrintJob.print_code).all() if r[0]]
-        max_num = 0
-        for code in existing_codes:
-            m = re.match(r"^P(\d+)$", code.strip().upper())
-            if m:
-                max_num = max(max_num, int(m.group(1)))
-        next_code = f"P{max_num + 1:02d}"
+        if pay_st in READY_PRINT_PAYMENT_STATUSES:
+            code = _allocate_next_print_code(db)
+        else:
+            # Temporary code while awaiting VietQR / cash payment; real #Pxx issued upon payment!
+            code = f"W{uuid.uuid4().hex[:6].upper()}"
 
         row = PrintJob(
             id=f"pj_{uuid.uuid4().hex[:12]}",
-            print_code=next_code,
+            print_code=code,
             session_token=session_token,
             print_package_id=(print_package_id or "").strip() or None,
             price=max(0, int(price or 0)),
@@ -2196,6 +2278,7 @@ def create_print_job(
             filename=filename or None,
             format_type=fmt,
             copies=clamped_copies,
+            payment_status=pay_st,
             status="pending",
         )
         db.add(row)
@@ -2204,17 +2287,78 @@ def create_print_job(
         return _print_job_to_dict(row)
 
 
-def count_pending_print_jobs() -> int:
+def confirm_print_job_payment(job_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Transition an `awaiting_payment` print job to `paid`, allocate sequential `#Pxx`,
+    and mark `BoothSession.print_paid = True`.
+    """
+    jid = (job_id or "").strip()
+    if not jid:
+        return None
     with SessionLocal() as db:
-        return int(db.query(PrintJob).filter(PrintJob.status == "pending").count())
+        row = db.query(PrintJob).filter(PrintJob.id == jid).first()
+        if not row:
+            return None
+        if row.payment_status != "paid":
+            row.payment_status = "paid"
+            if not re.match(r"^P\d+$", (row.print_code or "").strip().upper()):
+                row.print_code = _allocate_next_print_code(db)
+            if row.status == "cancelled":
+                row.status = "pending"
+            # Sync session print_paid & print_price if not already counted
+            bs = db.query(BoothSession).filter(BoothSession.session_token == row.session_token).first()
+            if bs:
+                bs.print_paid = True
+                if not bs.print_package_id and row.print_package_id:
+                    bs.print_package_id = row.print_package_id
+                if int(bs.print_price or 0) == 0 and int(row.price or 0) > 0:
+                    bs.print_price = int(row.price or 0)
+                bs.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+        return _print_job_to_dict(row)
 
 
-def list_print_jobs(status_filter: str = "pending", limit: int = 100) -> List[Dict[str, Any]]:
+def count_pending_print_jobs() -> int:
+    """Count ONLY paid/free_mode print jobs ready in Admin's active Print Queue."""
+    with SessionLocal() as db:
+        return int(
+            db.query(PrintJob)
+            .filter(
+                PrintJob.status == "pending",
+                PrintJob.payment_status.in_(READY_PRINT_PAYMENT_STATUSES),
+            )
+            .count()
+        )
+
+
+def count_awaiting_payment_print_jobs() -> int:
+    with SessionLocal() as db:
+        return int(
+            db.query(PrintJob)
+            .filter(
+                PrintJob.status == "pending",
+                PrintJob.payment_status == "awaiting_payment",
+            )
+            .count()
+        )
+
+
+def list_print_jobs(
+    status_filter: str = "pending",
+    payment_filter: str = "ready",
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
     st = (status_filter or "pending").strip().lower()
+    pf = (payment_filter or "ready").strip().lower()
     with SessionLocal() as db:
         q = db.query(PrintJob)
         if st in ("pending", "printed", "cancelled"):
             q = q.filter(PrintJob.status == st)
+        if pf == "ready":
+            q = q.filter(PrintJob.payment_status.in_(READY_PRINT_PAYMENT_STATUSES))
+        elif pf in ("awaiting_payment", "paid", "free_mode"):
+            q = q.filter(PrintJob.payment_status == pf)
         rows = q.order_by(PrintJob.created_at.desc()).limit(limit).all()
         return [_print_job_to_dict(r) for r in rows]
 
@@ -2229,9 +2373,25 @@ def get_print_jobs_by_ids(job_ids: List[str]) -> List[Dict[str, Any]]:
     clean_ids = [str(i).strip() for i in (job_ids or []) if str(i).strip()]
     with SessionLocal() as db:
         if clean_ids:
-            rows = db.query(PrintJob).filter(PrintJob.id.in_(clean_ids)).order_by(PrintJob.created_at.asc()).all()
+            rows = (
+                db.query(PrintJob)
+                .filter(
+                    PrintJob.id.in_(clean_ids),
+                    PrintJob.payment_status.in_(READY_PRINT_PAYMENT_STATUSES),
+                )
+                .order_by(PrintJob.created_at.asc())
+                .all()
+            )
         else:
-            rows = db.query(PrintJob).filter(PrintJob.status == "pending").order_by(PrintJob.created_at.asc()).all()
+            rows = (
+                db.query(PrintJob)
+                .filter(
+                    PrintJob.status == "pending",
+                    PrintJob.payment_status.in_(READY_PRINT_PAYMENT_STATUSES),
+                )
+                .order_by(PrintJob.created_at.asc())
+                .all()
+            )
         return [_print_job_to_dict(r) for r in rows]
 
 
@@ -2251,3 +2411,42 @@ def mark_print_jobs_status(job_ids: List[str], new_status: str) -> int:
                 r.printed_at = now
         db.commit()
         return len(rows)
+
+
+def get_revenue_stats() -> Dict[str, Any]:
+    """Separate revenue stats: Shoot Packages vs Print Packages."""
+    with SessionLocal() as db:
+        paid_sessions = (
+            db.query(BoothSession)
+            .filter(BoothSession.paid_at.isnot(None))
+            .all()
+        )
+        shoot_rev = sum(max(0, int(s.shoot_price or 0)) for s in paid_sessions)
+        upfront_print_rev = sum(
+            max(0, int(s.print_price or 0)) for s in paid_sessions if bool(s.print_paid)
+        )
+        upfront_print_tokens = {
+            s.session_token for s in paid_sessions if bool(s.print_paid) and int(s.print_price or 0) > 0
+        }
+
+        # Add standalone pay-to-print orders from /d/{token} not already counted in session upfront print_price
+        paid_print_jobs = (
+            db.query(PrintJob)
+            .filter(PrintJob.payment_status == "paid", PrintJob.status != "cancelled")
+            .all()
+        )
+        post_print_rev = 0
+        for pj in paid_print_jobs:
+            if pj.session_token not in upfront_print_tokens:
+                post_print_rev += max(0, int(pj.price or 0))
+
+        print_rev = upfront_print_rev + post_print_rev
+        return {
+            "shoot_revenue": shoot_rev,
+            "print_revenue": print_rev,
+            "total_revenue": shoot_rev + print_rev,
+            "paid_sessions_count": len(paid_sessions),
+            "paid_prints_count": len(upfront_print_tokens) + sum(
+                1 for pj in paid_print_jobs if pj.session_token not in upfront_print_tokens and int(pj.price or 0) > 0
+            ),
+        }
