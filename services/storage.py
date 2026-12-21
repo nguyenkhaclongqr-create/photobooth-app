@@ -214,22 +214,37 @@ def delete_frame(frame_id: str) -> bool:
         return True
 
 
-# ---------- Exports Registry ----------
+# ---------- Exports & User Album Registry ----------
 
-def register_export(export_id: str, filename: str, frame_name: str, session_id: str) -> Dict[str, Any]:
+def register_export(
+    export_id: str,
+    filename: str,
+    frame_name: str,
+    session_id: str,
+    gif_filename: Optional[str] = None,
+    user_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    user_name: Optional[str] = None,
+    footer_text: str = "",
+) -> Dict[str, Any]:
     with _lock:
         exports = _read_json(EXPORTS_JSON, {})
         record = {
             "id": export_id,
             "filename": filename,
+            "gif_filename": gif_filename or "",
             "frame_name": frame_name,
             "session_id": session_id,
+            "user_id": user_id or "",
+            "user_email": (user_email or "").lower(),
+            "user_name": user_name or "",
+            "footer_text": footer_text or "",
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
         exports[export_id] = record
-        # Keep registry tidy (last 500 exports)
-        if len(exports) > 500:
-            oldest_keys = sorted(exports.keys(), key=lambda k: exports[k].get("created_at", ""))[:-500]
+        # Keep registry tidy (last 1000 exports)
+        if len(exports) > 1000:
+            oldest_keys = sorted(exports.keys(), key=lambda k: exports[k].get("created_at", ""))[:-1000]
             for k in oldest_keys:
                 exports.pop(k, None)
         _write_json(EXPORTS_JSON, exports)
@@ -243,3 +258,52 @@ def get_export(export_id: str) -> Optional[Dict[str, Any]]:
         if rec and (EXPORTS_DIR / rec["filename"]).exists():
             return rec
         return None
+
+
+def list_user_exports(user_id: str, user_email: str = "") -> List[Dict[str, Any]]:
+    """Return all exports owned by a specific Google user, newest first."""
+    uid = str(user_id or "").strip()
+    email = str(user_email or "").strip().lower()
+    if not uid and not email:
+        return []
+    with _lock:
+        exports = _read_json(EXPORTS_JSON, {})
+        items = []
+        for rec in exports.values():
+            rec_uid = str(rec.get("user_id") or "")
+            rec_email = str(rec.get("user_email") or "").lower()
+            matched = (uid and rec_uid == uid) or (email and rec_email == email)
+            if not matched:
+                continue
+            if not (EXPORTS_DIR / rec.get("filename", "")).exists():
+                continue
+            items.append(rec)
+        items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return items
+
+
+def delete_user_export(export_id: str, user_id: str, user_email: str = "") -> bool:
+    uid = str(user_id or "").strip()
+    email = str(user_email or "").strip().lower()
+    with _lock:
+        exports = _read_json(EXPORTS_JSON, {})
+        rec = exports.get(export_id)
+        if not rec:
+            return False
+        rec_uid = str(rec.get("user_id") or "")
+        rec_email = str(rec.get("user_email") or "").lower()
+        if not ((uid and rec_uid == uid) or (email and rec_email == email)):
+            return False
+        exports.pop(export_id, None)
+        _write_json(EXPORTS_JSON, exports)
+
+        for key in ("filename", "gif_filename"):
+            fname = rec.get(key)
+            if fname:
+                fpath = EXPORTS_DIR / fname
+                if fpath.exists():
+                    try:
+                        fpath.unlink()
+                    except OSError:
+                        pass
+        return True

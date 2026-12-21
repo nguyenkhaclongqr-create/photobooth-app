@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import uuid
 from contextlib import asynccontextmanager
@@ -8,15 +9,22 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from authlib.integrations.starlette_client import OAuth
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
 
-from services.compositor import compose_photobooth_image, generate_qr_data_uri
+from services.compositor import (
+    compose_boomerang_gif,
+    compose_photobooth_image,
+    generate_qr_data_uri,
+)
 from services.mock_camera import ensure_default_frames, generate_mock_session
 from services.storage import (
     BASE_DIR,
@@ -25,12 +33,14 @@ from services.storage import (
     HOT_FOLDER_DIR,
     create_frame,
     delete_frame,
+    delete_user_export,
     ensure_directories,
     get_export,
     get_frame,
     get_lan_ip,
     get_settings,
     list_frames,
+    list_user_exports,
     register_export,
     save_settings,
     update_frame,
@@ -44,6 +54,28 @@ from services.watcher import (
 )
 
 STATIC_DIR = BASE_DIR / "static"
+
+# ---------- Environment & Google OAuth Setup ----------
+
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or secrets.token_hex(32)
+ENV_BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+IS_HTTPS_ENV = bool(
+    os.environ.get("RENDER")
+    or ENV_BASE_URL.startswith("https://")
+    or os.environ.get("RENDER_EXTERNAL_URL", "").startswith("https://")
+)
+
+oauth = OAuth()
+if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
+    oauth.register(
+        name="google",
+        client_id=GOOGLE_CLIENT_ID,
+        client_secret=GOOGLE_CLIENT_SECRET,
+        server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+        client_kwargs={"scope": "openid email profile"},
+    )
 
 # Live SSE subscribers
 _event_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -76,7 +108,6 @@ async def lifespan(app: FastAPI):
     _event_loop = asyncio.get_running_loop()
     ensure_directories()
     ensure_default_frames()
-    # If hot_folder is completely empty on first launch, create 1 starter mock session so user can test immediately
     if not scan_sessions():
         generate_mock_session(photo_count=6)
     try:
@@ -92,6 +123,15 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Photobooth Studio Web App", lifespan=lifespan)
 
 app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    session_cookie="pb_session",
+    same_site="lax",
+    https_only=IS_HTTPS_ENV,
+    max_age=60 * 60 * 24 * 7,
+)
+
+app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
@@ -102,6 +142,140 @@ ensure_directories()
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/frames", StaticFiles(directory=str(FRAMES_DIR)), name="frames")
 app.mount("/exports", StaticFiles(directory=str(EXPORTS_DIR)), name="exports")
+
+
+# ---------- URL Resolution Helpers ----------
+
+def _resolve_request_origin(request: Request) -> str:
+    """Resolve scheme + host respecting Render/reverse-proxy X-Forwarded-* headers."""
+    raw_proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    proto = raw_proto.split(",")[0].strip().lower()
+    raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or ""
+    host = raw_host.split(",")[0].strip()
+    if host:
+        return f"{proto}://{host}".rstrip("/")
+    port = request.url.port or int(os.environ.get("PORT", 8000))
+    return f"http://localhost:{port}"
+
+
+def _resolve_oauth_base_url(request: Request) -> str:
+    """Resolve public base URL for Google OAuth redirect_uri (supports BASE_URL, Render HTTPS, or localhost)."""
+    if ENV_BASE_URL:
+        return ENV_BASE_URL
+    origin = _resolve_request_origin(request)
+    hostname = origin.split("://", 1)[-1].split(":")[0].lower()
+    if hostname not in {"", "testserver", "0.0.0.0"}:
+        return origin
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if render_url:
+        return render_url
+    port = request.url.port or int(os.environ.get("PORT", 8000))
+    return f"http://localhost:{port}"
+
+
+def _resolve_auto_base_url(request: Request) -> str:
+    """
+    Resolve best URL for QR codes:
+    1. ENV BASE_URL if set.
+    2. Reverse proxy HTTPS/public host (e.g. https://xxx.onrender.com).
+    3. RENDER_EXTERNAL_URL if set.
+    4. Local Windows LAN IP (http://<LAN_IP>:<port>) so phones on same Wi-Fi can scan.
+    """
+    if ENV_BASE_URL:
+        return ENV_BASE_URL
+
+    origin = _resolve_request_origin(request)
+    hostname = origin.split("://", 1)[-1].split(":")[0].lower()
+    local_hosts = {"", "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "testserver"}
+
+    if hostname and hostname not in local_hosts:
+        return origin
+
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if render_url:
+        return render_url
+
+    lan_ip = get_lan_ip()
+    port = request.url.port or int(os.environ.get("PORT", 8000))
+    return f"http://{lan_ip}:{port}"
+
+
+# ---------- Auth Helpers & Routes ----------
+
+def _get_session_user(request: Request) -> Optional[Dict[str, Any]]:
+    user = request.session.get("user")
+    if isinstance(user, dict) and user.get("id") and user.get("email"):
+        return user
+    return None
+
+
+def require_google_user(request: Request) -> Dict[str, Any]:
+    """Dependency that strictly blocks unauthenticated user requests with HTTP 401."""
+    user = _get_session_user(request)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Vui lòng đăng nhập bằng tài khoản Google để sử dụng tính năng này.",
+        )
+    return user
+
+
+def _is_oauth_configured() -> bool:
+    return bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
+
+
+@app.get("/api/me")
+async def api_me(request: Request):
+    user = _get_session_user(request)
+    return {
+        "authenticated": bool(user),
+        "user": user,
+        "oauth_configured": _is_oauth_configured(),
+    }
+
+
+@app.get("/auth/login")
+async def auth_login(request: Request):
+    if not _is_oauth_configured():
+        return RedirectResponse(url="/?auth_error=not_configured", status_code=302)
+    redirect_uri = f"{_resolve_oauth_base_url(request)}/auth/callback"
+    return await oauth.google.authorize_redirect(request, redirect_uri, prompt="select_account")
+
+
+@app.get("/auth/callback")
+async def auth_callback(request: Request):
+    if not _is_oauth_configured():
+        return RedirectResponse(url="/?auth_error=not_configured", status_code=302)
+    try:
+        token = await oauth.google.authorize_access_token(request)
+        userinfo = token.get("userinfo")
+        if not userinfo:
+            resp = await oauth.google.get("https://openidconnect.googleapis.com/v1/userinfo", token=token)
+            userinfo = resp.json()
+        if not userinfo or not userinfo.get("email"):
+            return RedirectResponse(url="/?auth_error=missing_profile", status_code=302)
+
+        request.session["user"] = {
+            "id": str(userinfo.get("sub") or userinfo.get("email")),
+            "email": str(userinfo.get("email")).lower(),
+            "name": str(userinfo.get("name") or userinfo.get("email").split("@")[0]),
+            "picture": str(userinfo.get("picture") or ""),
+        }
+        return RedirectResponse(url="/", status_code=302)
+    except Exception:
+        return RedirectResponse(url="/?auth_error=oauth_failed", status_code=302)
+
+
+@app.post("/auth/logout")
+async def auth_logout_post(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.get("/auth/logout")
+async def auth_logout_get(request: Request):
+    request.session.clear()
+    return RedirectResponse(url="/", status_code=302)
 
 
 # ---------- Pages ----------
@@ -159,39 +333,11 @@ async def sse_events(request: Request):
     )
 
 
-# ---------- System Info & Settings ----------
+# ---------- System Info & Settings (Admin-compatible) ----------
 
 class SettingsPayload(BaseModel):
     public_base_url: Optional[str] = None
     studio_name: Optional[str] = None
-
-
-def _resolve_auto_base_url(request: Request) -> str:
-    """
-    Auto-detect the best public URL for QR codes:
-    1. When deployed behind a proxy (Render, Railway, Nginx, Cloudflare): use X-Forwarded-Proto + X-Forwarded-Host / Host.
-    2. Fallback to RENDER_EXTERNAL_URL env var if set.
-    3. When running locally on Windows (localhost / 127.0.0.1): use LAN IP so phones on same Wi-Fi can scan.
-    """
-    raw_proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
-    proto = raw_proto.split(",")[0].strip().lower()
-
-    raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or ""
-    host = raw_host.split(",")[0].strip()
-
-    hostname = host.split(":")[0].strip().lower() if host else ""
-    local_hosts = {"", "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "testserver"}
-
-    if hostname and hostname not in local_hosts:
-        return f"{proto}://{host}".rstrip("/")
-
-    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-    if render_url:
-        return render_url
-
-    lan_ip = get_lan_ip()
-    port = request.url.port or int(os.environ.get("PORT", 8000))
-    return f"http://{lan_ip}:{port}"
 
 
 @app.get("/api/info")
@@ -219,7 +365,7 @@ async def api_save_settings(payload: SettingsPayload):
     return {"ok": True, "settings": updated}
 
 
-# ---------- Sessions & Photos ----------
+# ---------- Admin Sessions & Photo Serving (Unchanged for /admin) ----------
 
 @app.get("/api/sessions")
 async def api_list_sessions():
@@ -229,7 +375,6 @@ async def api_list_sessions():
 @app.delete("/api/sessions/{session_id}")
 async def api_delete_session(session_id: str):
     if session_id == ROOT_SESSION_ID:
-        # Delete loose images directly inside hot_folder
         removed = 0
         for p in HOT_FOLDER_DIR.iterdir():
             if p.is_file():
@@ -269,7 +414,7 @@ async def api_get_thumb(session_id: str, filename: str):
     return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
 
 
-# ---------- Mock Camera ----------
+# ---------- Mock Camera (Admin) ----------
 
 class MockShootPayload(BaseModel):
     photo_count: int = 6
@@ -283,55 +428,134 @@ async def api_mock_shoot(payload: Optional[MockShootPayload] = None):
     return {"ok": True, **result}
 
 
+# ---------- User-Authenticated Photo Intake (Requires Google Login -> 401) ----------
+
+def _make_safe_session_dir(prefix: str, existing_session_id: Optional[str] = None) -> Path:
+    HOT_FOLDER_DIR.mkdir(parents=True, exist_ok=True)
+    if existing_session_id:
+        safe_id = Path(existing_session_id).name
+        if safe_id == existing_session_id and not safe_id.startswith("."):
+            candidate = (HOT_FOLDER_DIR / safe_id).resolve()
+            if candidate.parent == HOT_FOLDER_DIR.resolve() and candidate.exists() and candidate.is_dir():
+                return candidate
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    session_name = f"{prefix}_{ts}"
+    session_dir = HOT_FOLDER_DIR / session_name
+    suffix = 1
+    while session_dir.exists():
+        session_name = f"{prefix}_{ts}_{suffix}"
+        session_dir = HOT_FOLDER_DIR / session_name
+        suffix += 1
+    session_dir.mkdir(parents=True, exist_ok=True)
+    return session_dir
+
+
+@app.get("/api/user/sessions")
+async def api_user_sessions(user: Dict[str, Any] = Depends(require_google_user)):
+    return {"sessions": scan_sessions(), "user": user}
+
+
 @app.post("/api/upload-photos")
-async def api_upload_photos(files: List[UploadFile] = File(...)):
-    """Allow users/testers to upload photos directly from their phone or PC into a new session."""
+async def api_upload_photos(
+    files: List[UploadFile] = File(...),
+    session_id: Optional[str] = Form(None),
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    """Upload multiple JPG/PNG/WEBP photos from phone or computer (requires Google login)."""
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 ảnh để tải lên")
     if len(files) > 20:
         raise HTTPException(status_code=400, detail="Tối đa 20 ảnh mỗi lượt tải lên")
 
-    HOT_FOLDER_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    session_name = f"Upload_{ts}"
-    session_dir = HOT_FOLDER_DIR / session_name
-    suffix = 1
-    while session_dir.exists():
-        session_name = f"Upload_{ts}_{suffix}"
-        session_dir = HOT_FOLDER_DIR / session_name
-        suffix += 1
-    session_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = _make_safe_session_dir("Upload", session_id)
+    saved_items: List[Dict[str, str]] = []
 
-    saved_files: List[str] = []
-    for idx, up in enumerate(files, start=1):
+    for up in files:
         raw = await up.read()
         if not raw or len(raw) > 25 * 1024 * 1024:
             continue
         try:
             with Image.open(BytesIO(raw)) as img:
                 img = ImageOps.exif_transpose(img).convert("RGB")
-                # Cap extreme phone camera dimensions slightly to keep Render RAM/disk happy while staying super crisp
                 img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
-                fname = f"PHOTO_{idx:02d}.jpg"
+                fname = f"UP_{uuid.uuid4().hex[:8]}.jpg"
                 img.save(session_dir / fname, "JPEG", quality=92, optimize=True)
-                saved_files.append(fname)
+                saved_items.append({
+                    "filename": fname,
+                    "url": f"/api/photo/{quote(session_dir.name)}/{quote(fname)}",
+                    "thumb_url": f"/api/thumb/{quote(session_dir.name)}/{quote(fname)}",
+                })
         except Exception:
             continue
 
-    if not saved_files:
-        shutil.rmtree(session_dir, ignore_errors=True)
+    if not saved_items:
+        if not list(session_dir.iterdir()):
+            shutil.rmtree(session_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail="Không có file ảnh hợp lệ nào (hãy chọn JPG, PNG hoặc WEBP)")
 
-    _broadcast_event("sessions_updated", {"session_id": session_name})
+    _broadcast_event("sessions_updated", {"session_id": session_dir.name})
     return {
         "ok": True,
-        "session_id": session_name,
-        "photo_count": len(saved_files),
-        "files": saved_files,
+        "session_id": session_dir.name,
+        "photo_count": len(saved_items),
+        "files": [item["filename"] for item in saved_items],
+        "photos": saved_items,
     }
 
 
-# ---------- Frames CRUD ----------
+@app.post("/api/camera-capture")
+async def api_camera_capture(
+    file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    """Save a single live webcam/selfie capture (already filtered on client canvas) into the active camera tray."""
+    raw = await file.read()
+    if not raw or len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Ảnh chụp không hợp lệ")
+
+    session_dir = _make_safe_session_dir("Camera", session_id)
+    try:
+        with Image.open(BytesIO(raw)) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+            fname = f"CAM_{uuid.uuid4().hex[:8]}.jpg"
+            img.save(session_dir / fname, "JPEG", quality=93, optimize=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh chụp: {exc}")
+
+    _broadcast_event("sessions_updated", {"session_id": session_dir.name})
+    return {
+        "ok": True,
+        "session_id": session_dir.name,
+        "photo": {
+            "filename": fname,
+            "url": f"/api/photo/{quote(session_dir.name)}/{quote(fname)}",
+            "thumb_url": f"/api/thumb/{quote(session_dir.name)}/{quote(fname)}",
+        },
+    }
+
+
+@app.delete("/api/user/photo/{session_id}/{filename}")
+async def api_user_delete_photo(
+    session_id: str,
+    filename: str,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    """Allow logged-in student to delete a shot from their tray and retake it."""
+    path = resolve_photo_path(session_id, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Không thể xóa ảnh: {exc}")
+    _broadcast_event("sessions_updated")
+    return {"ok": True}
+
+
+# ---------- Frames CRUD (Admin-compatible) ----------
 
 def _format_frame(fr: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(fr)
@@ -349,7 +573,6 @@ async def _save_uploaded_png(upload: UploadFile) -> str:
     filename = f"frame_{uuid.uuid4().hex[:10]}.png"
     dest = FRAMES_DIR / filename
     try:
-        from io import BytesIO
         with Image.open(BytesIO(content)) as img:
             rgba = img.convert("RGBA")
             rgba.save(dest, format="PNG")
@@ -431,24 +654,65 @@ async def api_delete_frame(frame_id: str):
     return {"ok": True}
 
 
-# ---------- Export & QR ----------
+# ---------- Export 300 DPI + Boomerang GIF + QR (Requires Google Login -> 401) ----------
+
+class StickerItem(BaseModel):
+    type: str
+    x: float
+    y: float
+    size: float = 0.11
+
 
 class ExportPayload(BaseModel):
     session_id: str
     frame_id: str
     photos: List[str]
-    filter: str = "none"
+    filter: str = "original"
+    footer_text: str = ""
+    footer_color: str = "auto"
+    stickers: List[StickerItem] = []
+
+
+def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    eid = rec["id"]
+    download_page_url = f"{base_url}/d/{eid}"
+    gif_name = rec.get("gif_filename") or ""
+    has_gif = bool(gif_name and (EXPORTS_DIR / gif_name).exists())
+    return {
+        "export_id": eid,
+        "frame_name": rec.get("frame_name", ""),
+        "footer_text": rec.get("footer_text", ""),
+        "created_at": rec.get("created_at", ""),
+        "image_url": f"/exports/{rec['filename']}",
+        "download_url": f"/api/exports/{eid}/download",
+        "gif_url": f"/exports/{gif_name}" if has_gif else None,
+        "gif_download_url": f"/api/exports/{eid}/gif" if has_gif else None,
+        "qr_url": download_page_url,
+        "qr_data_uri": generate_qr_data_uri(download_page_url),
+        "width": 1200,
+        "height": 1800,
+        "dpi": 300,
+    }
 
 
 @app.post("/api/export")
-async def api_export(payload: ExportPayload, request: Request):
+async def api_export(
+    payload: ExportPayload,
+    request: Request,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
     frame = get_frame(payload.frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")
 
     needed = len(frame.get("slots", []))
     if len(payload.photos) < needed:
-        raise HTTPException(status_code=400, detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)})")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)})",
+        )
 
     photo_paths: List[Path] = []
     for fname in payload.photos[:needed]:
@@ -457,46 +721,88 @@ async def api_export(payload: ExportPayload, request: Request):
             raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
         photo_paths.append(resolved)
 
+    export_id = uuid.uuid4().hex[:10]
     export_id, output_path = compose_photobooth_image(
         photo_paths=photo_paths,
         frame=frame,
         photo_filter=payload.filter,
+        footer_text=payload.footer_text,
+        footer_color=payload.footer_color,
+        stickers=[s.model_dump() for s in payload.stickers],
         target_width=1200,
         target_height=1800,
         dpi=300,
+        export_id=export_id,
     )
-    register_export(export_id, output_path.name, frame["name"], payload.session_id)
 
-    settings = get_settings()
-    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
-    download_page_url = f"{base_url}/d/{export_id}"
-    qr_data_uri = generate_qr_data_uri(download_page_url)
+    gif_path = compose_boomerang_gif(
+        photo_paths=photo_paths,
+        export_id=export_id,
+        photo_filter=payload.filter,
+        footer_text=payload.footer_text,
+        frame_name=frame.get("name", "PHOTOBOOTH"),
+    )
 
+    rec = register_export(
+        export_id=export_id,
+        filename=output_path.name,
+        gif_filename=gif_path.name if gif_path else None,
+        frame_name=frame["name"],
+        session_id=payload.session_id,
+        user_id=user["id"],
+        user_email=user["email"],
+        user_name=user["name"],
+        footer_text=payload.footer_text,
+    )
+
+    return {"ok": True, **_format_export_response(rec, request)}
+
+
+# ---------- Personal Album ("Album của tôi", Requires Google Login -> 401) ----------
+
+@app.get("/api/album")
+async def api_user_album(
+    request: Request,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    items = list_user_exports(user["id"], user["email"])
     return {
         "ok": True,
-        "export_id": export_id,
-        "image_url": f"/exports/{output_path.name}",
-        "download_url": f"/api/exports/{export_id}/download",
-        "qr_url": download_page_url,
-        "qr_data_uri": qr_data_uri,
-        "width": 1200,
-        "height": 1800,
-        "dpi": 300,
+        "count": len(items),
+        "items": [_format_export_response(rec, request) for rec in items],
     }
 
+
+@app.delete("/api/album/{export_id}")
+async def api_delete_album_item(
+    export_id: str,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    ok = delete_user_export(export_id, user["id"], user["email"])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ảnh trong Album của bạn")
+    return {"ok": True}
+
+
+# ---------- Public QR Download Landing Data (/d/{export_id}) ----------
 
 @app.get("/api/exports/{export_id}")
 async def api_get_export(export_id: str):
     rec = get_export(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Ảnh không tồn tại hoặc đã hết hạn")
+    gif_name = rec.get("gif_filename") or ""
+    has_gif = bool(gif_name and (EXPORTS_DIR / gif_name).exists())
     return {
         "ok": True,
         "export_id": rec["id"],
         "frame_name": rec["frame_name"],
+        "footer_text": rec.get("footer_text", ""),
         "created_at": rec["created_at"],
         "image_url": f"/exports/{rec['filename']}",
         "download_url": f"/api/exports/{rec['id']}/download",
+        "gif_url": f"/exports/{gif_name}" if has_gif else None,
+        "gif_download_url": f"/api/exports/{rec['id']}/gif" if has_gif else None,
     }
 
 
@@ -514,7 +820,24 @@ async def api_download_export(export_id: str):
     )
 
 
+@app.get("/api/exports/{export_id}/gif")
+async def api_download_export_gif(export_id: str):
+    rec = get_export(export_id)
+    if not rec or not rec.get("gif_filename"):
+        raise HTTPException(status_code=404, detail="Không tìm thấy file Boomerang GIF")
+    gif_path = EXPORTS_DIR / rec["gif_filename"]
+    if not gif_path.exists():
+        raise HTTPException(status_code=404, detail="File Boomerang GIF không tồn tại")
+    return FileResponse(
+        gif_path,
+        media_type="image/gif",
+        filename=f"Photobooth_Boomerang_{export_id}.gif",
+        headers={"Content-Disposition": f'attachment; filename="Photobooth_Boomerang_{export_id}.gif"'},
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
+
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run("app:app", host="0.0.0.0", port=port)

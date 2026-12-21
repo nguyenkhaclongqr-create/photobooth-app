@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tải Ảnh Photobooth</title>
+  <title>Tải Ảnh &amp; Boomerang Photobooth</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -18,8 +18,8 @@
     }
     .card {
       width: 100%;
-      max-width: 460px;
-      background: rgba(18, 24, 41, 0.92);
+      max-width: 480px;
+      background: rgba(18, 24, 41, 0.94);
       border: 1px solid rgba(255,255,255,0.12);
       border-radius: 24px;
       padding: 22px;
@@ -35,13 +35,34 @@
     .sub {
       font-size: 13.5px;
       color: #94a3b8;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
+    }
+    .media-tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .media-tab {
+      flex: 1;
+      padding: 10px;
+      border-radius: 12px;
+      border: 1.5px solid rgba(255,255,255,0.15);
+      background: rgba(255,255,255,0.05);
+      color: #cbd5e1;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .media-tab.active {
+      background: linear-gradient(135deg, #ec4899, #8b5cf6);
+      border-color: transparent;
+      color: #fff;
     }
     .photo-wrap {
       background: #090d16;
       padding: 12px;
       border-radius: 16px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
     .photo-wrap img {
       width: 100%;
@@ -52,14 +73,27 @@
     .btn-download {
       display: block;
       width: 100%;
-      padding: 16px 20px;
+      padding: 15px 20px;
       border-radius: 14px;
       background: linear-gradient(135deg, #ec4899, #8b5cf6);
       color: #fff;
-      font-size: 17px;
+      font-size: 16px;
       font-weight: 800;
       text-decoration: none;
       box-shadow: 0 10px 28px rgba(236, 72, 153, 0.35);
+      margin-bottom: 10px;
+    }
+    .btn-gif {
+      display: block;
+      width: 100%;
+      padding: 14px 20px;
+      border-radius: 14px;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1.5px solid rgba(56, 189, 248, 0.45);
+      color: #e0f2fe;
+      font-size: 15.5px;
+      font-weight: 800;
+      text-decoration: none;
     }
     .tip {
       margin-top: 14px;
@@ -72,11 +106,12 @@
       color: #fca5a5;
       font-weight: 700;
     }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="card" id="card">
-    <h1>📸 Ảnh Photobooth Của Bạn</h1>
+    <h1>📸 Bộ Ảnh Photobooth Của Bạn</h1>
     <div class="sub" id="meta">Đang tải ảnh chất lượng cao...</div>
     <div id="content"></div>
   </div>
@@ -92,14 +127,39 @@
         const data = await res.json();
         meta.textContent = `${data.frame_name} • 1200×1800px (300 DPI)`;
         content.innerHTML = `
+          ${data.gif_url ? `
+          <div class="media-tabs">
+            <button class="media-tab active" id="tabPhoto" type="button">🖼️ Ảnh 300 DPI</button>
+            <button class="media-tab" id="tabGif" type="button">🎞️ Boomerang GIF</button>
+          </div>` : ""}
           <div class="photo-wrap">
-            <img src="${data.image_url}" alt="Photobooth Photo" />
+            <img id="imgPhoto" src="${data.image_url}" alt="Photobooth Photo" />
+            ${data.gif_url ? `<img id="imgGif" class="hidden" src="${data.gif_url}" alt="Boomerang GIF" />` : ""}
           </div>
-          <a class="btn-download" href="${data.download_url}" download>⬇️ TẢI ẢNH VỀ ĐIỆN THOẠI</a>
+          <a class="btn-download" href="${data.download_url}" download>⬇️ TẢI ẢNH NÉT CAO (300 DPI)</a>
+          ${data.gif_download_url ? `<a class="btn-gif" href="${data.gif_download_url}" download>🎞️ TẢI VIDEO BOOMERANG (GIF)</a>` : ""}
           <div class="tip">
-            💡 Trên iPhone/Safari: bạn cũng có thể <strong>nhấn giữ trực tiếp vào ảnh</strong> rồi chọn <strong>"Lưu vào Ảnh"</strong>.
+            💡 Trên iPhone/Safari: bạn cũng có thể <strong>nhấn giữ trực tiếp vào ảnh/GIF</strong> rồi chọn <strong>"Lưu vào Ảnh"</strong> để đăng Story / TikTok!
           </div>
         `;
+        if (data.gif_url) {
+          const tabPhoto = document.getElementById("tabPhoto");
+          const tabGif = document.getElementById("tabGif");
+          const imgPhoto = document.getElementById("imgPhoto");
+          const imgGif = document.getElementById("imgGif");
+          tabPhoto.addEventListener("click", () => {
+            tabPhoto.classList.add("active");
+            tabGif.classList.remove("active");
+            imgPhoto.classList.remove("hidden");
+            imgGif.classList.add("hidden");
+          });
+          tabGif.addEventListener("click", () => {
+            tabGif.classList.add("active");
+            tabPhoto.classList.remove("active");
+            imgGif.classList.remove("hidden");
+            imgPhoto.classList.add("hidden");
+          });
+        }
       } catch (err) {
         meta.textContent = "";
         content.innerHTML = `<div class="err">⚠️ ${err.message}</div>`;
