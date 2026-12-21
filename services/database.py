@@ -17,9 +17,12 @@ Base = declarative_base()
 def _build_database_url() -> str:
     env_url = os.environ.get("DATABASE_URL", "").strip()
     if env_url:
-        # Render PostgreSQL sometimes provides postgres:// which SQLAlchemy 2.0 expects as postgresql://
+        # Normalize bare postgres:// or postgresql:// to explicit postgresql+psycopg2://
+        # so SQLAlchemy 2.1+ uses installed psycopg2-binary instead of looking for psycopg v3
         if env_url.startswith("postgres://"):
-            env_url = env_url.replace("postgres://", "postgresql://", 1)
+            env_url = env_url.replace("postgres://", "postgresql+psycopg2://", 1)
+        elif env_url.startswith("postgresql://"):
+            env_url = env_url.replace("postgresql://", "postgresql+psycopg2://", 1)
         return env_url
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     sqlite_path = (DATA_DIR / "photobooth.db").resolve()
