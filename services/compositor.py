@@ -296,16 +296,28 @@ def _crop_with_pan_zoom(
     offset_y: float = 0.0,
 ) -> Image.Image:
     """
-    Center-crop (cover) with optional user zoom (1.0..3.0) and pan offset (-1.0..1.0)
-    so Pillow output matches the interactive HTML5 Canvas zoom/drag preview 1:1.
+    Strict aspect-ratio-preserving cover crop using ImageOps.fit(..., centering=(0.5, 0.5)).
+    Never stretches or distorts faces/subjects regardless of photo or slot aspect ratio.
+    Supports optional interactive user zoom (1.0..3.0) and pan offset (-1.0..1.0).
     """
+    tw = max(1, int(target_w))
+    th = max(1, int(target_h))
     z = max(1.0, min(3.0, float(zoom or 1.0)))
     ox = max(-1.0, min(1.0, float(offset_x or 0.0)))
     oy = max(-1.0, min(1.0, float(offset_y or 0.0)))
 
+    # Default (no custom pan/zoom): pure ImageOps.fit centered cover crop
+    if z <= 1.001 and abs(ox) < 0.001 and abs(oy) < 0.001:
+        return ImageOps.fit(
+            img,
+            (tw, th),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.5),
+        )
+
     iw, ih = img.size
-    img_ratio = iw / max(1, ih)
-    slot_ratio = target_w / max(1, target_h)
+    img_ratio = iw / max(1.0, float(ih))
+    slot_ratio = tw / max(1.0, float(th))
 
     if img_ratio > slot_ratio:
         base_sw = ih * slot_ratio
@@ -327,7 +339,12 @@ def _crop_with_pan_zoom(
     top = max(0.0, min(ih - sh, cy - sh / 2.0))
 
     cropped = img.crop((left, top, left + sw, top + sh))
-    return cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    return ImageOps.fit(
+        cropped,
+        (tw, th),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
 
 
 def _draw_free_watermark(canvas: Image.Image, text: str = "PHOTOBOOTH STUDIO • FREE") -> None:
@@ -471,7 +488,7 @@ def compose_strip_double_sheet(
     with Image.open(strip_path) as im:
         strip = im.convert("RGB")
         if strip.size != (600, 1800):
-            strip = strip.resize((600, 1800), Image.Resampling.LANCZOS)
+            strip = ImageOps.fit(strip, (600, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
 
     sheet = Image.new("RGB", (1200, 1800), (255, 255, 255))
     sheet.paste(strip, (0, 0))

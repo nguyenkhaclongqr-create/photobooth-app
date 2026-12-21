@@ -36,11 +36,11 @@ if str(ROOT_DIR) not in sys.path:
 from services.database import Frame, SessionLocal, get_db_setting, init_db, set_db_setting, upsert_default_frame
 from services.storage import FRAMES_DIR, ensure_directories
 
-ASSET_REVISION = "pw2026v3_mallprint"
+ASSET_REVISION = "pw2026v4_qa40"
 SAFE_MARGIN = 36  # >= 35px safe margin for all text, logos, borders & motifs
 
 
-# ---------- Exact Mall-Standard Layouts (600x1800 strip_2x6 & 1200x1800 sheet_4x6) ----------
+# ---------- Exact Mall-Standard Layouts (ALL gaps strictly 20-28px, slot ratio 0.66..1.36) ----------
 
 def _grid(
     canvas_w: int, cols: int, rows: int, sw: int, sh: int, gap_x: int, gap_y: int, top_y: int
@@ -54,73 +54,74 @@ def _grid(
     return rects
 
 
-# --- 3 STRIP LAYOUTS (600 x 1800, format_type="strip_2x6") ---
+# --- 3 STRIP LAYOUTS (600 x 1800, format_type="strip_2x6", width ~500px, margin >= 50px inside 36px border) ---
 
 def _strip_2_1x2() -> List[Tuple[int, int, int, int]]:
-    # 2 photos (1x2), exact 1:1 (480x480), generous 60px side margin
-    return _grid(600, 1, 2, 480, 480, gap_x=0, gap_y=56, top_y=252)
+    # 2 photos (1x2), exact 1:1 (500x500), side margin = 50px, gap = 28px
+    return _grid(600, 1, 2, 500, 500, gap_x=0, gap_y=28, top_y=248)
 
 
 def _strip_3_1x3() -> List[Tuple[int, int, int, int]]:
-    # 3 photos (1x3), exact 4:3 (480x360)
-    return _grid(600, 1, 3, 480, 360, gap_x=0, gap_y=40, top_y=198)
+    # 3 photos (1x3), exact 4:3 (500x375), side margin = 50px, gap = 26px
+    return _grid(600, 1, 3, 500, 375, gap_x=0, gap_y=26, top_y=198)
 
 
 def _strip_4_1x4() -> List[Tuple[int, int, int, int]]:
-    # 4 photos (1x4), exact 4:3 (480x360) — classic Life4Cuts 2x6 strip
-    return _grid(600, 1, 4, 480, 360, gap_x=0, gap_y=22, top_y=114)
+    # 4 photos (1x4), exact 4:3 (496x372) — classic Life4Cuts strip, side margin = 52px, gap = 20px
+    return _grid(600, 1, 4, 496, 372, gap_x=0, gap_y=20, top_y=104)
 
 
-# --- 7 SHEET LAYOUTS (1200 x 1800, format_type="sheet_4x6") ---
+# --- 7 SHEET LAYOUTS (1200 x 1800, format_type="sheet_4x6", ALL gaps strictly 20-28px) ---
 
 def _sheet_4_2x2() -> List[Tuple[int, int, int, int]]:
-    # 4 photos (2x2), exact 2:3 portrait (468x702)
-    return _grid(1200, 2, 2, 468, 702, gap_x=40, gap_y=36, top_y=148)
+    # 4 photos (2x2), exact 3:4 portrait (510x680), gap = 28x28, margin = 76px
+    return _grid(1200, 2, 2, 510, 680, gap_x=28, gap_y=28, top_y=172)
 
 
 def _sheet_5_hero_4small() -> List[Tuple[int, int, int, int]]:
-    # 5 photos (1 large Hero + 4 small 2x2), ALL exact 2:3 portrait!
-    # Left Hero: 528x792 (2:3), Right 2x2: 4x 252x378 (2:3), 2*378 + 36 = 792 exact!
-    # Total width = 528 + 32 + (2*252 + 24) = 1088 -> left = 56 (>= 35px safe!)
-    left_x = 56
-    top_y = 420
-    hero = [(left_x, top_y, 528, 792)]
-    rx0 = left_x + 528 + 32
+    # 5 photos (1 large Hero + 4 small 2x2), ALL clean ~3:4 portrait (0.75-0.76), gaps = 24px
+    # Hero: 528x704 (exact 3:4), Right 2x2: 4x 258x340 (0.759), 2*340 + 24 = 704 exact!
+    # Total width = 528 + 24 + (2*258 + 24) = 1092 -> left = 54px (>= 35px safe!)
+    left_x = 54
+    top_y = 438
+    hero = [(left_x, top_y, 528, 704)]
+    rx0 = left_x + 528 + 24
     smalls = [
-        (rx0, top_y, 252, 378),
-        (rx0 + 252 + 24, top_y, 252, 378),
-        (rx0, top_y + 378 + 36, 252, 378),
-        (rx0 + 252 + 24, top_y + 378 + 36, 252, 378),
+        (rx0, top_y, 258, 340),
+        (rx0 + 258 + 24, top_y, 258, 340),
+        (rx0, top_y + 340 + 24, 258, 340),
+        (rx0 + 258 + 24, top_y + 340 + 24, 258, 340),
     ]
     return hero + smalls
 
 
 def _sheet_6_2x3() -> List[Tuple[int, int, int, int]]:
-    # 6 photos (2x3), exact 3:4 portrait (360x480)
-    return _grid(1200, 2, 3, 360, 480, gap_x=52, gap_y=28, top_y=138)
+    # 6 photos (2x3, 2 cols x 3 rows), clean 4:5 portrait (384x480 = 0.80), gap = 28x24
+    return _grid(1200, 2, 3, 384, 480, gap_x=28, gap_y=24, top_y=138)
 
 
 def _sheet_7_hero_6small() -> List[Tuple[int, int, int, int]]:
-    # 7 photos (1 large Hero top-center + 6 small 3x2 below), ALL exact 3:4 portrait!
-    # Hero: 420x560 (3:4), Bottom 3x2: 6x 300x400 (3:4), total width 960 (left=120)
-    hero = [((1200 - 420) // 2, 148, 420, 560)]
-    bottom = _grid(1200, 3, 2, 300, 400, gap_x=30, gap_y=26, top_y=750)
+    # 7 photos (1 large Hero top-center + 6 small 3x2 below), ALL exact 3:4 portrait, ALL gaps = 24px!
+    # Hero: 420x560 (3:4), Bottom 3x2: 6x 324x432 (3:4), total width = 1020 (left = 90px)
+    hero = [((1200 - 420) // 2, 134, 420, 560)]
+    bottom = _grid(1200, 3, 2, 324, 432, gap_x=24, gap_y=24, top_y=718)
     return hero + bottom
 
 
 def _sheet_8_2x4() -> List[Tuple[int, int, int, int]]:
-    # 8 photos (2x4), exact 4:3 landscape (440x330)
-    return _grid(1200, 2, 4, 440, 330, gap_x=40, gap_y=26, top_y=168)
+    # 8 photos (2x4, 2 wide cols x 4 rows), exact 4:3 landscape (488x366 = 1.333), gap = 26x20
+    # Total width = 1002 (left = 99px), total height = 1524 (top = 118..1642)
+    return _grid(1200, 2, 4, 488, 366, gap_x=26, gap_y=20, top_y=118)
 
 
 def _sheet_9_3x3() -> List[Tuple[int, int, int, int]]:
-    # 9 photos (3x3), exact 3:4 portrait (324x432)
-    return _grid(1200, 3, 3, 324, 432, gap_x=30, gap_y=28, top_y=186)
+    # 9 photos (3x3), exact 3:4 portrait (342x456), gap = 24x24, left = 63px
+    return _grid(1200, 3, 3, 342, 456, gap_x=24, gap_y=24, top_y=164)
 
 
 def _sheet_10_2x5() -> List[Tuple[int, int, int, int]]:
-    # 10 photos (2x5), exact 4:3 landscape (384x288)
-    return _grid(1200, 2, 5, 384, 288, gap_x=44, gap_y=20, top_y=124)
+    # 10 photos (2x5, 2 cols x 5 rows), exact 4:3 landscape (388x291), gap = 26x20
+    return _grid(1200, 2, 5, 388, 291, gap_x=26, gap_y=20, top_y=114)
 
 
 # 10 standardized layouts per category: 3 strips (600x1800) + 7 sheets (1200x1800)
@@ -550,17 +551,16 @@ def _svg_asian_corners(cw: int, ch: int, color: str) -> str:
 
 
 def _svg_film_sprockets(cw: int, ch: int, color: str) -> str:
-    # Positioned strictly inside >= 36px safe margin or classic edge inside 36px?
-    # Keep sprocket holes cleanly at x=36 (strip) / x=36 (sheet) so safe margin >= 35px is respected!
+    # Positioned strictly >= 36px from outer edge and completely outside photo slots
     is_strip = cw <= 700
-    w_hole = 12 if is_strip else 20
-    h_hole = 20 if is_strip else 28
+    w_hole = 8 if is_strip else 18
+    h_hole = 18 if is_strip else 28
     x_l = 36
     x_r = cw - 36 - w_hole
     holes = []
     for y in range(60, ch - 60, 56):
-        holes.append(f'<rect x="{x_l}" y="{y}" width="{w_hole}" height="{h_hole}" rx="4" fill="{color}" opacity="0.22"/>')
-        holes.append(f'<rect x="{x_r}" y="{y}" width="{w_hole}" height="{h_hole}" rx="4" fill="{color}" opacity="0.22"/>')
+        holes.append(f'<rect x="{x_l}" y="{y}" width="{w_hole}" height="{h_hole}" rx="3" fill="{color}" opacity="0.24"/>')
+        holes.append(f'<rect x="{x_r}" y="{y}" width="{w_hole}" height="{h_hole}" rx="3" fill="{color}" opacity="0.24"/>')
     return "".join(holes)
 
 
@@ -582,7 +582,7 @@ def _build_theme_decor_svg(
 
     if variant == "vintage_film":
         items.append(_svg_film_sprockets(cw, ch, "#FFFFFF"))
-        line_x = 52 if is_strip else 66
+        line_x = 47 if is_strip else 62
         items.append(f'<line x1="{line_x}" y1="{m_out}" x2="{line_x}" y2="{ch-m_out}" stroke="{accent}" stroke-width="1.2" opacity="0.45"/>')
         items.append(f'<line x1="{cw-line_x}" y1="{m_out}" x2="{cw-line_x}" y2="{ch-m_out}" stroke="{accent}" stroke-width="1.2" opacity="0.45"/>')
     elif category == "daily":
@@ -654,10 +654,11 @@ def _build_frame_html(
     min_y = min(y for (_, y, _, _) in rects)
     max_y = max(y + sh for (_, y, _, sh) in rects)
 
-    # Strictly respect Safe Margin >= 35px for top header & bottom footer!
-    top_cy = max(SAFE_MARGIN + 36, min_y // 2 + 8)
+    # Swap styles 5 and 8 so Soft Romantic is an iconic 8-cut 2x4 frame as well!
+    # Strictly respect Safe Margin >= 36px for top header & bottom footer AND keep icons completely outside slots!
+    top_cy = max(SAFE_MARGIN + 24, min(min_y - 26, min_y // 2 + 12))
     bot_space = ch - max_y
-    bot_cy = min(ch - SAFE_MARGIN - 54, max_y + bot_space // 2)
+    bot_cy = min(ch - SAFE_MARGIN - 44, max(max_y + 36, max_y + bot_space // 2))
 
     cutout_rects = "\n".join(
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" ry="{rx}" fill="black" />'
