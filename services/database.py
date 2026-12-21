@@ -716,13 +716,34 @@ def set_camera_tether_mode(enabled: bool) -> bool:
     return bool(enabled)
 
 
+def get_pricing_enabled() -> bool:
+    """Global Paid Mode switch (default True: enforce VietQR pricing for frames with price > 0)."""
+    return get_db_setting("pricing_enabled", "true").strip().lower() == "true"
+
+
+def set_pricing_enabled(enabled: bool) -> bool:
+    set_db_setting("pricing_enabled", "true" if enabled else "false")
+    # Keep legacy online_mode key in sync
+    set_db_setting("online_mode", "true" if enabled else "false")
+    return bool(enabled)
+
+
+def get_free_watermark_enabled() -> bool:
+    """Whether to stamp watermark/logo on free (effective_price == 0) exports (default False: clean photo)."""
+    return get_db_setting("free_watermark_enabled", "false").strip().lower() == "true"
+
+
+def set_free_watermark_enabled(enabled: bool) -> bool:
+    set_db_setting("free_watermark_enabled", "true" if enabled else "false")
+    return bool(enabled)
+
+
 def get_online_mode() -> bool:
-    return get_db_setting("online_mode", "false").strip().lower() == "true"
+    return get_pricing_enabled()
 
 
 def set_online_mode(enabled: bool) -> bool:
-    set_db_setting("online_mode", "true" if enabled else "false")
-    return bool(enabled)
+    return set_pricing_enabled(enabled)
 
 
 def get_active_tether_frame_id() -> str:

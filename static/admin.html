@@ -61,6 +61,54 @@
   </header>
 
   <main class="container">
+    <!-- 3 INDEPENDENT MASTER SWITCHES -->
+    <section class="switches-deck" aria-label="Bảng điều khiển 3 chế độ hệ thống">
+      <!-- Switch 1: Camera Tether Mode -->
+      <div class="switch-card" id="cardSwitchTether">
+        <div class="switch-card-top">
+          <div>
+            <div class="switch-card-title">📷 Chế độ máy ảnh (Tether Mode)</div>
+            <div class="switch-card-desc">Nhận ảnh JPG &amp; video MP4 tự động từ máy ảnh qua <code>watcher.py</code>.</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="chkTetherMode" aria-label="Bật tắt chế độ máy ảnh" />
+        </div>
+        <div class="switch-card-status" id="tetherSwitchStatusText">⚪ TẮT — watcher.py đang chờ</div>
+      </div>
+
+      <!-- Switch 2: Paid Mode (pricing_enabled) -->
+      <div class="switch-card" id="cardSwitchPricing">
+        <div class="switch-card-top">
+          <div>
+            <div class="switch-card-title">💳 Chế độ thu phí khung hình (Paid Mode)</div>
+            <div class="switch-card-desc">Bật: thu phí VietQR theo giá khung • Tắt: mở FREE toàn bộ khung (giữ nguyên giá gốc).</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="chkPricingEnabled" checked aria-label="Bật tắt chế độ thu phí" />
+        </div>
+        <div class="switch-card-status" id="pricingSwitchStatusText">🟢 BẬT — Thu phí theo giá khung</div>
+      </div>
+
+      <!-- Switch 3: Free Watermark (free_watermark_enabled) -->
+      <div class="switch-card" id="cardSwitchWatermark">
+        <div class="switch-card-top">
+          <div>
+            <div class="switch-card-title">🏷️ Gắn watermark cho ảnh miễn phí</div>
+            <div class="switch-card-desc">Mặc định TẮT (ảnh sạch). Khi BẬT, chỉ gắn watermark lên ảnh của các khung miễn phí.</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="chkFreeWatermark" aria-label="Bật tắt watermark ảnh miễn phí" />
+        </div>
+        <div class="switch-card-status" id="watermarkSwitchStatusText">⚪ TẮT — Ảnh miễn phí xuất sạch hoàn toàn</div>
+      </div>
+    </section>
+
+    <!-- Prominent Warning Banner when pricing_enabled == false (FREE ALL) -->
+    <div class="free-mode-banner hidden" id="freeModeWarningBanner">
+      <div>
+        <strong>⚠️ LƯU Ý: Hệ thống đang MỞ FREE TOÀN BỘ KHUNG HÌNH!</strong><br />
+        Khách hàng có thể chọn tất cả khung (kể cả khung trả phí &amp; gói Video MP4) mà không cần quét VietQR. Giá gốc trong database vẫn được giữ nguyên — hãy nhớ gạt bật lại <strong>"Chế độ thu phí khung hình"</strong> khi cần thu phí!
+      </div>
+      <button class="btn btn-sm btn-primary" id="btnQuickReenablePricing" type="button">💳 Bật lại thu phí ngay</button>
+    </div>
+
     <!-- Tabs -->
     <div class="admin-tabs">
       <button class="tab-btn active" data-tab="editor" type="button">🖼️ Trình Tạo &amp; Quản Lý Khung</button>
@@ -229,36 +277,17 @@
           <span class="pill" id="tetherWatcherPill">⚪ Đang chờ watcher.py...</span>
         </div>
 
-        <!-- Master ON/OFF Toggle for Online Self-Service + VietQR Mode -->
-        <div class="tether-hero" id="onlineModeHeroBox" style="margin-bottom:16px;">
-          <div>
-            <div style="font-size:17px; font-weight:800;" id="onlineModeHeadline">
-              Chế độ Online tự phục vụ &amp; Thanh toán VietQR đang TẮT
-            </div>
-            <div style="font-size:13px; color:var(--text-muted); margin-top:4px;">
-              Khi BẬT: Trang Khách Hàng (/) hiển thị bảng giá khung (0đ có watermark, 5k–15k VietQR tự mở khóa qua PayOS / SePay).
-            </div>
-          </div>
-          <label class="switch-wrap">
-            <span style="font-weight:800; font-size:15px;" id="onlineModeSwitchLabel">TẮT</span>
-            <input type="checkbox" class="switch-input" id="chkOnlineMode" />
-          </label>
-        </div>
-
-        <!-- Master ON/OFF Toggle for Camera Tether Mode -->
+        <!-- Tether Live Status Banner (controlled by Switch #1 above) -->
         <div class="tether-hero" id="tetherHeroBox">
           <div>
             <div style="font-size:17px; font-weight:800;" id="tetherModeHeadline">
               Chế độ chụp bằng máy ảnh đang TẮT
             </div>
             <div style="font-size:13px; color:var(--text-muted); margin-top:4px;" id="tetherModeSub">
-              Bật công tắc để nhận ảnh tự động từ Canon EOS Utility / Nikon NX Tether qua <code>C:\Photobooth_HotFolder</code> và tạo Video MP4 3 vòng bằng FFmpeg.
+              Bật công tắc <strong>"Chế độ máy ảnh (Tether Mode)"</strong> ở thanh trên cùng để nhận ảnh tự động từ Canon EOS Utility / Nikon NX Tether qua <code>C:\Photobooth_HotFolder</code> và tạo Video MP4 3 vòng bằng FFmpeg.
             </div>
           </div>
-          <label class="switch-wrap">
-            <span style="font-weight:800; font-size:15px;" id="tetherSwitchLabel">TẮT</span>
-            <input type="checkbox" class="switch-input" id="chkTetherMode" />
-          </label>
+          <span class="pill" id="tetherSwitchLabel">TẮT</span>
         </div>
 
         <!-- Active Session Controls & QR -->

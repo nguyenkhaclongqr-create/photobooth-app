@@ -87,12 +87,19 @@
   const settingPublicUrl = document.getElementById("settingPublicUrl");
   const btnSaveSettings = document.getElementById("btnSaveSettings");
 
-  // DOM: Camera Tether Mode & Online Mode
-  const chkOnlineMode = document.getElementById("chkOnlineMode");
-  const onlineModeHeroBox = document.getElementById("onlineModeHeroBox");
-  const onlineModeHeadline = document.getElementById("onlineModeHeadline");
-  const onlineModeSwitchLabel = document.getElementById("onlineModeSwitchLabel");
+  // DOM: 3 Master Switches & Tether Mode
+  const cardSwitchTether = document.getElementById("cardSwitchTether");
+  const cardSwitchPricing = document.getElementById("cardSwitchPricing");
+  const cardSwitchWatermark = document.getElementById("cardSwitchWatermark");
   const chkTetherMode = document.getElementById("chkTetherMode");
+  const chkPricingEnabled = document.getElementById("chkPricingEnabled");
+  const chkFreeWatermark = document.getElementById("chkFreeWatermark");
+  const tetherSwitchStatusText = document.getElementById("tetherSwitchStatusText");
+  const pricingSwitchStatusText = document.getElementById("pricingSwitchStatusText");
+  const watermarkSwitchStatusText = document.getElementById("watermarkSwitchStatusText");
+  const freeModeWarningBanner = document.getElementById("freeModeWarningBanner");
+  const btnQuickReenablePricing = document.getElementById("btnQuickReenablePricing");
+
   const tetherHeroBox = document.getElementById("tetherHeroBox");
   const tetherModeHeadline = document.getElementById("tetherModeHeadline");
   const tetherSwitchLabel = document.getElementById("tetherSwitchLabel");
@@ -945,21 +952,37 @@
   function renderTetherSnapshot(data) {
     if (!data) return;
 
-    // Online Self-Service Mode Toggle
-    const onlineOn = Boolean(data.online_mode);
-    chkOnlineMode.checked = onlineOn;
-    onlineModeHeroBox.classList.toggle("active", onlineOn);
-    onlineModeSwitchLabel.textContent = onlineOn ? "ĐANG BẬT" : "TẮT";
-    onlineModeHeadline.textContent = onlineOn
-      ? "🟢 Chế độ Online tự phục vụ & VietQR đang BẬT"
-      : "Chế độ Online tự phục vụ & Thanh toán VietQR đang TẮT";
+    // 1. Camera Tether Mode Switch
+    const tetherOn = Boolean(data.camera_tether_mode);
+    chkTetherMode.checked = tetherOn;
+    cardSwitchTether.classList.toggle("on", tetherOn);
+    tetherSwitchStatusText.textContent = tetherOn
+      ? "🟢 BẬT — Sẵn sàng nhận ảnh từ máy ảnh"
+      : "⚪ TẮT — watcher.py đang nằm chờ";
+
+    // 2. Paid Mode (pricing_enabled) Switch
+    const pricingOn = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
+    chkPricingEnabled.checked = pricingOn;
+    cardSwitchPricing.classList.toggle("on", pricingOn);
+    cardSwitchPricing.classList.toggle("warn-off", !pricingOn);
+    pricingSwitchStatusText.textContent = pricingOn
+      ? "🟢 BẬT — Thu phí VietQR theo giá từng khung"
+      : "🟡 TẮT — Đang mở FREE toàn bộ khung";
+    freeModeWarningBanner.classList.toggle("hidden", pricingOn);
+
+    // 3. Free Watermark Switch
+    const wmOn = Boolean(data.free_watermark_enabled);
+    chkFreeWatermark.checked = wmOn;
+    cardSwitchWatermark.classList.toggle("on", wmOn);
+    watermarkSwitchStatusText.textContent = wmOn
+      ? "🟢 BẬT — Gắn watermark lên ảnh khung miễn phí"
+      : "⚪ TẮT — Ảnh miễn phí xuất sạch hoàn toàn";
 
     populateTetherFrameSelect(data.active_frame_id || "");
 
-    const on = Boolean(data.camera_tether_mode);
-    chkTetherMode.checked = on;
+    const on = tetherOn;
     tetherHeroBox.classList.toggle("active", on);
-    tetherSwitchLabel.textContent = on ? "ĐANG BẬT" : "TẮT";
+    tetherSwitchLabel.textContent = on ? "🟢 ĐANG BẬT" : "⚪ TẮT";
     tetherModeHeadline.textContent = on
       ? "🟢 Chế độ chụp bằng máy ảnh đang BẬT — Sẵn sàng nhận ảnh DSLR"
       : "Chế độ chụp bằng máy ảnh đang TẮT";
@@ -1038,26 +1061,53 @@
     }
   }
 
-  chkOnlineMode.addEventListener("change", async () => {
-    const enabled = chkOnlineMode.checked;
-    chkOnlineMode.disabled = true;
+  async function updateAdminSwitch(payload, successMsg) {
+    chkTetherMode.disabled = true;
+    chkPricingEnabled.disabled = true;
+    chkFreeWatermark.disabled = true;
     try {
-      const res = await fetch("/api/admin/online-mode", {
+      const res = await fetch("/api/admin/switches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify(payload),
       });
       if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Không thể đổi Online Mode");
-      await fetchTetherStatus();
-      showToast(enabled ? "🟢 Đã BẬT Chế độ Online & Thanh toán VietQR!" : "⚪ Đã TẮT Chế độ Online.");
+      if (!res.ok) throw new Error(data.detail || "Không thể cập nhật cài đặt");
+      renderTetherSnapshot(data);
+      await fetchFrames();
+      showToast(successMsg);
     } catch (err) {
-      chkOnlineMode.checked = !enabled;
+      await fetchTetherStatus();
       showToast("❌ " + err.message);
     } finally {
-      chkOnlineMode.disabled = false;
+      chkTetherMode.disabled = false;
+      chkPricingEnabled.disabled = false;
+      chkFreeWatermark.disabled = false;
     }
+  }
+
+  chkPricingEnabled.addEventListener("change", () => {
+    const enabled = chkPricingEnabled.checked;
+    updateAdminSwitch(
+      { pricing_enabled: enabled },
+      enabled ? "💳 Đã BẬT chế độ thu phí khung hình (VietQR)!" : "🎁 Đã TẮT thu phí — Mở FREE toàn bộ khung!"
+    );
+  });
+
+  btnQuickReenablePricing.addEventListener("click", () => {
+    updateAdminSwitch(
+      { pricing_enabled: true },
+      "💳 Đã BẬT lại chế độ thu phí khung hình (VietQR)!"
+    );
+  });
+
+  chkFreeWatermark.addEventListener("change", () => {
+    const enabled = chkFreeWatermark.checked;
+    updateAdminSwitch(
+      { free_watermark_enabled: enabled },
+      enabled ? "🏷️ Đã BẬT gắn watermark cho ảnh miễn phí!" : "✨ Đã TẮT watermark — Ảnh miễn phí sẽ xuất sạch hoàn toàn!"
+    );
   });
 
   tetherFrameSelect.addEventListener("change", async () => {
@@ -1081,28 +1131,12 @@
     }
   });
 
-  chkTetherMode.addEventListener("change", async () => {
+  chkTetherMode.addEventListener("change", () => {
     const enabled = chkTetherMode.checked;
-    const limit = Number(tetherLimitInput.value) || 6;
-    const fid = tetherFrameSelect.value || "";
-    chkTetherMode.disabled = true;
-    try {
-      const res = await fetch("/api/admin/tether-mode", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, photo_limit: limit, frame_id: fid }),
-      });
-      if (handleAdminAuthError(res.status)) return;
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Không thể đổi chế độ Tether");
-      renderTetherSnapshot(data);
-      showToast(enabled ? "🟢 Đã BẬT Chế độ chụp bằng máy ảnh!" : "⚪ Đã TẮT Chế độ chụp bằng máy ảnh.");
-    } catch (err) {
-      chkTetherMode.checked = !enabled;
-      showToast("❌ " + err.message);
-    } finally {
-      chkTetherMode.disabled = false;
-    }
+    updateAdminSwitch(
+      { camera_tether_mode: enabled },
+      enabled ? "🟢 Đã BẬT Chế độ chụp bằng máy ảnh!" : "⚪ Đã TẮT Chế độ chụp bằng máy ảnh."
+    );
   });
 
   btnNewTetherSession.addEventListener("click", async () => {

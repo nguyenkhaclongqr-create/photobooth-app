@@ -570,7 +570,85 @@
   flex-wrap: wrap;
 }
 
+/* 3-Switch Master Control Deck */
+.switches-deck {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.switch-card {
+  background: rgba(18, 24, 41, 0.92);
+  border: 2px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.switch-card.on {
+  border-color: #10b981;
+  background: linear-gradient(145deg, rgba(16, 185, 129, 0.14), rgba(18, 24, 41, 0.95));
+}
+
+.switch-card.warn-off {
+  border-color: #f59e0b;
+  background: linear-gradient(145deg, rgba(245, 158, 11, 0.14), rgba(18, 24, 41, 0.95));
+}
+
+.switch-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.switch-card-title {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+
+.switch-card-desc {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 4px;
+  line-height: 1.45;
+}
+
+.switch-card-status {
+  font-size: 12.5px;
+  font-weight: 800;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+}
+
+.free-mode-banner {
+  margin-bottom: 18px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1.5px solid rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+  font-size: 13.5px;
+  line-height: 1.55;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 980px) {
+  .switches-deck {
+    grid-template-columns: 1fr;
+  }
   .admin-layout,
   .tether-grid {
     grid-template-columns: 1fr;

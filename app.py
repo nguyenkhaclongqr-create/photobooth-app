@@ -48,9 +48,11 @@ from services.database import (
     get_camera_tether_mode,
     get_db_frame,
     get_env_watcher_api_key,
+    get_free_watermark_enabled,
     get_online_mode,
     get_or_create_tether_token,
     get_order_by_code,
+    get_pricing_enabled,
     get_tether_photo_limit,
     get_tether_session,
     has_paid_order,
@@ -65,7 +67,9 @@ from services.database import (
     seed_admin_from_env,
     set_active_tether_frame_id,
     set_camera_tether_mode,
+    set_free_watermark_enabled,
     set_online_mode,
+    set_pricing_enabled,
     set_tether_photo_limit,
     set_tether_session_composed,
     set_tether_session_video,
@@ -636,6 +640,8 @@ class SettingsPayload(BaseModel):
     studio_name: Optional[str] = None
     camera_tether_mode: Optional[bool] = None
     online_mode: Optional[bool] = None
+    pricing_enabled: Optional[bool] = None
+    free_watermark_enabled: Optional[bool] = None
     tether_photo_limit: Optional[int] = None
 
 
@@ -672,13 +678,20 @@ async def api_save_settings(
     data = payload.model_dump(exclude_none=True)
     if "camera_tether_mode" in data:
         set_camera_tether_mode(bool(data.pop("camera_tether_mode")))
-    if "online_mode" in data:
-        set_online_mode(bool(data.pop("online_mode")))
+    if "pricing_enabled" in data:
+        set_pricing_enabled(bool(data.pop("pricing_enabled")))
+        data.pop("online_mode", None)
+    elif "online_mode" in data:
+        set_pricing_enabled(bool(data.pop("online_mode")))
+    if "free_watermark_enabled" in data:
+        set_free_watermark_enabled(bool(data.pop("free_watermark_enabled")))
     if "tether_photo_limit" in data:
         set_tether_photo_limit(int(data.pop("tether_photo_limit")))
     updated = save_settings(data)
     updated["camera_tether_mode"] = get_camera_tether_mode()
-    updated["online_mode"] = get_online_mode()
+    updated["pricing_enabled"] = get_pricing_enabled()
+    updated["online_mode"] = get_pricing_enabled()
+    updated["free_watermark_enabled"] = get_free_watermark_enabled()
     updated["tether_photo_limit"] = get_tether_photo_limit()
     _broadcast_event("settings_updated")
     _broadcast_event("tether_updated")
@@ -691,9 +704,12 @@ async def api_save_settings(
 async def api_modes(request: Request):
     user = _get_session_user(request)
     unlocked = list_user_unlocked_frame_ids(user["id"]) if user else []
+    pricing_on = get_pricing_enabled()
     return {
-        "online_mode": get_online_mode(),
         "camera_tether_mode": get_camera_tether_mode(),
+        "pricing_enabled": pricing_on,
+        "online_mode": pricing_on,
+        "free_watermark_enabled": get_free_watermark_enabled(),
         "unlocked_frame_ids": unlocked,
     }
 
@@ -703,15 +719,50 @@ class OnlineModePayload(BaseModel):
     enabled: bool
 
 
+class AdminSwitchesPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_tether_mode: Optional[bool] = None
+    pricing_enabled: Optional[bool] = None
+    free_watermark_enabled: Optional[bool] = None
+
+
 @app.post("/api/admin/online-mode")
 async def api_admin_set_online_mode(
     payload: OnlineModePayload,
     request: Request,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    set_online_mode(payload.enabled)
+    set_pricing_enabled(payload.enabled)
     _broadcast_event("settings_updated")
-    return {"ok": True, "online_mode": get_online_mode()}
+    _broadcast_event("tether_updated")
+    return {"ok": True, "online_mode": get_pricing_enabled(), "pricing_enabled": get_pricing_enabled()}
+
+
+@app.post("/api/admin/switches")
+async def api_admin_update_switches(
+    payload: AdminSwitchesPayload,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin-only endpoint to independently toggle the 3 master switches."""
+    if payload.camera_tether_mode is not None:
+        set_camera_tether_mode(payload.camera_tether_mode)
+        if payload.camera_tether_mode:
+            active_sid = get_active_tether_session_id()
+            if not active_sid or not get_tether_session(active_sid):
+                created = create_tether_session(
+                    photo_limit=get_tether_photo_limit(),
+                    frame_id=get_active_tether_frame_id(),
+                )
+                (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
+    if payload.pricing_enabled is not None:
+        set_pricing_enabled(payload.pricing_enabled)
+    if payload.free_watermark_enabled is not None:
+        set_free_watermark_enabled(payload.free_watermark_enabled)
+
+    _broadcast_event("settings_updated")
+    _broadcast_event("tether_updated")
+    return _build_tether_admin_snapshot(request)
 
 
 # ---------- Camera Tether Mode (Admin-Only Control + Watcher Upload APIs) ----------
@@ -799,7 +850,9 @@ def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
     return {
         "ok": True,
         "camera_tether_mode": enabled,
-        "online_mode": online_enabled,
+        "pricing_enabled": get_pricing_enabled(),
+        "online_mode": get_pricing_enabled(),
+        "free_watermark_enabled": get_free_watermark_enabled(),
         "tether_photo_limit": photo_limit,
         "active_frame_id": (active_meta or {}).get("frame_id") or active_frame_id,
         "active_session_id": active_sid if active_meta else "",
@@ -1443,7 +1496,19 @@ def _parse_slots_json(slots_str: str) -> List[Dict[str, Any]]:
 
 @app.get("/api/frames")
 async def api_list_frames():
-    return {"frames": list_db_frames()}
+    pricing_on = get_pricing_enabled()
+    frames = []
+    for f in list_db_frames():
+        item = dict(f)
+        orig_price = max(0, int(item.get("price") or 0))
+        item["price"] = orig_price
+        item["effective_price"] = orig_price if pricing_on else 0
+        frames.append(item)
+    return {
+        "frames": frames,
+        "pricing_enabled": pricing_on,
+        "free_watermark_enabled": get_free_watermark_enabled(),
+    }
 
 
 @app.post("/api/frames")
@@ -1596,7 +1661,8 @@ async def api_create_order(
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung.")
 
-    amount = max(0, int(frame.get("price") or 0))
+    pricing_on = get_pricing_enabled()
+    amount = max(0, int(frame.get("price") or 0)) if pricing_on else 0
     if amount <= 0:
         return {"ok": True, "free": True, "unlocked": True, "frame_id": frame["id"]}
 
@@ -1757,20 +1823,22 @@ async def api_export(
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")
 
-    # Strict server-side payment gate when Online Self-Service Mode is active
-    online_on = get_online_mode()
-    frame_price = max(0, int(frame.get("price") or 0))
-    add_watermark = False
-    if online_on:
-        if frame_price > 0:
-            paid = has_paid_order(user["id"], frame["id"], payload.session_id, payload.order_code)
-            if not paid:
-                raise HTTPException(
-                    status_code=402,
-                    detail="Khung trả phí này chưa được thanh toán. Vui lòng quét mã VietQR để mở khóa!",
-                )
-        elif not frame.get("is_premium"):
-            add_watermark = True
+    # Strict server-side payment & watermark logic based on independent switches
+    pricing_on = get_pricing_enabled()
+    watermark_on = get_free_watermark_enabled()
+    orig_price = max(0, int(frame.get("price") or 0))
+    effective_price = orig_price if pricing_on else 0
+
+    if effective_price > 0:
+        paid = has_paid_order(user["id"], frame["id"], payload.session_id, payload.order_code)
+        if not paid:
+            raise HTTPException(
+                status_code=402,
+                detail="Khung trả phí này chưa được thanh toán. Vui lòng quét mã VietQR để mở khóa!",
+            )
+
+    # Watermark only when free_watermark_enabled == True AND the frame is effectively free (0đ)
+    add_watermark = bool(watermark_on and effective_price == 0)
 
     needed = len(frame.get("slots", []))
     if len(payload.photos) < needed:
@@ -1811,13 +1879,12 @@ async def api_export(
     )
 
     mp4_path = None
-    if frame.get("includes_video") or not online_on:
-        if frame.get("includes_video"):
-            mp4_path = compose_loop_mp4_if_ffmpeg(
-                photo_paths=photo_paths,
-                export_id=export_id,
-                photo_filter=payload.filter,
-            )
+    if frame.get("includes_video"):
+        mp4_path = compose_loop_mp4_if_ffmpeg(
+            photo_paths=photo_paths,
+            export_id=export_id,
+            photo_filter=payload.filter,
+        )
 
     rec = register_export(
         export_id=export_id,

@@ -51,7 +51,8 @@
     activeCropSlotIdx: -1,
     panMode: false,
     slotCrops: [], // [{zoom, offset_x, offset_y}] per slot index
-    onlineMode: false,
+    pricingEnabled: true,
+    freeWatermarkEnabled: false,
     unlockedFrameIds: new Set(),
     activeOrderCodeByFrame: {}, // frame_id -> paid order_code
     pendingOrder: null, // {order_code, frame_id}
@@ -369,7 +370,8 @@
       const res = await fetch("/api/modes");
       if (!res.ok) return;
       const data = await res.json();
-      state.onlineMode = Boolean(data.online_mode);
+      state.pricingEnabled = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
+      state.freeWatermarkEnabled = Boolean(data.free_watermark_enabled);
       state.unlockedFrameIds = new Set(data.unlocked_frame_ids || []);
       renderFrames();
       updateExportButton();
@@ -377,10 +379,16 @@
     } catch (_) {}
   }
 
+  function getEffectivePrice(fr) {
+    if (!fr || !state.pricingEnabled) return 0;
+    if (fr.effective_price !== undefined) return Math.max(0, Number(fr.effective_price || 0));
+    return Math.max(0, Number(fr.price || 0));
+  }
+
   function isFrameLocked(fr) {
-    if (!state.onlineMode || !fr) return false;
-    const price = Number(fr.price || 0);
-    if (price <= 0) return false;
+    if (!state.pricingEnabled || !fr) return false;
+    const effPrice = getEffectivePrice(fr);
+    if (effPrice <= 0) return false;
     return !state.unlockedFrameIds.has(fr.id);
   }
 
@@ -872,6 +880,12 @@
       const res = await fetch("/api/frames");
       const data = await res.json();
       state.frames = data.frames || [];
+      if (data.pricing_enabled !== undefined) {
+        state.pricingEnabled = Boolean(data.pricing_enabled);
+      }
+      if (data.free_watermark_enabled !== undefined) {
+        state.freeWatermarkEnabled = Boolean(data.free_watermark_enabled);
+      }
       if (!state.frames.some((f) => f.id === state.selectedFrameId)) {
         state.selectedFrameId = state.frames.length ? state.frames[0].id : null;
       }
@@ -1125,7 +1139,7 @@
     state.frames.forEach((fr) => {
       const active = fr.id === state.selectedFrameId;
       const locked = isFrameLocked(fr);
-      const price = Number(fr.price || 0);
+      const effPrice = getEffectivePrice(fr);
 
       const card = document.createElement("div");
       card.className = "frame-card" + (active ? " active" : "");
@@ -1147,22 +1161,23 @@
       sub.className = "frame-card-sub";
       sub.textContent = `${(fr.slots || []).length} ô ảnh${fr.includes_video ? " • +Video MP4" : ""}`;
 
-      card.append(wrap, title, sub);
-
-      if (state.onlineMode) {
-        const pBadge = document.createElement("div");
-        if (price <= 0) {
-          pBadge.className = "frame-price-badge free";
-          pBadge.textContent = "0đ • Miễn phí (Watermark)";
-        } else if (!locked) {
-          pBadge.className = "frame-price-badge unlocked";
-          pBadge.textContent = `✅ Đã mở • ${price.toLocaleString("vi-VN")}đ`;
-        } else {
-          pBadge.className = "frame-price-badge paid";
-          pBadge.textContent = `🔒 ${price.toLocaleString("vi-VN")}đ`;
-        }
-        card.appendChild(pBadge);
+      const pBadge = document.createElement("div");
+      if (!state.pricingEnabled) {
+        // Pricing OFF: hide VND price & lock, display clean FREE badge on ALL frames
+        pBadge.className = "frame-price-badge unlocked";
+        pBadge.textContent = "✨ FREE";
+      } else if (effPrice <= 0) {
+        pBadge.className = "frame-price-badge free";
+        pBadge.textContent = state.freeWatermarkEnabled ? "FREE (Watermark)" : "✨ FREE";
+      } else if (!locked) {
+        pBadge.className = "frame-price-badge unlocked";
+        pBadge.textContent = `✅ Đã mở • ${effPrice.toLocaleString("vi-VN")}đ`;
+      } else {
+        pBadge.className = "frame-price-badge paid";
+        pBadge.textContent = `🔒 ${effPrice.toLocaleString("vi-VN")}đ`;
       }
+
+      card.append(wrap, title, sub, pBadge);
 
       card.addEventListener("click", () => {
         if (locked) {
@@ -1647,8 +1662,8 @@
       );
     });
 
-    // Free Watermark Preview when onlineMode is ON and frame is 0đ
-    if (state.onlineMode && Number(frame.price || 0) <= 0 && !frame.is_premium) {
+    // Watermark Preview ONLY when freeWatermarkEnabled is ON and frame is effectively free (0đ)
+    if (state.freeWatermarkEnabled && getEffectivePrice(frame) <= 0) {
       ctx.save();
       ctx.font = "800 18px 'Segoe UI', sans-serif";
       ctx.textAlign = "center";
@@ -1841,7 +1856,7 @@
     }
     if (frame && isFrameLocked(frame)) {
       btnExport.disabled = false;
-      btnExport.textContent = `🔒 Thanh toán VietQR (${Number(frame.price).toLocaleString("vi-VN")}đ) để xuất`;
+      btnExport.textContent = `🔒 Thanh toán VietQR (${getEffectivePrice(frame).toLocaleString("vi-VN")}đ) để xuất`;
       return;
     }
     if (count < needed) {
