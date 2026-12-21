@@ -1547,7 +1547,7 @@
 
     ctx.clearRect(0, 0, cw, ch);
     if (!frame) {
-      ctx.fillStyle = "#1e293b";
+      ctx.fillStyle = "#F4F2EC";
       ctx.fillRect(0, 0, cw, ch);
       return;
     }
@@ -1605,10 +1605,10 @@
           ctx.fillRect(sx, sy, sw, sh);
         }
       } else {
-        ctx.fillStyle = "#e2e8f0";
+        ctx.fillStyle = "#F4F2EC";
         ctx.fillRect(sx, sy, sw, sh);
-        ctx.fillStyle = "#64748b";
-        ctx.font = "bold 26px 'Segoe UI', sans-serif";
+        ctx.fillStyle = "#7A7670";
+        ctx.font = "600 24px 'Be Vietnam Pro', 'Segoe UI', sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(`Ô ${idx + 1}`, sx + sw / 2, sy + sh / 2);

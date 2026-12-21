@@ -3,84 +3,132 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Album Ảnh Máy Ảnh &amp; Video — Photobooth Studio</title>
+  <title>Album Ảnh &amp; Video — Photobooth Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
   <style>
-    * { box-sizing: border-box; }
-    body {
+    :root {
+      --bg: #FAF9F6;
+      --surface: #FFFFFF;
+      --subtle: #F4F2EC;
+      --border: #EAE7E1;
+      --border-strong: #D5D0C6;
+      --text: #222222;
+      --muted: #7A7670;
+      --ink: #1A1A1A;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
       margin: 0;
-      padding: 20px 14px 48px;
-      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: linear-gradient(160deg, #0b0f19 0%, #1a1033 100%);
-      color: #f8fafc;
+      padding: 0;
+      overflow-x: hidden;
+      font-family: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
       min-height: 100vh;
+    }
+    body {
+      padding: 20px 14px 52px;
       display: flex;
       justify-content: center;
     }
     .wrap {
       width: 100%;
-      max-width: 680px;
-      background: rgba(18, 24, 41, 0.94);
-      border: 1px solid rgba(255,255,255,0.12);
-      border-radius: 24px;
-      padding: 22px;
-      box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+      max-width: 660px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px 18px;
+      box-shadow: 0 6px 24px rgba(34, 34, 34, 0.05);
       align-self: flex-start;
     }
-    h1 { margin: 0 0 6px; font-size: 22px; font-weight: 800; text-align: center; }
-    .sub { font-size: 13.5px; color: #94a3b8; text-align: center; margin-bottom: 18px; }
-    .video-box {
-      background: #090d16;
-      border: 1px solid rgba(255,255,255,0.1);
-      border-radius: 18px;
+    h1 {
+      margin: 0 0 6px;
+      font-family: "Playfair Display", Georgia, serif;
+      font-size: 24px;
+      font-weight: 700;
+      text-align: center;
+      color: var(--text);
+    }
+    .sub {
+      font-size: 13px;
+      color: var(--muted);
+      text-align: center;
+      margin-bottom: 20px;
+    }
+    .section-label {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .media-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
       padding: 14px;
       margin-bottom: 18px;
       text-align: center;
     }
-    .video-box video {
+    .media-box video,
+    .media-box img {
       width: 100%;
       max-height: 460px;
-      border-radius: 12px;
-      background: #000;
+      object-fit: contain;
+      border-radius: 10px;
       display: block;
       margin: 0 auto 12px;
+      border: 1px solid var(--border);
+    }
+    .media-box video {
+      background: #1A1A1A;
     }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
-      padding: 13px 18px;
-      border-radius: 14px;
-      font-weight: 800;
-      font-size: 15px;
+      gap: 7px;
+      min-height: 46px;
+      padding: 12px 18px;
+      border-radius: 9999px;
+      font-weight: 700;
+      font-size: 14.5px;
       text-decoration: none;
-      border: none;
+      border: 1px solid transparent;
       cursor: pointer;
     }
     .btn-primary {
       width: 100%;
-      background: linear-gradient(135deg, #ec4899, #8b5cf6);
-      color: #fff;
-      box-shadow: 0 10px 26px rgba(236, 72, 153, 0.35);
+      background: var(--ink);
+      color: #FFFFFF;
     }
     .btn-dl {
       width: 100%;
-      padding: 9px 12px;
+      min-height: 44px;
+      padding: 8px 12px;
       font-size: 13px;
-      border-radius: 10px;
-      background: rgba(56, 189, 248, 0.16);
-      border: 1px solid rgba(56, 189, 248, 0.4);
-      color: #e0f2fe;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
       margin-top: 8px;
     }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
     }
+    @media (min-width: 560px) {
+      .grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
     .tile {
-      background: #141b2d;
-      border: 1px solid rgba(255,255,255,0.09);
+      background: var(--bg);
+      border: 1px solid var(--border);
       border-radius: 14px;
       padding: 8px;
     }
@@ -88,22 +136,32 @@
       width: 100%;
       aspect-ratio: 4 / 3;
       object-fit: cover;
-      border-radius: 10px;
+      border-radius: 8px;
       display: block;
     }
     .empty {
       text-align: center;
       padding: 28px 16px;
-      color: #94a3b8;
-      border: 1.5px dashed rgba(255,255,255,0.16);
+      color: var(--muted);
+      background: var(--bg);
+      border: 1px dashed var(--border-strong);
       border-radius: 14px;
+      font-size: 13.5px;
     }
-    .err { color: #fca5a5; text-align: center; padding: 24px; font-weight: 700; }
+    .err {
+      color: #991B1B;
+      background: #FEF2F2;
+      border: 1px solid #FECACA;
+      border-radius: 12px;
+      text-align: center;
+      padding: 22px;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <h1 id="title">📸 Album Ảnh Máy Ảnh DSLR</h1>
+    <h1 id="title">Album Ảnh Studio</h1>
     <div class="sub" id="meta">Đang tải lượt chụp...</div>
     <div id="content"></div>
   </div>
@@ -127,35 +185,29 @@
           if (!res.ok) throw new Error("Không tìm thấy lượt chụp máy ảnh này.");
           const data = await res.json();
 
-          titleEl.textContent = `📸 ${data.label || "Album Chụp Máy Ảnh"}`;
-          metaEl.textContent = `Đã có ${(data.photos || []).length} / ${data.photo_limit || 6} ảnh${data.composed_url ? " • 🖼️ Ảnh ghép khung" : ""}${data.video_url ? " • 🎞️ Video MP4 3 vòng" : " • Đang cập nhật tự động..."}`;
+          titleEl.textContent = data.label || "Album Ảnh Studio";
+          metaEl.textContent = `Đã có ${(data.photos || []).length} / ${data.photo_limit || 6} ảnh${data.composed_url ? " • Ảnh ghép khung" : ""}${data.video_url ? " • Video MP4 3 vòng" : " • Đang cập nhật..."}`;
           content.replaceChildren();
 
           if (data.composed_url) {
             const cBox = document.createElement("div");
-            cBox.className = "video-box";
+            cBox.className = "media-box";
 
             const cTitle = document.createElement("div");
-            cTitle.style.fontWeight = "800";
-            cTitle.style.marginBottom = "10px";
+            cTitle.className = "section-label";
             cTitle.textContent = "🖼️ Ảnh Ghép Khung (300 DPI)";
             cBox.appendChild(cTitle);
 
             const cImg = document.createElement("img");
             cImg.src = safeUrl(data.composed_url);
             cImg.alt = "Ảnh ghép khung Photobooth";
-            cImg.style.maxWidth = "100%";
-            cImg.style.maxHeight = "480px";
-            cImg.style.borderRadius = "12px";
-            cImg.style.display = "block";
-            cImg.style.margin = "0 auto 12px";
             cBox.appendChild(cImg);
 
             const cDl = document.createElement("a");
             cDl.className = "btn btn-primary";
             cDl.href = safeUrl(data.composed_url);
             cDl.setAttribute("download", `Photobooth_Framed_${sid}.jpg`);
-            cDl.textContent = "⬇️ TẢI ẢNH GHÉP KHUNG NÉT CAO";
+            cDl.textContent = "⬇️ Tải ảnh ghép khung nét cao";
             cBox.appendChild(cDl);
 
             content.appendChild(cBox);
@@ -163,7 +215,12 @@
 
           if (data.video_url) {
             const vBox = document.createElement("div");
-            vBox.className = "video-box";
+            vBox.className = "media-box";
+
+            const vTitle = document.createElement("div");
+            vTitle.className = "section-label";
+            vTitle.textContent = "🎞️ Video MP4 Lặp 3 Vòng (Edit CapCut)";
+            vBox.appendChild(vTitle);
 
             const vid = document.createElement("video");
             vid.src = safeUrl(data.video_url);
@@ -178,7 +235,7 @@
             vDl.className = "btn btn-primary";
             vDl.href = safeUrl(data.video_url);
             vDl.setAttribute("download", `Photobooth_DSLR_${sid}.mp4`);
-            vDl.textContent = "🎞️ TẢI VIDEO MP4 (LẶP 3 VÒNG)";
+            vDl.textContent = "⬇️ Tải Video MP4 (CapCut)";
             vBox.appendChild(vDl);
 
             content.appendChild(vBox);
@@ -188,10 +245,15 @@
           if (!photos.length) {
             const emp = document.createElement("div");
             emp.className = "empty";
-            emp.textContent = "📷 Chưa có ảnh nào — ảnh chụp từ máy ảnh sẽ tự động hiện ra tại đây sau vài giây!";
+            emp.textContent = "Chưa có ảnh nào — ảnh chụp từ máy ảnh sẽ tự động hiện ra tại đây sau vài giây!";
             content.appendChild(emp);
             return;
           }
+
+          const pLabel = document.createElement("div");
+          pLabel.className = "section-label";
+          pLabel.textContent = `📸 Ảnh lẻ gốc (${photos.length} tấm)`;
+          content.appendChild(pLabel);
 
           const grid = document.createElement("div");
           grid.className = "grid";
@@ -210,7 +272,7 @@
             dl.className = "btn btn-dl";
             dl.href = safeUrl(p.url);
             dl.setAttribute("download", p.filename || `photo_${idx + 1}.jpg`);
-            dl.textContent = `⬇️ Tải ảnh #${idx + 1}`;
+            dl.textContent = `⬇️ Ảnh #${idx + 1}`;
             tile.appendChild(dl);
 
             grid.appendChild(tile);
@@ -227,7 +289,6 @@
       }
 
       await loadAlbum();
-      // Auto-refresh every 5s while waiting for all photos & MP4 video
       setInterval(loadAlbum, 5000);
     })();
   </script>

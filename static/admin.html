@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Quản Trị Photobooth — Visual Frame Editor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/style.css" />
   <link rel="stylesheet" href="/static/css/admin.css" />
 </head>
@@ -42,21 +45,23 @@
   <!-- PROTECTED ADMIN APP SHELL -->
   <div id="adminAppShell" class="hidden">
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-icon">🛠️</div>
-      <div>
-        <h1>TRANG QUẢN TRỊ PHOTOBOOTH</h1>
-        <div class="brand-sub">
-          <span class="live-dot"></span>
-          <span id="adminStorageBadge">Trình tạo khung kéo thả trực quan — 100% thao tác bằng chuột</span>
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon">🛠️</div>
+        <div>
+          <h1>Admin Studio</h1>
+          <div class="brand-sub">
+            <span class="live-dot"></span>
+            <span id="adminStorageBadge">Trình tạo khung kéo thả trực quan — 100% thao tác bằng chuột</span>
+          </div>
         </div>
       </div>
-    </div>
-    <div class="topbar-actions">
-      <span class="pill" id="adminIdentityPill">🛡️ Admin</span>
-      <button class="btn btn-mock" id="btnMockShootTop" type="button">📷 Chụp giả lập / Tạo ảnh test</button>
-      <a class="btn btn-primary" href="/">👀 Trang Khách Hàng (/)</a>
-      <button class="btn btn-danger btn-sm" id="btnAdminLogout" type="button">🚪 Đăng xuất Admin</button>
+      <div class="topbar-actions">
+        <span class="pill" id="adminIdentityPill">🛡️ Admin</span>
+        <button class="btn btn-mock" id="btnMockShootTop" type="button">📷 Tạo ảnh test</button>
+        <a class="btn btn-primary" href="/">👀 Trang Khách Hàng (/)</a>
+        <button class="btn btn-danger btn-sm" id="btnAdminLogout" type="button">🚪 Đăng xuất</button>
+      </div>
     </div>
   </header>
 
@@ -184,8 +189,8 @@
               <span id="frameBgColorText" style="font-size:13px; color:var(--text-muted);">#ffffff</span>
             </div>
 
-            <div class="form-group" style="background:rgba(15,23,42,0.65); border:1px solid var(--border); border-radius:14px; padding:12px 14px;">
-              <label class="form-label" style="margin-bottom:8px;">💰 Giá bán &amp; Gói Online (khi bật Online Mode)</label>
+            <div class="form-group sub-panel">
+              <label class="form-label" style="margin-bottom:8px;">💰 Giá bán &amp; Gói Online (khi bật chế độ thu phí)</label>
               <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
                 <div style="flex:1; min-width:140px;">
                   <label for="framePriceInput" style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:4px;">Giá (VNĐ — 0 = Miễn phí có watermark)</label>
@@ -210,7 +215,7 @@
             </div>
 
             <!-- Selected Slot Inspector -->
-            <div class="form-group" id="slotInspector" style="background:rgba(15,23,42,0.65); border:1px solid var(--border); border-radius:14px; padding:14px;">
+            <div class="form-group sub-panel" id="slotInspector">
               <div style="display:flex; justify-content:space-between; align-items:center;">
                 <strong id="inspectorTitle">Chưa chọn ô ảnh nào</strong>
                 <span style="font-size:12px; color:var(--text-muted);">Đơn vị: pixel (1200×1800)</span>
@@ -313,7 +318,7 @@
             </div>
 
             <!-- New Session Action Bar -->
-            <div style="background:rgba(15,23,42,0.68); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:16px;">
+            <div class="sub-panel" style="margin-bottom:16px;">
               <label class="form-label" for="tetherFrameSelect">Chọn khung hình hiện tại &amp; Tách lượt chụp cho nhóm sinh viên tiếp theo</label>
               <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
                 <select class="form-input" id="tetherFrameSelect" style="flex:1; min-width:200px;">
@@ -347,7 +352,7 @@
                 <button class="btn btn-sm btn-primary" id="btnCopyTetherToken" type="button">📋 Copy Token</button>
                 <button class="btn btn-sm btn-danger" id="btnRotateTetherToken" type="button">🔄 Tạo lại</button>
               </div>
-              <div style="margin-top:8px; font-size:12.5px; color:#bae6fd;">
+              <div class="info-box-sub">
                 Lệnh chạy nhanh trên laptop Windows:<br />
                 <code id="watcherCmdHint">python watcher.py --server ... --token ...</code>
               </div>
@@ -390,7 +395,7 @@
         <div class="info-box" style="margin-bottom:18px;">
           <strong>📂 Đường dẫn thư mục Hot Folder đang được theo dõi tự động (Watchdog):</strong><br />
           <code id="hotFolderPathText">Đang tải...</code><br />
-          <span style="font-size:12.5px; color:#bae6fd;">
+          <span class="info-box-sub">
             Khi cắm máy ảnh thật (digiCamControl, EOS Utility, Lightroom Tether...), chỉ cần cài đặt lưu ảnh vào thư mục này (hoặc tạo thư mục con cho từng lượt chụp). Trang Khách Hàng sẽ tự động hiện ảnh ngay lập tức!
           </span>
         </div>
@@ -412,7 +417,7 @@
         <div class="info-box" style="margin-bottom:18px;">
           <strong>🌐 Địa chỉ tự động phát hiện cho mã QR:</strong>
           <code id="lanAutoUrl">http://...</code><br />
-          <span style="font-size:12.5px; color:#bae6fd;">
+          <span class="info-box-sub">
             Khi chạy online (Render), hệ thống tự nhận diện link HTTPS công khai. Khi chạy máy Windows tại chỗ, hệ thống tự dùng IP mạng LAN để điện thoại cùng Wi-Fi quét QR tải ảnh trực tiếp.
           </span>
         </div>

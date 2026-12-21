@@ -3,63 +3,88 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tải Ảnh &amp; Boomerang Photobooth</title>
+  <title>Tải Ảnh &amp; Boomerang — Photobooth Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
   <style>
-    * { box-sizing: border-box; }
-    body {
+    :root {
+      --bg: #FAF9F6;
+      --surface: #FFFFFF;
+      --subtle: #F4F2EC;
+      --border: #EAE7E1;
+      --border-strong: #D5D0C6;
+      --text: #222222;
+      --muted: #7A7670;
+      --ink: #1A1A1A;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
       margin: 0;
-      padding: 20px 16px 40px;
-      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: linear-gradient(160deg, #0b0f19 0%, #1a1033 100%);
-      color: #f8fafc;
+      padding: 0;
+      overflow-x: hidden;
+      font-family: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
       min-height: 100vh;
+    }
+    body {
+      padding: 20px 14px 48px;
       display: flex;
       justify-content: center;
     }
     .card {
       width: 100%;
-      max-width: 480px;
-      background: rgba(18, 24, 41, 0.94);
-      border: 1px solid rgba(255,255,255,0.12);
-      border-radius: 24px;
-      padding: 22px;
+      max-width: 460px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px 20px;
       text-align: center;
-      box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+      box-shadow: 0 6px 24px rgba(34, 34, 34, 0.05);
       align-self: flex-start;
     }
     h1 {
       margin: 0 0 6px;
-      font-size: 22px;
-      font-weight: 800;
+      font-family: "Playfair Display", Georgia, serif;
+      font-size: 24px;
+      font-weight: 700;
+      color: var(--text);
     }
     .sub {
-      font-size: 13.5px;
-      color: #94a3b8;
-      margin-bottom: 16px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 18px;
     }
     .media-tabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 14px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 9999px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      margin-bottom: 16px;
     }
     .media-tab {
-      flex: 1;
-      padding: 10px;
-      border-radius: 12px;
-      border: 1.5px solid rgba(255,255,255,0.15);
-      background: rgba(255,255,255,0.05);
-      color: #cbd5e1;
+      min-height: 44px;
+      padding: 8px 12px;
+      border-radius: 9999px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
       font-weight: 700;
-      font-size: 14px;
+      font-size: 13.5px;
       cursor: pointer;
     }
     .media-tab.active {
-      background: linear-gradient(135deg, #ec4899, #8b5cf6);
-      border-color: transparent;
-      color: #fff;
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(34, 34, 34, 0.06);
     }
     .photo-wrap {
-      background: #090d16;
+      background: var(--bg);
+      border: 1px solid var(--border);
       padding: 12px;
       border-radius: 16px;
       margin-bottom: 16px;
@@ -67,51 +92,60 @@
     .photo-wrap img {
       width: 100%;
       height: auto;
-      border-radius: 10px;
+      border-radius: 8px;
       display: block;
     }
     .btn-download {
-      display: block;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       width: 100%;
-      padding: 15px 20px;
-      border-radius: 14px;
-      background: linear-gradient(135deg, #ec4899, #8b5cf6);
-      color: #fff;
-      font-size: 16px;
-      font-weight: 800;
+      min-height: 50px;
+      padding: 14px 20px;
+      border-radius: 9999px;
+      background: var(--ink);
+      color: #FFFFFF;
+      font-size: 15px;
+      font-weight: 700;
       text-decoration: none;
-      box-shadow: 0 10px 28px rgba(236, 72, 153, 0.35);
       margin-bottom: 10px;
     }
     .btn-gif {
-      display: block;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       width: 100%;
-      padding: 14px 20px;
-      border-radius: 14px;
-      background: rgba(56, 189, 248, 0.16);
-      border: 1.5px solid rgba(56, 189, 248, 0.45);
-      color: #e0f2fe;
-      font-size: 15.5px;
-      font-weight: 800;
+      min-height: 48px;
+      padding: 12px 20px;
+      border-radius: 9999px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 14.5px;
+      font-weight: 700;
       text-decoration: none;
     }
     .tip {
-      margin-top: 14px;
+      margin-top: 16px;
       font-size: 12.5px;
-      color: #cbd5e1;
-      line-height: 1.5;
+      color: var(--muted);
+      line-height: 1.55;
     }
     .err {
       padding: 24px;
-      color: #fca5a5;
-      font-weight: 700;
+      color: #991B1B;
+      background: #FEF2F2;
+      border: 1px solid #FECACA;
+      border-radius: 12px;
+      font-weight: 600;
+      font-size: 14px;
     }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="card" id="card">
-    <h1>📸 Bộ Ảnh Photobooth Của Bạn</h1>
+    <h1>Photobooth Studio</h1>
     <div class="sub" id="meta">Đang tải ảnh chất lượng cao...</div>
     <div id="content"></div>
   </div>
@@ -149,12 +183,12 @@
           tabPhoto = document.createElement("button");
           tabPhoto.className = "media-tab active";
           tabPhoto.type = "button";
-          tabPhoto.textContent = "🖼️ Ảnh 300 DPI";
+          tabPhoto.textContent = "Ảnh 300 DPI";
 
           tabGif = document.createElement("button");
           tabGif.className = "media-tab";
           tabGif.type = "button";
-          tabGif.textContent = "🎞️ Boomerang GIF";
+          tabGif.textContent = "Boomerang GIF";
 
           tabs.append(tabPhoto, tabGif);
           content.appendChild(tabs);
@@ -181,7 +215,7 @@
         dlLink.className = "btn-download";
         dlLink.href = dlUrl;
         dlLink.setAttribute("download", "");
-        dlLink.textContent = "⬇️ TẢI ẢNH NÉT CAO (300 DPI)";
+        dlLink.textContent = "⬇️ Tải ảnh nét cao (300 DPI)";
         content.appendChild(dlLink);
 
         if (gifDlUrl) {
@@ -189,13 +223,13 @@
           gifLink.className = "btn-gif";
           gifLink.href = gifDlUrl;
           gifLink.setAttribute("download", "");
-          gifLink.textContent = "🎞️ TẢI VIDEO BOOMERANG (GIF)";
+          gifLink.textContent = "🎞️ Tải Boomerang GIF";
           content.appendChild(gifLink);
         }
 
         const tip = document.createElement("div");
         tip.className = "tip";
-        tip.textContent = '💡 Trên iPhone/Safari: bạn cũng có thể nhấn giữ trực tiếp vào ảnh/GIF rồi chọn "Lưu vào Ảnh" để đăng Story / TikTok!';
+        tip.textContent = 'Mẹo trên iPhone/Safari: bạn cũng có thể nhấn giữ trực tiếp vào ảnh/GIF rồi chọn "Lưu vào Ảnh".';
         content.appendChild(tip);
 
         if (tabPhoto && tabGif && imgPhoto && imgGif) {
