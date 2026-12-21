@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261221e" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261221f" />
 </head>
 <body>
 
@@ -110,6 +110,29 @@
     </header>
 
     <main class="container">
+      <!-- 5-STEP MALL PHOTOBOOTH PROGRESS BAR -->
+      <nav class="booth-stepper" id="boothStepper" aria-label="Tiến trình chụp Photobooth">
+        <div class="stepper-track">
+          <div class="stepper-item active" data-step="1"><span class="stepper-num">1</span><span class="stepper-label">Chọn gói</span></div>
+          <div class="stepper-item" data-step="2"><span class="stepper-num">2</span><span class="stepper-label">Thanh toán</span></div>
+          <div class="stepper-item" data-step="3"><span class="stepper-num">3</span><span class="stepper-label">Chụp ảnh</span></div>
+          <div class="stepper-item" data-step="4"><span class="stepper-num">4</span><span class="stepper-label">Chọn khung</span></div>
+          <div class="stepper-item" data-step="5"><span class="stepper-num">5</span><span class="stepper-label">Nhận QR</span></div>
+        </div>
+        <span class="pill" id="boothSessionBadge">Phiên chụp mới</span>
+      </nav>
+
+      <!-- CAPTURE LOCKED BANNER (STEP 4 — NO BACK TO SHOOT) -->
+      <div class="capture-locked-banner hidden" id="captureLockedBanner">
+        <div>
+          <strong>🔒 Đã kết thúc phiên chụp — Chuyển sang chọn khung &amp; Filter</strong>
+          <div style="font-size:13px; color:var(--text-muted); margin-top:2px;">
+            Camera đã tắt. Hãy chọn mẫu khung, bộ lọc màu Hàn Quốc và bấm <strong>Ghép ảnh &amp; Tạo mã QR</strong>!
+          </div>
+        </div>
+        <span class="pill frame-timer-pill" id="frameSelectTimerPill">⏱️ Nhắc chọn khung: 01:30</span>
+      </div>
+
       <!-- STEP 0: SHOOT PACKAGE PICKER (6 DEFAULT PACKAGES) -->
       <section class="section-card" id="stepPackages" style="margin-bottom:20px;">
         <div class="section-header">
@@ -163,6 +186,10 @@
               <video id="cameraVideo" class="mirrored" autoplay playsinline muted></video>
               <div class="camera-filter-badge" id="camFilterBadge">✨ Gốc</div>
               <div class="camera-countdown hidden" id="cameraCountdown">3</div>
+              <div class="shot-review-overlay hidden" id="shotReviewOverlay">
+                <img id="shotReviewImg" src="" alt="Xem lại ảnh vừa chụp" />
+                <div class="shot-review-badge" id="shotReviewBadge">✨ Xem lại ảnh vừa chụp...</div>
+              </div>
               <div class="camera-flash" id="cameraFlash"></div>
               <div class="camera-placeholder" id="cameraPlaceholder">
                 <div style="font-size:48px;">🎥</div>
@@ -179,9 +206,12 @@
               <div class="control-block">
                 <span class="control-label">⚙️ Tùy chọn Camera</span>
                 <div class="chip-row">
-                  <button class="chip-btn active" id="btnToggleMirror" type="button">🪞 Lật gương: BẬT</button>
+                  <button class="chip-btn active" id="btnToggleMirror" type="button">🪞 Lật gương Live: BẬT</button>
                   <button class="chip-btn" id="btnSwitchCam" type="button">🔄 Đổi Camera</button>
                   <button class="chip-btn hidden" id="btnStopCamera" type="button">⏹ Tắt Cam</button>
+                </div>
+                <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">
+                  Live View lật gương dễ tạo dáng • Ảnh xuất 300 DPI tự giữ đúng chiều thật (không ngược chữ).
                 </div>
               </div>
 
@@ -196,19 +226,24 @@
               </div>
 
               <div class="control-block">
-                <span class="control-label">🎨 Filter màu trực tiếp (Live View)</span>
+                <span class="control-label">🎨 Filter màu Hàn Quốc (Live View)</span>
                 <div class="chip-row" id="liveFilterRow">
                   <button class="chip-btn active" data-cam-filter="original" type="button">✨ Gốc</button>
-                  <button class="chip-btn" data-cam-filter="korean_rosy" type="button">🌸 Sáng hồng HQ</button>
-                  <button class="chip-btn" data-cam-filter="warm_vintage" type="button">🎞️ Vintage ấm</button>
-                  <button class="chip-btn" data-cam-filter="bw_classic" type="button">🖤 Đen trắng</button>
-                  <button class="chip-btn" data-cam-filter="clean_fresh" type="button">💎 Trong trẻo</button>
+                  <button class="chip-btn" data-cam-filter="bw_korean" type="button">🖤 B&amp;W Hàn Quốc</button>
+                  <button class="chip-btn" data-cam-filter="peach_soft" type="button">🍑 Peach Soft</button>
+                  <button class="chip-btn" data-cam-filter="vintage_film" type="button">🎞️ Vintage Film</button>
+                  <button class="chip-btn" data-cam-filter="cool_tone" type="button">❄️ Cool Tone</button>
                 </div>
               </div>
 
-              <button class="shutter-btn" id="btnCapture" type="button" disabled>
-                📸 CHỤP ẢNH
-              </button>
+              <div class="shutter-action-group">
+                <button class="shutter-btn" id="btnCapture" type="button" disabled>
+                  📸 CHỤP 1 TẤM
+                </button>
+                <button class="btn btn-accent" id="btnAutoShoot" type="button" disabled style="width:100%; min-height:46px;">
+                  🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)
+                </button>
+              </div>
             </div>
           </div>
           <canvas id="captureCanvas" class="hidden"></canvas>
@@ -249,10 +284,10 @@
         <!-- Ready CTA Banner when enough photos are in the tray -->
         <div class="ready-banner hidden" id="readyToFrameBanner">
           <div>
-            <strong style="font-size:15px;" id="readyBannerTitle">🎉 Đã đủ 4 ảnh đẹp rồi!</strong>
-            <div class="ready-banner-sub">Bấm nút bên cạnh để chọn khung, thêm chữ &amp; sticker và xuất mã QR ngay.</div>
+            <strong style="font-size:15px;" id="readyBannerTitle">🎉 Đã đủ ảnh đẹp rồi!</strong>
+            <div class="ready-banner-sub">Nhấn Chọn khung sẽ kết thúc phiên chụp, tắt Camera và khóa nhận thêm ảnh.</div>
           </div>
-          <button class="btn btn-primary" id="btnGoToFrame" type="button">✨ Chuyển sang chọn khung →</button>
+          <button class="btn btn-primary" id="btnGoToFrame" type="button">✨ Chọn khung (Kết thúc chụp) →</button>
         </div>
       </section>
 
@@ -331,10 +366,10 @@
             </div>
             <div class="filter-row" id="previewFilterRow">
               <button class="filter-btn active" data-filter="original" type="button">✨ Gốc</button>
-              <button class="filter-btn" data-filter="korean_rosy" type="button">🌸 Sáng hồng HQ</button>
-              <button class="filter-btn" data-filter="warm_vintage" type="button">🎞️ Vintage ấm</button>
-              <button class="filter-btn" data-filter="bw_classic" type="button">🖤 Đen trắng</button>
-              <button class="filter-btn" data-filter="clean_fresh" type="button">💎 Trong trẻo</button>
+              <button class="filter-btn" data-filter="bw_korean" type="button">🖤 B&amp;W Hàn Quốc</button>
+              <button class="filter-btn" data-filter="peach_soft" type="button">🍑 Peach Soft</button>
+              <button class="filter-btn" data-filter="vintage_film" type="button">🎞️ Vintage Film</button>
+              <button class="filter-btn" data-filter="cool_tone" type="button">❄️ Cool Tone</button>
             </div>
           </section>
 
@@ -385,7 +420,7 @@
           <!-- Sticky Primary CTA Bar (Desktop sticky in right column / Mobile pinned to bottom) -->
           <div class="sticky-cta-bar">
             <button class="btn btn-primary btn-xl" id="btnExport" type="button" disabled>
-              ✨ XUẤT ẢNH &amp; TẠO MÃ QR
+              ✨ GHÉP ẢNH &amp; TẠO MÃ QR
             </button>
           </div>
         </div>
@@ -412,10 +447,11 @@
           </div>
         </div>
         <div class="qr-panel">
-          <span class="pill ready" id="exportSizePill">✓ 1200×1800px (300 DPI) + Boomerang Story</span>
-          <h3 style="margin:4px 0 0; font-size:19px;">Quét mã QR để tải ảnh &amp; GIF về điện thoại</h3>
+          <span class="pill ready" id="exportSizePill">✓ 1200×1800px (300 DPI) + Video quá trình chụp</span>
+          <span class="pill expiry-pill" id="exportExpiryBadge">⏳ Link có hiệu lực 24 giờ</span>
+          <h3 style="margin:4px 0 0; font-size:19px;">Quét mã QR để tải ảnh, video &amp; yêu cầu in ảnh</h3>
           <p style="margin:0; font-size:13px; color:var(--text-muted);">
-            Mở camera điện thoại quét mã bên dưới — đã tự động lưu vào <strong>Album của tôi</strong>!
+            Mở camera điện thoại quét mã bên dưới để tải file nét cao hoặc gửi <strong>Yêu cầu in ảnh</strong> về quầy!
           </p>
           <div class="qr-box">
             <img id="exportQrImg" src="" alt="Mã QR tải ảnh" />
@@ -497,6 +533,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261221d"></script>
+  <script src="/static/js/client.js?v=20261221f"></script>
 </body>
 </html>

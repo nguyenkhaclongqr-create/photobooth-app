@@ -7,6 +7,7 @@ import secrets
 import shutil
 import time
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from io import BytesIO
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
+import httpx
 from authlib.integrations.starlette_client import OAuth
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,29 +41,44 @@ from services.compositor import (
     compose_photobooth_image,
     compose_strip_double_sheet,
     generate_qr_data_uri,
+    render_paired_strip_png_bytes,
+    render_sheet_4x6_png_bytes,
 )
 from services.database import (
     FRAME_CATEGORIES,
     IS_SQLITE,
     authenticate_admin_user,
     authenticate_local_user,
+    complete_booth_session,
+    confirm_booth_session_payment,
+    count_pending_print_jobs,
+    create_booth_session,
     create_db_frame,
     create_payment_order,
+    create_print_job,
     create_tether_session,
     delete_db_export,
     delete_db_frame,
+    finish_booth_session_capture,
     get_active_tether_frame_id,
     get_active_tether_session_id,
+    get_booth_session,
+    get_booth_session_by_folder,
+    get_booth_session_by_order_code,
     get_camera_tether_mode,
     get_db_export,
     get_db_frame,
     get_db_package,
     get_env_watcher_api_key,
     get_free_watermark_enabled,
+    get_latest_print_job_for_session,
     get_online_mode,
     get_or_create_tether_token,
     get_order_by_code,
+    get_pending_print_job_for_session,
     get_pricing_enabled,
+    get_print_job,
+    get_print_jobs_by_ids,
     get_tether_photo_limit,
     get_tether_session,
     has_paid_order,
@@ -69,13 +86,17 @@ from services.database import (
     infer_frame_format_type,
     init_db,
     is_admin_env_configured,
+    list_booth_sessions,
     list_db_frames,
     list_db_packages,
     list_db_user_exports,
+    list_print_jobs,
     list_tether_sessions,
     list_user_unlocked_frame_ids,
     list_user_unlocked_package_ids,
+    mark_booth_session_capturing,
     mark_order_paid,
+    mark_print_jobs_status,
     register_local_user,
     rotate_tether_token,
     save_db_export,
@@ -89,6 +110,7 @@ from services.database import (
     set_tether_photo_limit,
     set_tether_session_composed,
     set_tether_session_video,
+    update_booth_session_package,
     update_db_frame,
     update_db_package,
     update_tether_session_frame,
@@ -1016,6 +1038,7 @@ async def api_tether_watcher_status(
 async def api_tether_upload_photo(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
+    session_token: Optional[str] = Form(None),
     caller: Dict[str, Any] = Depends(require_tether_or_admin),
 ):
     """Receive DSLR JPG/JPEG shot automatically from Windows watcher.py into active_session_id."""
@@ -1026,8 +1049,12 @@ async def api_tether_upload_photo(
         raise HTTPException(status_code=409, detail="Chế độ chụp máy ảnh (Tether Mode) đang TẮT trên /admin.")
 
     target_sid = (session_id or get_active_tether_session_id() or "").strip()
-    meta = get_tether_session(target_sid)
-    if not meta:
+    bs = _assert_booth_session_capture_open(session_token=session_token, folder_id=target_sid)
+    if bs and not target_sid:
+        target_sid = bs["photo_folder_id"]
+
+    meta = get_tether_session(target_sid) if target_sid else None
+    if not meta and not bs:
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt chụp máy ảnh (active_session_id) hợp lệ.")
 
     raw = await _read_upload_limited(file, MAX_TETHER_PHOTO_BYTES)
@@ -1058,11 +1085,13 @@ async def api_tether_upload_photo(
         raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh DSLR: {exc}")
 
     total_now = len(_get_tether_session_photos(target_sid))
+    if bs:
+        mark_booth_session_capturing(bs["session_token"], target_sid)
 
     # Auto-compose framed photobooth print once enough DSLR shots arrive for the selected tether frame
-    composed_url = _resolve_tether_composed_url(meta)
-    chosen_fid = meta.get("frame_id") or get_active_tether_frame_id()
-    if chosen_fid:
+    composed_url = _resolve_tether_composed_url(meta) if meta else None
+    chosen_fid = (meta.get("frame_id") if meta else "") or get_active_tether_frame_id()
+    if meta and chosen_fid:
         fr = get_db_frame(chosen_fid)
         needed = len(fr.get("slots", [])) if fr else 0
         if fr and needed > 0 and total_now >= needed and not composed_url:
@@ -1103,7 +1132,7 @@ async def api_tether_upload_photo(
         "session_id": target_sid,
         "filename": fname,
         "current_photo_count": total_now,
-        "photo_limit": meta["photo_limit"],
+        "photo_limit": (meta["photo_limit"] if meta else get_tether_photo_limit()),
         "composed_url": composed_url,
     }
 
@@ -1294,9 +1323,47 @@ def _can_read_session(
 
 
 def _can_mutate_session(session_id: str, user: Dict[str, Any]) -> bool:
-    """Only the exact owner of a private session may append to or delete photos from it."""
+    """Only the exact owner of a private session (or an active Admin-created BoothSession) may mutate it."""
     owner_id = get_session_owner(session_id)
-    return bool(owner_id and owner_id == str(user.get("id", "")))
+    if owner_id and owner_id == str(user.get("id", "")):
+        return True
+    bs = get_booth_session_by_folder(session_id)
+    if bs and (not bs.get("user_id") or bs.get("user_id") == str(user.get("id", ""))):
+        return True
+    return False
+
+
+def _can_access_booth_session(
+    bs: Dict[str, Any],
+    user: Optional[Dict[str, Any]],
+    admin: Optional[Dict[str, Any]],
+) -> bool:
+    if admin:
+        return True
+    if not user:
+        return False
+    owner_uid = (bs.get("user_id") or "").strip()
+    if not owner_uid:
+        return True
+    return owner_uid == str(user.get("id", ""))
+
+
+def _assert_booth_session_capture_open(
+    session_token: Optional[str] = None,
+    folder_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Hard-lock photo intake once a BoothSession enters `capture_ended` or `completed` (409 Conflict)."""
+    bs = None
+    if session_token:
+        bs = get_booth_session(session_token)
+    if not bs and folder_id:
+        bs = get_booth_session_by_folder(folder_id)
+    if bs and bs.get("status") in ("capture_ended", "completed"):
+        raise HTTPException(
+            status_code=409,
+            detail="Phiên chụp đã kết thúc (đang chọn khung hoặc đã hoàn tất), không thể nhận thêm ảnh mới.",
+        )
+    return bs
 
 
 async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
@@ -1399,6 +1466,7 @@ async def api_user_sessions(user: Dict[str, Any] = Depends(require_google_user))
 async def api_upload_photos(
     files: List[UploadFile] = File(...),
     session_id: Optional[str] = Form(None),
+    session_token: Optional[str] = Form(None),
     user: Dict[str, Any] = Depends(require_google_user),
 ):
     """Upload multiple JPG/PNG/WEBP photos from phone or computer (requires login & ownership)."""
@@ -1407,10 +1475,19 @@ async def api_upload_photos(
     if len(files) > 20:
         raise HTTPException(status_code=400, detail="Tối đa 20 ảnh mỗi lượt tải lên")
 
-    if session_id and not _can_mutate_session(session_id, user):
+    bs = _assert_booth_session_capture_open(session_token=session_token, folder_id=session_id)
+    effective_sid = session_id or (bs["photo_folder_id"] if bs else None)
+
+    if effective_sid and not _can_mutate_session(effective_sid, user):
         raise HTTPException(status_code=403, detail="Bạn không có quyền thêm ảnh vào phiên chụp này.")
 
-    session_dir = _make_safe_session_dir("Upload", session_id)
+    if bs and effective_sid == bs["photo_folder_id"]:
+        session_dir = (HOT_FOLDER_DIR / Path(effective_sid).name).resolve()
+        if session_dir.parent != HOT_FOLDER_DIR.resolve():
+            raise HTTPException(status_code=400, detail="Tên phiên không hợp lệ")
+        session_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        session_dir = _make_safe_session_dir("Upload", effective_sid)
     register_session_owner(session_dir.name, user["id"])
     saved_items: List[Dict[str, str]] = []
 
@@ -1445,6 +1522,8 @@ async def api_upload_photos(
             remove_session_owner(session_dir.name)
         raise HTTPException(status_code=400, detail="Không có file ảnh hợp lệ nào (hãy chọn JPG, PNG hoặc WEBP tối đa 15MB)")
 
+    if bs:
+        mark_booth_session_capturing(bs["session_token"], session_dir.name)
     _broadcast_event("sessions_updated", {"session_id": session_dir.name})
     return {
         "ok": True,
@@ -1459,17 +1538,27 @@ async def api_upload_photos(
 async def api_camera_capture(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
+    session_token: Optional[str] = Form(None),
     user: Dict[str, Any] = Depends(require_google_user),
 ):
     """Save a single live webcam/selfie capture into the student's own active camera session."""
-    if session_id and not _can_mutate_session(session_id, user):
+    bs = _assert_booth_session_capture_open(session_token=session_token, folder_id=session_id)
+    effective_sid = session_id or (bs["photo_folder_id"] if bs else None)
+
+    if effective_sid and not _can_mutate_session(effective_sid, user):
         raise HTTPException(status_code=403, detail="Bạn không có quyền thêm ảnh vào phiên chụp này.")
 
     raw = await _read_upload_limited(file, MAX_USER_PHOTO_BYTES)
     if not raw:
         raise HTTPException(status_code=400, detail="Ảnh chụp không hợp lệ")
 
-    session_dir = _make_safe_session_dir("Camera", session_id)
+    if bs and effective_sid == bs["photo_folder_id"]:
+        session_dir = (HOT_FOLDER_DIR / Path(effective_sid).name).resolve()
+        if session_dir.parent != HOT_FOLDER_DIR.resolve():
+            raise HTTPException(status_code=400, detail="Tên phiên không hợp lệ")
+        session_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        session_dir = _make_safe_session_dir("Camera", effective_sid)
     register_session_owner(session_dir.name, user["id"])
     try:
         with Image.open(BytesIO(raw)) as img:
@@ -1491,6 +1580,8 @@ async def api_camera_capture(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh chụp: {exc}")
 
+    if bs:
+        mark_booth_session_capturing(bs["session_token"], session_dir.name)
     _broadcast_event("sessions_updated", {"session_id": session_dir.name})
     return {
         "ok": True,
@@ -2034,6 +2125,11 @@ async def api_payment_webhook(request: Request):
     if not updated:
         raise HTTPException(status_code=400, detail="Không thể xác nhận thanh toán cho đơn hàng.")
 
+    linked_bs = get_booth_session_by_order_code(updated["order_code"])
+    if linked_bs:
+        confirm_booth_session_payment(linked_bs["session_token"], updated["order_code"])
+        _broadcast_event("booth_sessions_updated", {"session_token": linked_bs["session_token"]})
+
     _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
     return {"ok": True, "matched": True, "order_code": updated["order_code"], "status": updated["status"]}
 
@@ -2361,11 +2457,769 @@ async def api_delete_album_item(
     return {"ok": True}
 
 
-# ---------- Public QR Download Landing Data (/d/{export_id}) ----------
+# ---------- Mall Photobooth Session State Machine (`/api/sessions/...`) ----------
+
+class SelectSessionPackagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    package_id: str
+
+
+class CompleteSessionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    frame_id: str
+    photos: List[str]
+    filter: str = "original"
+    footer_text: str = ""
+    footer_color: str = "auto"
+    stickers: List[StickerItem] = []
+    slot_crops: List[SlotCropItem] = []
+    session_id: Optional[str] = None
+    order_code: Optional[str] = None
+
+
+class RequestPrintPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    copies: int = 1
+
+
+class PrintQueueIdsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    job_ids: List[str] = []
+
+
+def _list_folder_photos_for_booth(folder_id: str) -> List[Dict[str, str]]:
+    if not folder_id:
+        return []
+    safe_id = Path(folder_id).name
+    if safe_id != folder_id or safe_id.startswith("."):
+        return []
+    folder = (HOT_FOLDER_DIR / safe_id).resolve()
+    if folder.parent != HOT_FOLDER_DIR.resolve() or not folder.exists() or not folder.is_dir():
+        return []
+    imgs = sorted(
+        [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}],
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    return [
+        {
+            "filename": p.name,
+            "url": f"/api/photo/{quote(safe_id)}/{quote(p.name)}",
+            "thumb_url": f"/api/thumb/{quote(safe_id)}/{quote(p.name)}",
+        }
+        for p in imgs
+    ]
+
+
+def _enrich_booth_session(bs: Dict[str, Any], base_url: str) -> Dict[str, Any]:
+    pkg = get_db_package(bs["package_id"]) if bs.get("package_id") else None
+    photos = _list_folder_photos_for_booth(bs.get("photo_folder_id") or "")
+    pj = get_latest_print_job_for_session(bs["session_token"])
+    pricing_on = get_pricing_enabled()
+    pkg_price = int(pkg.get("price") or 0) if pkg else 0
+    return {
+        **bs,
+        "package_name": pkg["name"] if pkg else "",
+        "package_price": pkg_price,
+        "package_effective_price": pkg_price if pricing_on else 0,
+        "package_shot_count": int(pkg.get("shot_count") or 0) if pkg else 0,
+        "photo_count": len(photos),
+        "print_job": pj,
+        "kiosk_url": f"{base_url}/?booth={bs['session_token']}",
+        "download_url": f"{base_url}/d/{bs['session_token']}" if bs.get("status") == "completed" else "",
+    }
+
+
+@app.post("/api/admin/sessions/create")
+async def api_admin_create_booth_session(
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin creates a fresh Mall Photobooth session -> returns session_token & kiosk link."""
+    bs = create_booth_session(user_id=None)
+    folder = (HOT_FOLDER_DIR / bs["photo_folder_id"]).resolve()
+    if folder.parent == HOT_FOLDER_DIR.resolve():
+        folder.mkdir(parents=True, exist_ok=True)
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    enriched = _enrich_booth_session(bs, base_url)
+    _broadcast_event("booth_sessions_updated", {"session_token": bs["session_token"]})
+    return {
+        "ok": True,
+        "session": enriched,
+        "session_token": bs["session_token"],
+        "kiosk_url": enriched["kiosk_url"],
+    }
+
+
+@app.get("/api/admin/sessions")
+async def api_admin_list_booth_sessions(
+    request: Request,
+    limit: int = 30,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    rows = list_booth_sessions(limit=max(1, min(100, limit)))
+    return {
+        "ok": True,
+        "sessions": [_enrich_booth_session(r, base_url) for r in rows],
+    }
+
+
+@app.post("/api/sessions/start")
+async def api_student_start_booth_session(
+    request: Request,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    """Student self-starts a tracked Mall Photobooth session upon entering `/`."""
+    bs = create_booth_session(user_id=user["id"])
+    folder = (HOT_FOLDER_DIR / bs["photo_folder_id"]).resolve()
+    if folder.parent == HOT_FOLDER_DIR.resolve():
+        folder.mkdir(parents=True, exist_ok=True)
+    register_session_owner(bs["photo_folder_id"], user["id"])
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    _broadcast_event("booth_sessions_updated", {"session_token": bs["session_token"]})
+    return {"ok": True, "session": _enrich_booth_session(bs, base_url)}
+
+
+@app.get("/api/sessions/{token}")
+async def api_get_booth_session_detail(token: str, request: Request):
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để truy cập phiên chụp.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+    if not _can_access_booth_session(bs, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập phiên chụp này.")
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    pkg = get_db_package(bs["package_id"]) if bs.get("package_id") else None
+    photos = _list_folder_photos_for_booth(bs.get("photo_folder_id") or "")
+    pricing_on = get_pricing_enabled()
+    return {
+        "ok": True,
+        "session": _enrich_booth_session(bs, base_url),
+        "package": _decorate_packages([pkg], pricing_on)[0] if pkg else None,
+        "photos": photos,
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.post("/api/sessions/{token}/select-package")
+async def api_select_booth_session_package(
+    token: str,
+    payload: SelectSessionPackagePayload,
+    request: Request,
+):
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để chọn gói chụp.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+    if not _can_access_booth_session(bs, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền thao tác trên phiên chụp này.")
+    if bs["status"] in ("capture_ended", "completed"):
+        raise HTTPException(status_code=409, detail="Phiên chụp đã kết thúc, không thể đổi gói chụp.")
+
+    pkg = get_db_package(payload.package_id)
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp đã chọn.")
+
+    pricing_on = get_pricing_enabled()
+    orig_price = max(0, int(pkg.get("price") or 0))
+    effective_price = orig_price if pricing_on else 0
+    actor_uid = str((user or admin)["id"])
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+
+    if effective_price <= 0:
+        updated = update_booth_session_package(
+            session_token=token,
+            package_id=pkg["id"],
+            auto_paid=True,
+            user_id=user["id"] if user else None,
+        )
+        _broadcast_event("booth_sessions_updated", {"session_token": token})
+        return {
+            "ok": True,
+            "free": True,
+            "unlocked": True,
+            "session": _enrich_booth_session(updated, base_url),
+            "package": _decorate_packages([pkg], pricing_on)[0],
+        }
+
+    # Check if already paid for this session & package
+    already_paid = (
+        bs["status"] in ("paid", "capturing")
+        and bs.get("package_id") == pkg["id"]
+    ) or bool(has_paid_package_order(actor_uid, pkg["id"], bs["photo_folder_id"]))
+    if already_paid:
+        updated = update_booth_session_package(
+            session_token=token,
+            package_id=pkg["id"],
+            auto_paid=True,
+            user_id=user["id"] if user else None,
+        )
+        _broadcast_event("booth_sessions_updated", {"session_token": token})
+        return {
+            "ok": True,
+            "free": False,
+            "unlocked": True,
+            "already_paid": True,
+            "session": _enrich_booth_session(updated, base_url),
+            "package": _decorate_packages([pkg], pricing_on)[0],
+        }
+
+    order = create_payment_order(
+        user_id=actor_uid,
+        frame_id=f"pkg:{pkg['id']}",
+        package_id=pkg["id"],
+        session_id=bs["photo_folder_id"],
+        amount=effective_price,
+    )
+    updated = update_booth_session_package(
+        session_token=token,
+        package_id=pkg["id"],
+        order_code=order["order_code"],
+        auto_paid=False,
+        user_id=user["id"] if user else None,
+    )
+    qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
+    _broadcast_event("booth_sessions_updated", {"session_token": token})
+    return {
+        "ok": True,
+        "free": False,
+        "unlocked": False,
+        "session": _enrich_booth_session(updated, base_url),
+        "package": _decorate_packages([pkg], pricing_on)[0],
+        "order": order,
+        "payment": qr_info,
+    }
+
+
+@app.post("/api/sessions/{token}/confirm-payment")
+async def api_confirm_booth_session_payment(token: str, request: Request):
+    """Unlock session to `paid`: Admin cash confirmation OR verified paid order / Free Mode."""
+    admin = _get_session_admin(request)
+    user = _get_session_user(request)
+    if not admin and not user:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+
+    if admin:
+        if bs.get("order_code"):
+            ord_row = get_order_by_code(bs["order_code"])
+            if ord_row and ord_row.get("status") != "paid":
+                mark_order_paid(
+                    order_code=ord_row["order_code"],
+                    received_amount=int(ord_row["amount"] or 0),
+                    provider="admin_cash",
+                    provider_tx_id=f"cash_{uuid.uuid4().hex[:8]}",
+                )
+        updated = confirm_booth_session_payment(token, bs.get("order_code") or "")
+    else:
+        if not _can_access_booth_session(bs, user, None):
+            raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập phiên chụp này.")
+        pricing_on = get_pricing_enabled()
+        ord_row = get_order_by_code(bs["order_code"]) if bs.get("order_code") else None
+        if pricing_on and not (bs["status"] in ("paid", "capturing") or (ord_row and ord_row["status"] == "paid")):
+            raise HTTPException(status_code=402, detail="Chưa ghi nhận thanh toán cho phiên chụp này.")
+        updated = confirm_booth_session_payment(token, bs.get("order_code") or "")
+
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    _broadcast_event("booth_sessions_updated", {"session_token": token})
+    if updated and updated.get("order_code"):
+        _broadcast_event("order_paid", {"order_code": updated["order_code"], "session_token": token})
+    return {"ok": True, "session": _enrich_booth_session(updated, base_url)}
+
+
+@app.post("/api/sessions/{token}/finish-capture")
+async def api_finish_booth_session_capture(token: str, request: Request):
+    """Student clicks 'Chọn khung' -> locks capture (`capture_ended`), rejects further photo intake with 409."""
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+    if not _can_access_booth_session(bs, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền thao tác trên phiên chụp này.")
+
+    updated = finish_booth_session_capture(token)
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    _broadcast_event("booth_sessions_updated", {"session_token": token})
+    return {"ok": True, "session": _enrich_booth_session(updated, base_url)}
+
+
+@app.post("/api/sessions/{token}/complete")
+async def api_complete_booth_session(
+    token: str,
+    payload: CompleteSessionPayload,
+    request: Request,
+):
+    """Compose 300 DPI framed photo (strict ImageOps.fit cover crop + Korean filter) + process video + 24h QR."""
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+    if not _can_access_booth_session(bs, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền thao tác trên phiên chụp này.")
+
+    frame = get_db_frame(payload.frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn.")
+
+    pricing_on = get_pricing_enabled()
+    watermark_on = get_free_watermark_enabled()
+    orig_frame_price = max(0, int(frame.get("price") or 0))
+    effective_frame_price = orig_frame_price if pricing_on else 0
+    actor = user or admin
+    actor_uid = str(actor["id"])
+    source_folder = (payload.session_id or bs["photo_folder_id"] or "").strip()
+
+    if not _can_read_session(source_folder, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ thư mục chụp này.")
+
+    # Payment check: if session already paid (package paid before shoot) OR Free Mode OR frame free -> unlocked
+    session_already_paid = bs["status"] in ("paid", "capturing", "capture_ended", "completed") and (
+        bool(bs.get("paid_at")) or not pricing_on
+    )
+    if pricing_on and not session_already_paid and effective_frame_price > 0:
+        paid = has_paid_order(actor_uid, frame["id"], source_folder, payload.order_code)
+        if not paid:
+            raise HTTPException(
+                status_code=402,
+                detail="Phiên chụp hoặc khung trả phí này chưa được thanh toán.",
+            )
+
+    add_watermark = bool(watermark_on and not session_already_paid and effective_frame_price == 0)
+
+    needed = len(frame.get("slots", []))
+    if len(payload.photos) < needed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)}).",
+        )
+
+    photo_paths: List[Path] = []
+    for fname in payload.photos[:needed]:
+        resolved = resolve_photo_path(source_folder, fname)
+        if not resolved:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
+        photo_paths.append(resolved)
+
+    target_w = int(frame.get("width") or frame.get("output_width") or 1200)
+    target_h = int(frame.get("height") or frame.get("output_height") or 1800)
+    is_strip = frame.get("format_type") == "strip_2x6" or target_w <= 700
+    fmt_type = "strip_2x6" if is_strip else "sheet_4x6"
+
+    export_id = uuid.uuid4().hex[:10]
+    export_id, output_path = compose_photobooth_image(
+        photo_paths=photo_paths,
+        frame=frame,
+        photo_filter=payload.filter,
+        footer_text=payload.footer_text,
+        footer_color=payload.footer_color,
+        stickers=[s.model_dump() for s in payload.stickers],
+        slot_crops=[c.model_dump() for c in payload.slot_crops],
+        add_watermark=add_watermark,
+        target_width=target_w,
+        target_height=target_h,
+        dpi=300,
+        export_id=export_id,
+    )
+
+    print_sheet_path = None
+    if is_strip:
+        print_sheet_path = compose_strip_double_sheet(output_path, export_id=export_id, dpi=300)
+
+    # Always create process video (MP4 if FFmpeg available + Boomerang GIF fallback)
+    gif_path = compose_boomerang_gif(
+        photo_paths=photo_paths,
+        export_id=export_id,
+        photo_filter=payload.filter,
+        footer_text=payload.footer_text,
+        frame_name=frame.get("name", "PHOTOBOOTH"),
+    )
+    mp4_path = compose_loop_mp4_if_ffmpeg(
+        photo_paths=photo_paths,
+        export_id=export_id,
+        photo_filter=payload.filter,
+    )
+
+    cloud_img_url = ""
+    cloud_img_pid = ""
+    try:
+        cloud_img = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id)
+        if cloud_img and cloud_img.get("secure_url"):
+            cloud_img_url = cloud_img["secure_url"]
+            cloud_img_pid = cloud_img.get("public_id", "")
+    except Exception:
+        pass
+
+    cloud_ps_url = ""
+    if print_sheet_path and print_sheet_path.exists():
+        try:
+            cloud_ps = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}")
+            if cloud_ps and cloud_ps.get("secure_url"):
+                cloud_ps_url = cloud_ps["secure_url"]
+        except Exception:
+            pass
+
+    cloud_gif_url = ""
+    if gif_path and gif_path.exists():
+        try:
+            cloud_gif = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id)
+            if cloud_gif and cloud_gif.get("secure_url"):
+                cloud_gif_url = cloud_gif["secure_url"]
+        except Exception:
+            pass
+
+    cloud_mp4_url = ""
+    if mp4_path and mp4_path.exists():
+        try:
+            cloud_mp4 = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}")
+            if cloud_mp4 and cloud_mp4.get("secure_url"):
+                cloud_mp4_url = cloud_mp4["secure_url"]
+        except Exception:
+            pass
+
+    final_img_url = cloud_img_url or f"/exports/{output_path.name}"
+    final_mp4_url = cloud_mp4_url or (f"/exports/{mp4_path.name}" if (mp4_path and mp4_path.exists()) else "")
+    final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if (gif_path and gif_path.exists()) else "")
+    process_video_url = final_mp4_url or final_gif_url
+    process_video_fname = (
+        mp4_path.name if (mp4_path and mp4_path.exists()) else (gif_path.name if (gif_path and gif_path.exists()) else "")
+    )
+
+    register_export(
+        export_id=export_id,
+        filename=output_path.name,
+        gif_filename=gif_path.name if gif_path else None,
+        mp4_filename=mp4_path.name if mp4_path else None,
+        frame_name=frame["name"],
+        session_id=source_folder,
+        user_id=actor_uid,
+        user_email=actor.get("email") or actor.get("identifier", ""),
+        user_name=actor.get("name", ""),
+        footer_text=payload.footer_text,
+    )
+    save_db_export(
+        export_id=export_id,
+        filename=output_path.name,
+        image_url=final_img_url,
+        cloudinary_public_id=cloud_img_pid,
+        gif_filename=gif_path.name if gif_path else "",
+        gif_url=cloud_gif_url,
+        mp4_filename=mp4_path.name if mp4_path else "",
+        mp4_url=cloud_mp4_url,
+        print_sheet_filename=print_sheet_path.name if print_sheet_path else "",
+        print_sheet_url=cloud_ps_url,
+        frame_id=frame["id"],
+        frame_name=frame["name"],
+        session_id=source_folder,
+        user_id=actor_uid,
+        user_email=actor.get("email") or actor.get("identifier", ""),
+        user_name=actor.get("name", ""),
+        footer_text=payload.footer_text,
+    )
+
+    completed_bs = complete_booth_session(
+        session_token=token,
+        frame_id=frame["id"],
+        filter_preset=payload.filter,
+        export_id=export_id,
+        result_image_url=final_img_url,
+        result_filename=output_path.name,
+        process_video_url=process_video_url,
+        process_video_filename=process_video_fname,
+        format_type=fmt_type,
+        result_width=target_w,
+        result_height=target_h,
+        footer_text=payload.footer_text,
+        expires_hours=24,
+    )
+
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    qr_page_url = f"{base_url}/d/{token}"
+    _broadcast_event("booth_sessions_updated", {"session_token": token})
+
+    return {
+        "ok": True,
+        "session_token": token,
+        "session": _enrich_booth_session(completed_bs, base_url),
+        "export_id": token,
+        "frame_name": frame["name"],
+        "footer_text": payload.footer_text,
+        "created_at": completed_bs.get("completed_at", ""),
+        "expires_at": completed_bs.get("expires_at", ""),
+        "image_url": final_img_url,
+        "download_url": f"/api/exports/{token}/download",
+        "print_sheet_url": cloud_ps_url or (f"/exports/{print_sheet_path.name}" if print_sheet_path else None),
+        "print_sheet_download_url": f"/api/exports/{token}/print-sheet" if print_sheet_path else None,
+        "gif_url": final_gif_url or None,
+        "gif_download_url": f"/api/exports/{token}/gif" if final_gif_url else None,
+        "mp4_url": final_mp4_url or None,
+        "mp4_download_url": f"/api/exports/{token}/mp4" if final_mp4_url else None,
+        "process_video_url": process_video_url or None,
+        "process_video_download_url": (
+            f"/api/exports/{token}/mp4" if final_mp4_url else (f"/api/exports/{token}/gif" if final_gif_url else None)
+        ),
+        "qr_url": qr_page_url,
+        "qr_data_uri": generate_qr_data_uri(qr_page_url),
+        "width": target_w,
+        "height": target_h,
+        "format_type": fmt_type,
+        "dpi": 300,
+    }
+
+
+# ---------- Batch Print Queue (`print_jobs`) ----------
+
+async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
+    fname = (job.get("filename") or "").strip()
+    if fname:
+        p = (EXPORTS_DIR / Path(fname).name).resolve()
+        if p.parent == EXPORTS_DIR.resolve() and p.exists():
+            return p.read_bytes()
+    url = (job.get("image_url") or "").strip()
+    if url.startswith("/exports/"):
+        p = (EXPORTS_DIR / Path(url).name).resolve()
+        if p.parent == EXPORTS_DIR.resolve() and p.exists():
+            return p.read_bytes()
+    if url.startswith(("http://", "https://")):
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            return resp.content
+    raise FileNotFoundError(f"Không tìm thấy ảnh gốc cho đơn in {job.get('print_code')}")
+
+
+@app.post("/api/sessions/{token}/request-print")
+async def api_request_print_job(token: str, payload: RequestPrintPayload, request: Request):
+    """Customer requests physical printing from `/d/{session_token}` (1–3 copies, anti-spam)."""
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp để gửi yêu cầu in.")
+    if bs.get("is_expired"):
+        raise HTTPException(status_code=410, detail="Mã QR / Link đã hết hạn (sau 24 giờ).")
+    if bs.get("status") != "completed" or not bs.get("result_image_url"):
+        raise HTTPException(status_code=400, detail="Phiên chụp chưa hoàn tất ghép ảnh.")
+
+    existing_pending = get_pending_print_job_for_session(token)
+    if existing_pending:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Phiên này đã có đơn in #{existing_pending['print_code']} đang chờ xử lý.",
+        )
+
+    copies = max(1, min(3, int(payload.copies or 1)))
+    job = create_print_job(
+        session_token=token,
+        image_url=bs["result_image_url"],
+        filename=bs.get("result_filename") or "",
+        format_type=bs.get("format_type") or "sheet_4x6",
+        copies=copies,
+    )
+    _broadcast_event("print_queue_updated", {"print_code": job["print_code"]})
+    return {
+        "ok": True,
+        "print_code": job["print_code"],
+        "print_job": job,
+    }
+
+
+@app.get("/api/admin/print-queue")
+async def api_admin_list_print_queue(
+    status: str = "pending",
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    jobs = list_print_jobs(status_filter=status, limit=150)
+    return {
+        "ok": True,
+        "jobs": jobs,
+        "pending_count": count_pending_print_jobs(),
+    }
+
+
+@app.post("/api/admin/print-queue/export-zip")
+async def api_admin_export_print_queue_zip(
+    payload: PrintQueueIdsPayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """
+    Package selected (or all pending) print jobs into a single `.ZIP` file ready for batch printing.
+    `strip_2x6` (600x1800) images are automatically paired side-by-side into `1200x1800` PNG with a faint cut line.
+    """
+    jobs = get_print_jobs_by_ids(payload.job_ids)
+    if not jobs:
+        raise HTTPException(status_code=400, detail="Không có đơn in nào trong hàng chờ để xuất file ZIP.")
+
+    zip_buf = BytesIO()
+    added = 0
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for job in jobs:
+            try:
+                raw_bytes = await _fetch_print_job_image_bytes(job)
+            except Exception:
+                continue
+            code = job["print_code"]
+            copies = max(1, min(3, int(job.get("copies") or 1)))
+            if job.get("format_type") == "strip_2x6":
+                png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
+                entry_name = f"{code}_strip_paired_x{copies}.png"
+            else:
+                png_bytes = render_sheet_4x6_png_bytes(raw_bytes, dpi=300)
+                entry_name = f"{code}_4x6_x{copies}.png"
+            zf.writestr(entry_name, png_bytes)
+            added += 1
+
+    if added == 0:
+        raise HTTPException(status_code=500, detail="Không thể tải ảnh nguồn cho các đơn in đã chọn.")
+
+    zip_buf.seek(0)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    zip_name = f"Photobooth_PrintBatch_{stamp}.zip"
+    return StreamingResponse(
+        zip_buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+    )
+
+
+@app.get("/api/admin/print-queue/{job_id}/download")
+async def api_admin_download_single_print_job(
+    job_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    job = get_print_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+    try:
+        raw_bytes = await _fetch_print_job_image_bytes(job)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Không thể tải ảnh gốc của đơn in: {exc}")
+
+    code = job["print_code"]
+    copies = max(1, min(3, int(job.get("copies") or 1)))
+    if job.get("format_type") == "strip_2x6":
+        png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
+        fname = f"{code}_strip_paired_x{copies}.png"
+    else:
+        png_bytes = render_sheet_4x6_png_bytes(raw_bytes, dpi=300)
+        fname = f"{code}_4x6_x{copies}.png"
+
+    return StreamingResponse(
+        BytesIO(png_bytes),
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.post("/api/admin/print-queue/mark-printed")
+async def api_admin_mark_print_jobs_printed(
+    payload: PrintQueueIdsPayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    ids = payload.job_ids
+    if not ids:
+        ids = [j["id"] for j in list_print_jobs(status_filter="pending", limit=200)]
+    updated = mark_print_jobs_status(ids, "printed")
+    _broadcast_event("print_queue_updated")
+    return {"ok": True, "updated": updated, "pending_count": count_pending_print_jobs()}
+
+
+@app.post("/api/admin/print-queue/{job_id}/cancel")
+async def api_admin_cancel_print_job(
+    job_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    updated = mark_print_jobs_status([job_id], "cancelled")
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+    _broadcast_event("print_queue_updated")
+    return {"ok": True, "pending_count": count_pending_print_jobs()}
+
+
+# ---------- Public QR Download Landing Data (/d/{export_id_or_session_token}) ----------
+
+def _resolve_session_or_export(identifier: str) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Resolve `/d/{identifier}`:
+    - First checks `BoothSession` by `session_token` (enforces 24h expiration -> 410 Gone).
+    - Falls back to legacy `ExportRecord` by `export_id`.
+    """
+    bs = get_booth_session(identifier)
+    if bs:
+        if bs.get("is_expired"):
+            raise HTTPException(status_code=410, detail="Mã QR / Link đã hết hạn (sau 24 giờ).")
+        linked = _resolve_export_record(bs["export_id"]) if bs.get("export_id") else None
+        return bs, linked
+    return None, _resolve_export_record(identifier)
+
 
 @app.get("/api/exports/{export_id}")
 async def api_get_export(export_id: str):
-    rec = _resolve_export_record(export_id)
+    bs, rec = _resolve_session_or_export(export_id)
+    if bs:
+        if bs.get("status") != "completed" or not bs.get("result_image_url"):
+            raise HTTPException(status_code=404, detail="Ảnh phiên chụp chưa sẵn sàng.")
+        gif_url = _resolve_export_gif_url(rec) if rec else None
+        mp4_url = _resolve_export_mp4_url(rec) if rec else None
+        ps_url = _resolve_export_print_sheet_url(rec) if rec else None
+        if not mp4_url and (bs.get("process_video_url") or "").lower().endswith(".mp4"):
+            mp4_url = bs["process_video_url"]
+        if not gif_url and (bs.get("process_video_url") or "").lower().endswith(".gif"):
+            gif_url = bs["process_video_url"]
+        process_video_url = mp4_url or gif_url or (bs.get("process_video_url") or None)
+        process_video_dl = (
+            f"/api/exports/{bs['session_token']}/mp4"
+            if mp4_url
+            else (f"/api/exports/{bs['session_token']}/gif" if gif_url else None)
+        )
+        fr_meta = get_db_frame(bs["frame_id"]) if bs.get("frame_id") else None
+        out_w = int(bs.get("result_width") or (fr_meta.get("width") if fr_meta else 1200) or 1200)
+        out_h = int(bs.get("result_height") or (fr_meta.get("height") if fr_meta else 1800) or 1800)
+        return {
+            "ok": True,
+            "export_id": bs["session_token"],
+            "session_token": bs["session_token"],
+            "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
+            "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
+            "created_at": bs.get("completed_at") or bs.get("created_at") or "",
+            "expires_at": bs.get("expires_at") or "",
+            "is_expired": False,
+            "width": out_w,
+            "height": out_h,
+            "format_type": bs.get("format_type") or ("strip_2x6" if out_w <= 700 else "sheet_4x6"),
+            "image_url": bs["result_image_url"],
+            "download_url": f"/api/exports/{bs['session_token']}/download",
+            "print_sheet_url": ps_url,
+            "print_sheet_download_url": f"/api/exports/{bs['session_token']}/print-sheet" if ps_url else None,
+            "gif_url": gif_url,
+            "gif_download_url": f"/api/exports/{bs['session_token']}/gif" if gif_url else None,
+            "mp4_url": mp4_url,
+            "mp4_download_url": f"/api/exports/{bs['session_token']}/mp4" if mp4_url else None,
+            "process_video_url": process_video_url,
+            "process_video_download_url": process_video_dl,
+            "print_job": get_latest_print_job_for_session(bs["session_token"]),
+            "can_request_print": True,
+        }
+
     if not rec:
         raise HTTPException(status_code=404, detail="Ảnh không tồn tại hoặc đã hết hạn")
     gif_url = _resolve_export_gif_url(rec)
@@ -2395,12 +3249,17 @@ async def api_get_export(export_id: str):
         "gif_download_url": f"/api/exports/{rec['id']}/gif" if gif_url else None,
         "mp4_url": mp4_url,
         "mp4_download_url": f"/api/exports/{rec['id']}/mp4" if mp4_url else None,
+        "process_video_url": mp4_url or gif_url,
+        "process_video_download_url": (
+            f"/api/exports/{rec['id']}/mp4" if mp4_url else (f"/api/exports/{rec['id']}/gif" if gif_url else None)
+        ),
+        "can_request_print": False,
     }
 
 
 @app.get("/api/exports/{export_id}/print-sheet")
 async def api_download_export_print_sheet(export_id: str):
-    rec = _resolve_export_record(export_id)
+    _, rec = _resolve_session_or_export(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy bản in ghép đôi")
     ps_name = rec.get("print_sheet_filename") or ""
@@ -2420,7 +3279,21 @@ async def api_download_export_print_sheet(export_id: str):
 
 @app.get("/api/exports/{export_id}/download")
 async def api_download_export(export_id: str):
-    rec = _resolve_export_record(export_id)
+    bs, rec = _resolve_session_or_export(export_id)
+    if bs and not rec:
+        fname = bs.get("result_filename") or ""
+        file_path = EXPORTS_DIR / fname if fname else None
+        if file_path and file_path.exists():
+            return FileResponse(
+                file_path,
+                media_type="image/jpeg",
+                filename=f"Photobooth_{export_id}.jpg",
+                headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}.jpg"'},
+            )
+        remote = (bs.get("result_image_url") or "").strip()
+        if remote.startswith(("http://", "https://")):
+            return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+        raise HTTPException(status_code=404, detail="Không tìm thấy file ảnh thành phẩm")
     if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
     fname = rec.get("filename") or ""
@@ -2440,7 +3313,7 @@ async def api_download_export(export_id: str):
 
 @app.get("/api/exports/{export_id}/gif")
 async def api_download_export_gif(export_id: str):
-    rec = _resolve_export_record(export_id)
+    _, rec = _resolve_session_or_export(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy file Boomerang GIF")
     gif_name = rec.get("gif_filename") or ""
@@ -2460,7 +3333,7 @@ async def api_download_export_gif(export_id: str):
 
 @app.get("/api/exports/{export_id}/mp4")
 async def api_download_export_mp4(export_id: str):
-    rec = _resolve_export_record(export_id)
+    _, rec = _resolve_session_or_export(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy file Video MP4")
     mp4_name = rec.get("mp4_filename") or ""
@@ -2469,8 +3342,8 @@ async def api_download_export_mp4(export_id: str):
         return FileResponse(
             mp4_path,
             media_type="video/mp4",
-            filename=f"Photobooth_CapCut_{export_id}.mp4",
-            headers={"Content-Disposition": f'attachment; filename="Photobooth_CapCut_{export_id}.mp4"'},
+            filename=f"Photobooth_Process_{export_id}.mp4",
+            headers={"Content-Disposition": f'attachment; filename="Photobooth_Process_{export_id}.mp4"'},
         )
     remote = (rec.get("mp4_url") or "").strip()
     if remote.startswith(("http://", "https://")):

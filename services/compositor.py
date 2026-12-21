@@ -54,41 +54,42 @@ def _parse_hex_color(hex_color: str) -> Tuple[int, int, int, int]:
 
 
 def apply_photo_filter(img: Image.Image, filter_name: str) -> Image.Image:
-    """Apply consistent photobooth color filters matching frontend CSS live preview."""
+    """Apply consistent Korean photobooth color filters matching frontend CSS live preview."""
     f = (filter_name or "original").strip().lower()
     if f in ("original", "none", ""):
         return img
 
-    if f in ("korean_rosy", "rosy"):
-        # Sáng hồng Hàn Quốc: brighter, soft gentle contrast, warm rosy pink glow
+    if f in ("peach_soft", "korean_rosy", "rosy"):
+        # Peach Soft (Sáng hồng đào Hàn Quốc): luminous, soft contrast, warm peach-rosy glow
         out = ImageEnhance.Brightness(img).enhance(1.09)
         out = ImageEnhance.Contrast(out).enhance(0.95)
-        out = ImageEnhance.Color(out).enhance(1.12)
-        rosy = Image.new("RGB", out.size, (255, 214, 228))
-        return Image.blend(out, rosy, 0.11)
+        out = ImageEnhance.Color(out).enhance(1.10)
+        peach = Image.new("RGB", out.size, (255, 218, 212))
+        return Image.blend(out, peach, 0.12)
 
-    if f in ("warm_vintage", "vintage"):
-        # Vintage ấm: warm golden film fade
+    if f in ("vintage_film", "warm_vintage", "vintage"):
+        # Vintage Film: warm golden Kodak film fade
         out = ImageEnhance.Color(img).enhance(0.84)
         out = ImageEnhance.Contrast(out).enhance(0.96)
         out = ImageEnhance.Brightness(out).enhance(1.03)
-        warm = Image.new("RGB", out.size, (255, 226, 178))
+        warm = Image.new("RGB", out.size, (255, 224, 174))
         return Image.blend(out, warm, 0.16)
 
-    if f in ("bw_classic", "bw"):
-        # Đen trắng tương phản cao sắc nét
+    if f in ("bw_korean", "bw_classic", "bw"):
+        # B&W Hàn Quốc: high-contrast editorial studio monochrome
         gray = ImageOps.grayscale(img)
-        gray = ImageEnhance.Contrast(gray).enhance(1.22)
-        gray = ImageEnhance.Brightness(gray).enhance(1.03)
+        gray = ImageEnhance.Contrast(gray).enhance(1.24)
+        gray = ImageEnhance.Brightness(gray).enhance(1.04)
         return gray.convert("RGB")
 
-    if f in ("clean_fresh", "bright"):
-        # Trong trẻo: crisp bright & sharp
-        out = ImageEnhance.Brightness(img).enhance(1.07)
-        out = ImageEnhance.Contrast(out).enhance(1.08)
-        out = ImageEnhance.Color(out).enhance(1.06)
-        out = ImageEnhance.Sharpness(out).enhance(1.25)
-        return out
+    if f in ("cool_tone", "clean_fresh", "bright"):
+        # Cool Tone: crisp Seoul studio cool tone with subtle blue-ivory clarity
+        out = ImageEnhance.Brightness(img).enhance(1.06)
+        out = ImageEnhance.Contrast(out).enhance(1.07)
+        out = ImageEnhance.Color(out).enhance(0.96)
+        out = ImageEnhance.Sharpness(out).enhance(1.20)
+        cool = Image.new("RGB", out.size, (218, 234, 255))
+        return Image.blend(out, cool, 0.08)
 
     return img
 
@@ -473,6 +474,41 @@ def compose_photobooth_image(
     return eid, output_path
 
 
+def render_paired_strip_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
+    """
+    Pair two identical 600×1800 strips side-by-side into a single 1200×1800 PNG (300 DPI)
+    with a faint dashed center cut-guide line at x = 600 for batch printing.
+    """
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        strip = im.convert("RGB")
+        if strip.size != (600, 1800):
+            strip = ImageOps.fit(strip, (600, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+    sheet = Image.new("RGB", (1200, 1800), (255, 255, 255))
+    sheet.paste(strip, (0, 0))
+    sheet.paste(strip, (600, 0))
+
+    # Subtle faint dashed cut-guide line down exact center (x = 600)
+    d = ImageDraw.Draw(sheet)
+    for y in range(12, 1788, 26):
+        d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG", dpi=(dpi, dpi), optimize=True)
+    return buf.getvalue()
+
+
+def render_sheet_4x6_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
+    """Normalize a 4×6 print image cleanly to 1200×1800 PNG (300 DPI) for batch printing."""
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        sheet = im.convert("RGB")
+        if sheet.size != (1200, 1800):
+            sheet = ImageOps.fit(sheet, (1200, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG", dpi=(dpi, dpi), optimize=True)
+    return buf.getvalue()
+
+
 def compose_strip_double_sheet(
     strip_path: Path,
     export_id: str,
@@ -480,7 +516,7 @@ def compose_strip_double_sheet(
 ) -> Optional[Path]:
     """
     Create a print-ready 1200×1800 (4×6 inch @ 300 DPI) double-strip sheet
-    by placing two identical 600×1800 strips side-by-side so it can be printed & cut cleanly in half.
+    by placing two identical 600×1800 strips side-by-side with a subtle dashed cut line.
     """
     if not strip_path or not strip_path.exists():
         return None
@@ -494,10 +530,10 @@ def compose_strip_double_sheet(
     sheet.paste(strip, (0, 0))
     sheet.paste(strip, (600, 0))
 
-    # Subtle 18px center cut tick marks at very top & bottom edge only (keeps prints clean)
+    # Faint dashed center cut line at x = 600
     d = ImageDraw.Draw(sheet)
-    d.line([(600, 0), (600, 18)], fill=(190, 190, 190), width=1)
-    d.line([(600, 1782), (600, 1800)], fill=(190, 190, 190), width=1)
+    for y in range(12, 1788, 26):
+        d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
 
     out_path = EXPORTS_DIR / f"photobooth_print2x_{export_id}.jpg"
     sheet.save(

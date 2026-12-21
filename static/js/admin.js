@@ -30,6 +30,10 @@
     packages: [],
     pricingEnabled: true,
     sessions: [],
+    boothSessions: [],
+    printJobs: [],
+    printQueueFilter: "pending",
+    selectedPrintJobIds: new Set(),
     showSamples: true,
     snapGrid: true,
   };
@@ -100,6 +104,27 @@
   const btnRefreshSessionsAdmin = document.getElementById("btnRefreshSessionsAdmin");
   const hotFolderPathText = document.getElementById("hotFolderPathText");
   const adminSessionList = document.getElementById("adminSessionList");
+
+  // DOM: Mall Booth Sessions & Batch Print Queue
+  const btnCreateBoothSessionTop = document.getElementById("btnCreateBoothSessionTop");
+  const btnCreateBoothSessionPanel = document.getElementById("btnCreateBoothSessionPanel");
+  const btnRefreshBoothSessions = document.getElementById("btnRefreshBoothSessions");
+  const adminBoothSessionsList = document.getElementById("adminBoothSessionsList");
+  const newBoothSessionBanner = document.getElementById("newBoothSessionBanner");
+  const newBoothSessionTitle = document.getElementById("newBoothSessionTitle");
+  const newBoothSessionSub = document.getElementById("newBoothSessionSub");
+  const btnOpenNewBoothKiosk = document.getElementById("btnOpenNewBoothKiosk");
+  const btnCopyNewBoothUrl = document.getElementById("btnCopyNewBoothUrl");
+  const btnDismissBoothBanner = document.getElementById("btnDismissBoothBanner");
+
+  const printQueuePendingBadge = document.getElementById("printQueuePendingBadge");
+  const printQueueCountPill = document.getElementById("printQueueCountPill");
+  const printQueueFilterTabs = document.getElementById("printQueueFilterTabs");
+  const chkSelectAllPrintJobs = document.getElementById("chkSelectAllPrintJobs");
+  const btnRefreshPrintQueue = document.getElementById("btnRefreshPrintQueue");
+  const btnExportPrintZip = document.getElementById("btnExportPrintZip");
+  const btnMarkPrintedBulk = document.getElementById("btnMarkPrintedBulk");
+  const printQueueList = document.getElementById("printQueueList");
 
   const lanAutoUrl = document.getElementById("lanAutoUrl");
   const settingStudioName = document.getElementById("settingStudioName");
@@ -1566,6 +1591,443 @@
     }
   });
 
+  // ---------- Mall Booth Sessions (Create New + Cash Confirm) & Batch Print Queue ----------
+  const BOOTH_STATUS_LABELS = {
+    created: "Mới tạo",
+    package_selected: "Chờ thanh toán",
+    paid: "Đã thanh toán",
+    capturing: "Đang chụp",
+    capture_ended: "Đang chọn khung",
+    completed: "Hoàn tất (QR 24h)",
+  };
+
+  let lastCreatedKioskUrl = "";
+
+  async function createNewBoothSessionFromAdmin() {
+    if (btnCreateBoothSessionTop) btnCreateBoothSessionTop.disabled = true;
+    if (btnCreateBoothSessionPanel) btnCreateBoothSessionPanel.disabled = true;
+    try {
+      const res = await fetch("/api/admin/sessions/create", { method: "POST" });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo phiên chụp mới");
+      const tok = data.session_token || (data.session && data.session.session_token) || "";
+      lastCreatedKioskUrl = data.kiosk_url || `${window.location.origin}/?booth=${encodeURIComponent(tok)}`;
+      if (newBoothSessionTitle) {
+        newBoothSessionTitle.textContent = `🎫 Đã tạo phiên chụp mới #${tok.slice(0, 6).toUpperCase()}`;
+      }
+      if (newBoothSessionSub) {
+        newBoothSessionSub.textContent = `Link Kiosk chọn gói: ${lastCreatedKioskUrl}`;
+      }
+      if (btnOpenNewBoothKiosk) {
+        btnOpenNewBoothKiosk.href = safeUrl(lastCreatedKioskUrl) || "/";
+      }
+      if (newBoothSessionBanner) {
+        newBoothSessionBanner.classList.remove("hidden");
+      }
+      showToast(`🎫 Đã tạo phiên chụp mới #${tok.slice(0, 6).toUpperCase()}!`);
+      await fetchBoothSessions();
+    } catch (err) {
+      showToast("❌ " + err.message);
+    } finally {
+      if (btnCreateBoothSessionTop) btnCreateBoothSessionTop.disabled = false;
+      if (btnCreateBoothSessionPanel) btnCreateBoothSessionPanel.disabled = false;
+    }
+  }
+
+  if (btnCreateBoothSessionTop) btnCreateBoothSessionTop.addEventListener("click", createNewBoothSessionFromAdmin);
+  if (btnCreateBoothSessionPanel) btnCreateBoothSessionPanel.addEventListener("click", createNewBoothSessionFromAdmin);
+  if (btnDismissBoothBanner) {
+    btnDismissBoothBanner.addEventListener("click", () => newBoothSessionBanner.classList.add("hidden"));
+  }
+  if (btnCopyNewBoothUrl) {
+    btnCopyNewBoothUrl.addEventListener("click", async () => {
+      if (!lastCreatedKioskUrl) return;
+      try {
+        await navigator.clipboard.writeText(lastCreatedKioskUrl);
+        showToast("📋 Đã copy link phiên chụp Kiosk!");
+      } catch (_) {
+        showToast(lastCreatedKioskUrl);
+      }
+    });
+  }
+
+  async function fetchBoothSessions() {
+    if (!adminBoothSessionsList) return;
+    try {
+      const res = await fetch("/api/admin/sessions");
+      if (handleAdminAuthError(res.status)) return;
+      if (!res.ok) return;
+      const data = await res.json();
+      state.boothSessions = data.sessions || [];
+      renderBoothSessions();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderBoothSessions() {
+    if (!adminBoothSessionsList) return;
+    adminBoothSessionsList.replaceChildren();
+    if (!state.boothSessions.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const strong = document.createElement("strong");
+      strong.textContent = "Chưa có phiên chụp Photobooth nào";
+      empty.appendChild(strong);
+      empty.appendChild(document.createTextNode('Bấm "➕ Tạo phiên chụp mới" để mở màn hình chọn gói cho khách!'));
+      adminBoothSessionsList.appendChild(empty);
+      return;
+    }
+
+    state.boothSessions.forEach((bs) => {
+      const row = document.createElement("div");
+      row.className = "session-manage-row";
+
+      const left = document.createElement("div");
+      left.className = "session-manage-left";
+
+      const info = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.style.display = "flex";
+      titleRow.style.alignItems = "center";
+      titleRow.style.gap = "8px";
+      titleRow.style.flexWrap = "wrap";
+
+      const codeBadge = document.createElement("span");
+      codeBadge.className = "print-code-badge";
+      codeBadge.textContent = `#${(bs.session_token || "").slice(0, 6).toUpperCase()}`;
+
+      const stBadge = document.createElement("span");
+      stBadge.className = `status-badge ${bs.status === "package_selected" ? "pending" : bs.status === "paid" || bs.status === "completed" ? "paid" : ""}`;
+      stBadge.textContent = BOOTH_STATUS_LABELS[bs.status] || bs.status;
+
+      const pkgTxt = document.createElement("strong");
+      pkgTxt.style.fontSize = "14px";
+      pkgTxt.textContent = bs.package_name
+        ? `${bs.package_name} (${Number(bs.package_effective_price || 0).toLocaleString("vi-VN")}đ)`
+        : "Chưa chọn gói";
+
+      titleRow.append(codeBadge, stBadge, pkgTxt);
+
+      const meta = document.createElement("div");
+      meta.style.fontSize = "12.5px";
+      meta.style.color = "var(--text-muted)";
+      meta.style.marginTop = "4px";
+      const createdFmt = (bs.created_at || "").replace("T", " ").slice(0, 19);
+      const ordPart = bs.order_code ? ` • Mã CK: ${bs.order_code}` : "";
+      meta.textContent = `📷 ${bs.photo_count || 0} ảnh${ordPart} • 🕒 ${createdFmt}`;
+
+      info.append(titleRow, meta);
+      left.appendChild(info);
+
+      const right = document.createElement("div");
+      right.className = "btn-row";
+
+      if (bs.status === "created" || bs.status === "package_selected") {
+        const cashBtn = document.createElement("button");
+        cashBtn.type = "button";
+        cashBtn.className = "btn btn-success btn-sm";
+        cashBtn.textContent = "💵 Xác nhận đã thu tiền";
+        cashBtn.addEventListener("click", async () => {
+          cashBtn.disabled = true;
+          try {
+            const res = await fetch(`/api/sessions/${encodeURIComponent(bs.session_token)}/confirm-payment`, {
+              method: "POST",
+            });
+            if (handleAdminAuthError(res.status)) return;
+            const d = await res.json();
+            if (!res.ok) throw new Error(d.detail || "Không thể xác nhận thanh toán");
+            showToast(`✅ Đã xác nhận thu tiền cho phiên #${bs.session_token.slice(0, 6).toUpperCase()}!`);
+            await fetchBoothSessions();
+          } catch (err) {
+            showToast("❌ " + err.message);
+            cashBtn.disabled = false;
+          }
+        });
+        right.appendChild(cashBtn);
+      }
+
+      if (bs.kiosk_url && bs.status !== "completed") {
+        const openKiosk = document.createElement("a");
+        openKiosk.className = "btn btn-sm";
+        openKiosk.href = safeUrl(bs.kiosk_url);
+        openKiosk.target = "_blank";
+        openKiosk.rel = "noopener";
+        openKiosk.textContent = "🔗 Mở Kiosk";
+        right.appendChild(openKiosk);
+      }
+
+      if (bs.download_url) {
+        const openQr = document.createElement("a");
+        openQr.className = "btn btn-primary btn-sm";
+        openQr.href = safeUrl(bs.download_url);
+        openQr.target = "_blank";
+        openQr.rel = "noopener";
+        openQr.textContent = "📱 Xem trang QR";
+        right.appendChild(openQr);
+      }
+
+      row.append(left, right);
+      adminBoothSessionsList.appendChild(row);
+    });
+  }
+
+  if (btnRefreshBoothSessions) {
+    btnRefreshBoothSessions.addEventListener("click", async () => {
+      await fetchBoothSessions();
+      showToast("🔄 Đã cập nhật danh sách phiên chụp!");
+    });
+  }
+
+  async function fetchPrintQueue() {
+    if (!printQueueList) return;
+    try {
+      const res = await fetch(`/api/admin/print-queue?status=${encodeURIComponent(state.printQueueFilter)}`);
+      if (handleAdminAuthError(res.status)) return;
+      if (!res.ok) return;
+      const data = await res.json();
+      state.printJobs = data.jobs || [];
+      const pendingCount = Number(data.pending_count || 0);
+      if (printQueuePendingBadge) {
+        printQueuePendingBadge.textContent = String(pendingCount);
+        printQueuePendingBadge.classList.toggle("hidden", pendingCount <= 0);
+      }
+      if (printQueueCountPill) {
+        printQueueCountPill.textContent = `${pendingCount} đơn chờ in`;
+      }
+      // Keep only selections still visible
+      const visibleIds = new Set(state.printJobs.map((j) => j.id));
+      state.selectedPrintJobIds = new Set([...state.selectedPrintJobIds].filter((id) => visibleIds.has(id)));
+      renderPrintQueue();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderPrintQueue() {
+    if (!printQueueList) return;
+    printQueueList.replaceChildren();
+    if (chkSelectAllPrintJobs) {
+      chkSelectAllPrintJobs.checked =
+        state.printJobs.length > 0 && state.printJobs.every((j) => state.selectedPrintJobIds.has(j.id));
+    }
+    if (!state.printJobs.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const strong = document.createElement("strong");
+      strong.textContent =
+        state.printQueueFilter === "pending"
+          ? "Chưa có đơn chờ in nào"
+          : "Không có đơn in nào ở trạng thái này";
+      empty.appendChild(strong);
+      empty.appendChild(
+        document.createTextNode('Khi khách quét mã QR và bấm "Yêu cầu in ảnh", đơn sẽ hiện ngay tại đây!')
+      );
+      printQueueList.appendChild(empty);
+      return;
+    }
+
+    state.printJobs.forEach((job) => {
+      const row = document.createElement("div");
+      row.className = "print-job-row";
+
+      const left = document.createElement("div");
+      left.className = "print-job-left";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = state.selectedPrintJobIds.has(job.id);
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.selectedPrintJobIds.add(job.id);
+        else state.selectedPrintJobIds.delete(job.id);
+        if (chkSelectAllPrintJobs) {
+          chkSelectAllPrintJobs.checked =
+            state.printJobs.length > 0 && state.printJobs.every((j) => state.selectedPrintJobIds.has(j.id));
+        }
+      });
+
+      const thumb = document.createElement("img");
+      thumb.className = "print-job-thumb";
+      thumb.src = safeUrl(job.image_url);
+      thumb.alt = job.print_code;
+      thumb.loading = "lazy";
+
+      const info = document.createElement("div");
+      const topLine = document.createElement("div");
+      topLine.style.display = "flex";
+      topLine.style.alignItems = "center";
+      topLine.style.gap = "8px";
+      topLine.style.flexWrap = "wrap";
+
+      const codeEl = document.createElement("span");
+      codeEl.className = "print-code-badge";
+      codeEl.textContent = `#${job.print_code}`;
+
+      const fmtEl = document.createElement("span");
+      fmtEl.className = "pill";
+      fmtEl.style.fontSize = "11.5px";
+      fmtEl.textContent = job.format_type === "strip_2x6" ? "Strip ghép đôi 1200×1800" : "Khổ 4×6 (1200×1800)";
+
+      const copiesEl = document.createElement("strong");
+      copiesEl.style.fontSize = "13.5px";
+      copiesEl.textContent = `Số bản: x${job.copies}`;
+
+      const stEl = document.createElement("span");
+      stEl.className = `status-badge ${job.status}`;
+      stEl.textContent =
+        job.status === "pending" ? "⏳ Đang chờ" : job.status === "printed" ? "✅ Đã in" : "✕ Đã hủy";
+
+      topLine.append(codeEl, fmtEl, copiesEl, stEl);
+
+      const subLine = document.createElement("div");
+      subLine.style.fontSize = "12px";
+      subLine.style.color = "var(--text-muted)";
+      subLine.style.marginTop = "4px";
+      const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
+      subLine.textContent = `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()} • 🕒 ${createdFmt}`;
+
+      info.append(topLine, subLine);
+      left.append(cb, thumb, info);
+
+      const right = document.createElement("div");
+      right.className = "btn-row";
+
+      const dlSingle = document.createElement("a");
+      dlSingle.className = "btn btn-sm";
+      dlSingle.href = `/api/admin/print-queue/${encodeURIComponent(job.id)}/download`;
+      dlSingle.setAttribute("download", "");
+      dlSingle.textContent = "⬇️ Tải lẻ";
+      right.appendChild(dlSingle);
+
+      if (job.status === "pending") {
+        const markOneBtn = document.createElement("button");
+        markOneBtn.type = "button";
+        markOneBtn.className = "btn btn-success btn-sm";
+        markOneBtn.textContent = "✅ Đã in";
+        markOneBtn.addEventListener("click", async () => {
+          await markPrintJobsPrinted([job.id]);
+        });
+        right.appendChild(markOneBtn);
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-danger btn-sm";
+        cancelBtn.textContent = "✕ Hủy đơn";
+        cancelBtn.addEventListener("click", async () => {
+          if (!confirm(`Hủy đơn in #${job.print_code}?`)) return;
+          try {
+            const res = await fetch(`/api/admin/print-queue/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+            if (handleAdminAuthError(res.status)) return;
+            if (!res.ok) throw new Error("Không thể hủy đơn");
+            showToast(`✕ Đã hủy đơn #${job.print_code}`);
+            await fetchPrintQueue();
+          } catch (err) {
+            showToast("❌ " + err.message);
+          }
+        });
+        right.appendChild(cancelBtn);
+      }
+
+      row.append(left, right);
+      printQueueList.appendChild(row);
+    });
+  }
+
+  async function markPrintJobsPrinted(ids) {
+    try {
+      const res = await fetch("/api/admin/print-queue/mark-printed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_ids: ids }),
+      });
+      if (handleAdminAuthError(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể đánh dấu đã in");
+      state.selectedPrintJobIds.clear();
+      showToast(`✅ Đã đánh dấu ${data.updated || 0} đơn là Đã in!`);
+      await fetchPrintQueue();
+    } catch (err) {
+      showToast("❌ " + err.message);
+    }
+  }
+
+  if (printQueueFilterTabs) {
+    printQueueFilterTabs.querySelectorAll(".cat-pill-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.printQueueFilter = btn.getAttribute("data-pq-status") || "pending";
+        printQueueFilterTabs.querySelectorAll(".cat-pill-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.selectedPrintJobIds.clear();
+        fetchPrintQueue();
+      });
+    });
+  }
+
+  if (chkSelectAllPrintJobs) {
+    chkSelectAllPrintJobs.addEventListener("change", () => {
+      if (chkSelectAllPrintJobs.checked) {
+        state.printJobs.forEach((j) => state.selectedPrintJobIds.add(j.id));
+      } else {
+        state.selectedPrintJobIds.clear();
+      }
+      renderPrintQueue();
+    });
+  }
+
+  if (btnRefreshPrintQueue) {
+    btnRefreshPrintQueue.addEventListener("click", async () => {
+      await fetchPrintQueue();
+      showToast("🔄 Đã cập nhật Hàng chờ in!");
+    });
+  }
+
+  if (btnExportPrintZip) {
+    btnExportPrintZip.addEventListener("click", async () => {
+      const ids = [...state.selectedPrintJobIds];
+      btnExportPrintZip.disabled = true;
+      btnExportPrintZip.textContent = "⏳ Đang đóng gói ZIP...";
+      try {
+        const res = await fetch("/api/admin/print-queue/export-zip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ job_ids: ids }),
+        });
+        if (handleAdminAuthError(res.status)) return;
+        if (!res.ok) {
+          const errD = await res.json().catch(() => ({}));
+          throw new Error(errD.detail || "Không thể xuất file ZIP");
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `Photobooth_PrintBatch_${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast("📦 Đã tải file ZIP in cả đợt (Strip đã tự ghép đôi 1200×1800)!");
+      } catch (err) {
+        showToast("❌ " + err.message);
+      } finally {
+        btnExportPrintZip.disabled = false;
+        btnExportPrintZip.textContent = "📦 Tải file ZIP in cả đợt";
+      }
+    });
+  }
+
+  if (btnMarkPrintedBulk) {
+    btnMarkPrintedBulk.addEventListener("click", async () => {
+      const ids = [...state.selectedPrintJobIds];
+      const msg = ids.length
+        ? `Đánh dấu ${ids.length} đơn in đã chọn là "Đã in"?`
+        : 'Đánh dấu TOÀN BỘ đơn đang chờ trong hàng chờ là "Đã in"?';
+      if (!confirm(msg)) return;
+      await markPrintJobsPrinted(ids);
+    });
+  }
+
   // ---------- SSE Live Updates ----------
   function connectSSE() {
     const es = new EventSource("/api/events");
@@ -1576,6 +2038,8 @@
         if (msg.type === "frames_updated") fetchFrames();
         if (msg.type === "packages_updated" || msg.type === "settings_updated") fetchPackages();
         if (msg.type === "tether_updated") fetchTetherStatus();
+        if (msg.type === "booth_sessions_updated" || msg.type === "order_paid") fetchBoothSessions();
+        if (msg.type === "print_queue_updated") fetchPrintQueue();
       } catch (_) {}
     };
   }
@@ -1594,7 +2058,15 @@
     adminLoginGate.classList.add("hidden");
     adminAppShell.classList.remove("hidden");
 
-    await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchPackages(), fetchSessions(), fetchTetherStatus()]);
+    await Promise.all([
+      fetchInfoAndSettings(),
+      fetchFrames(),
+      fetchPackages(),
+      fetchSessions(),
+      fetchBoothSessions(),
+      fetchPrintQueue(),
+      fetchTetherStatus(),
+    ]);
     renderStage();
     if (!sseStarted) {
       sseStarted = true;
@@ -1604,6 +2076,8 @@
       tetherPollTimer = setInterval(() => {
         if (!adminAppShell.classList.contains("hidden")) {
           fetchTetherStatus();
+          fetchPrintQueue();
+          fetchBoothSessions();
         }
       }, 5000);
     }

@@ -143,6 +143,86 @@
       border-radius: 12px;
       font-weight: 600;
       font-size: 14px;
+      line-height: 1.55;
+    }
+    .expiry-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 14px;
+      border-radius: 9999px;
+      background: #FFFBEB;
+      border: 1px solid #FDE68A;
+      color: #92400E;
+      font-size: 12.5px;
+      font-weight: 700;
+      margin-bottom: 14px;
+    }
+    .print-card {
+      margin-top: 16px;
+      padding: 16px;
+      border-radius: 16px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      text-align: left;
+    }
+    .print-card h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--text);
+    }
+    .print-card p {
+      margin: 0 0 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    .copy-pills {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .copy-pill {
+      min-height: 44px;
+      border-radius: 9999px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 700;
+      font-size: 13.5px;
+      cursor: pointer;
+    }
+    .copy-pill.active {
+      background: var(--ink);
+      color: #FFFFFF;
+      border-color: var(--ink);
+    }
+    .btn-print-req {
+      width: 100%;
+      min-height: 48px;
+      border-radius: 9999px;
+      border: none;
+      background: #166534;
+      color: #FFFFFF;
+      font-weight: 700;
+      font-size: 14.5px;
+      cursor: pointer;
+    }
+    .btn-print-req:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .print-done-box {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: #ECFDF5;
+      border: 1px solid #A7F3D0;
+      color: #065F46;
+      font-size: 13.5px;
+      font-weight: 700;
+      line-height: 1.5;
     }
     .hidden { display: none; }
   </style>
@@ -167,7 +247,13 @@
       const content = document.getElementById("content");
       try {
         const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}`);
-        if (!res.ok) throw new Error("Không tìm thấy ảnh hoặc liên kết đã hết hạn.");
+        if (res.status === 410) {
+          throw new Error("Mã QR / Link đã hết hạn (chỉ có hiệu lực 24 giờ sau khi chụp).");
+        }
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.detail || "Không tìm thấy ảnh hoặc liên kết đã hết hạn.");
+        }
         const data = await res.json();
         const wOut = Number(data.width || 1200);
         const hOut = Number(data.height || 1800);
@@ -175,12 +261,24 @@
 
         content.replaceChildren();
 
+        if (data.expires_at) {
+          const expBadge = document.createElement("div");
+          expBadge.className = "expiry-badge";
+          const expDate = new Date(data.expires_at);
+          const expStr = Number.isNaN(expDate.getTime())
+            ? "24 giờ"
+            : expDate.toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" });
+          expBadge.textContent = `⏳ Link có hiệu lực 24 giờ (đến ${expStr})`;
+          content.appendChild(expBadge);
+        }
+
         const imgUrl = safeUrl(data.image_url);
         const dlUrl = safeUrl(data.download_url);
         const psDlUrl = safeUrl(data.print_sheet_download_url);
         const gifUrl = safeUrl(data.gif_url);
         const gifDlUrl = safeUrl(data.gif_download_url);
         const mp4DlUrl = safeUrl(data.mp4_download_url);
+        const processVideoDl = safeUrl(data.process_video_download_url || mp4DlUrl || gifDlUrl);
 
         let tabPhoto, tabGif, imgPhoto, imgGif;
 
@@ -196,7 +294,7 @@
           tabGif = document.createElement("button");
           tabGif.className = "media-tab";
           tabGif.type = "button";
-          tabGif.textContent = "Boomerang GIF";
+          tabGif.textContent = "Video quá trình";
 
           tabs.append(tabPhoto, tabGif);
           content.appendChild(tabs);
@@ -214,7 +312,7 @@
           imgGif = document.createElement("img");
           imgGif.className = "hidden";
           imgGif.src = gifUrl;
-          imgGif.alt = "Boomerang GIF";
+          imgGif.alt = "Video quá trình chụp";
           photoWrap.appendChild(imgGif);
         }
         content.appendChild(photoWrap);
@@ -223,8 +321,20 @@
         dlLink.className = "btn-download";
         dlLink.href = dlUrl;
         dlLink.setAttribute("download", "");
-        dlLink.textContent = `⬇️ Tải ảnh nét cao (${wOut}×${hOut}px • 300 DPI)`;
+        dlLink.textContent = `⬇️ Tải Ảnh 300 DPI (${wOut}×${hOut}px)`;
         content.appendChild(dlLink);
+
+        if (processVideoDl) {
+          const vidLink = document.createElement("a");
+          vidLink.className = "btn-gif";
+          vidLink.style.marginBottom = "10px";
+          vidLink.href = processVideoDl;
+          vidLink.setAttribute("download", "");
+          vidLink.textContent = mp4DlUrl
+            ? "🎬 Tải Video quá trình chụp (MP4)"
+            : "🎬 Tải Video quá trình chụp (GIF)";
+          content.appendChild(vidLink);
+        }
 
         if (psDlUrl) {
           const psLink = document.createElement("a");
@@ -236,28 +346,102 @@
           content.appendChild(psLink);
         }
 
-        if (gifDlUrl) {
+        if (mp4DlUrl && gifDlUrl) {
           const gifLink = document.createElement("a");
           gifLink.className = "btn-gif";
           gifLink.href = gifDlUrl;
           gifLink.setAttribute("download", "");
-          gifLink.textContent = "🎞️ Tải Boomerang GIF";
+          gifLink.textContent = "🎞️ Tải thêm Boomerang GIF";
           content.appendChild(gifLink);
         }
 
-        if (mp4DlUrl) {
-          const mp4Link = document.createElement("a");
-          mp4Link.className = "btn-gif";
-          mp4Link.style.marginTop = "10px";
-          mp4Link.href = mp4DlUrl;
-          mp4Link.setAttribute("download", "");
-          mp4Link.textContent = "🎬 Tải Video lặp MP4 (CapCut)";
-          content.appendChild(mp4Link);
+        // Batch Print Queue Request Box (for tracked BoothSession)
+        if (data.can_request_print && data.session_token) {
+          const pCard = document.createElement("div");
+          pCard.className = "print-card";
+
+          const pTitle = document.createElement("h3");
+          pTitle.textContent = "🖨️ Yêu cầu in ảnh tại quầy";
+          pCard.appendChild(pTitle);
+
+          const pBody = document.createElement("div");
+          pCard.appendChild(pBody);
+
+          function renderPrintStatus(job) {
+            pBody.replaceChildren();
+            const done = document.createElement("div");
+            done.className = "print-done-box";
+            const stText =
+              job.status === "printed"
+                ? "Đã in xong — mời bạn nhận ảnh tại quầy!"
+                : job.status === "cancelled"
+                ? "Đơn in đã hủy."
+                : "Đang trong hàng chờ in theo đợt — báo mã này cho nhân viên quầy nhé!";
+            done.textContent = `✅ Mã đơn in: #${job.print_code} (${job.copies} bản) • ${stText}`;
+            pBody.appendChild(done);
+          }
+
+          if (data.print_job && data.print_job.status !== "cancelled") {
+            renderPrintStatus(data.print_job);
+          } else {
+            const pSub = document.createElement("p");
+            pSub.textContent = "Chọn số bản muốn in rồi gửi về quầy để nhận ảnh giấy 300 DPI sắc nét.";
+            pBody.appendChild(pSub);
+
+            let selectedCopies = 1;
+            const pills = document.createElement("div");
+            pills.className = "copy-pills";
+            [1, 2, 3].forEach((n) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "copy-pill" + (n === 1 ? " active" : "");
+              btn.textContent = `${n} bản`;
+              btn.addEventListener("click", () => {
+                selectedCopies = n;
+                pills.querySelectorAll(".copy-pill").forEach((b) => b.classList.remove("active"));
+                btn.classList.add("active");
+              });
+              pills.appendChild(btn);
+            });
+            pBody.appendChild(pills);
+
+            const reqBtn = document.createElement("button");
+            reqBtn.type = "button";
+            reqBtn.className = "btn-print-req";
+            reqBtn.textContent = "🖨️ Gửi yêu cầu in ảnh";
+            const msgEl = document.createElement("div");
+            msgEl.style.fontSize = "12.5px";
+            msgEl.style.marginTop = "8px";
+            msgEl.style.color = "#991B1B";
+
+            reqBtn.addEventListener("click", async () => {
+              reqBtn.disabled = true;
+              reqBtn.textContent = "⏳ Đang gửi về quầy in...";
+              msgEl.textContent = "";
+              try {
+                const pr = await fetch(`/api/sessions/${encodeURIComponent(data.session_token)}/request-print`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ copies: selectedCopies }),
+                });
+                const pd = await pr.json().catch(() => ({}));
+                if (!pr.ok) throw new Error(pd.detail || "Không thể gửi yêu cầu in.");
+                renderPrintStatus(pd.print_job);
+              } catch (e) {
+                msgEl.textContent = "⚠️ " + e.message;
+                reqBtn.disabled = false;
+                reqBtn.textContent = "🖨️ Gửi yêu cầu in ảnh";
+              }
+            });
+            pBody.append(reqBtn, msgEl);
+          }
+
+          content.appendChild(pCard);
         }
 
         const tip = document.createElement("div");
         tip.className = "tip";
-        tip.textContent = 'Mẹo trên iPhone/Safari: bạn cũng có thể nhấn giữ trực tiếp vào ảnh/GIF rồi chọn "Lưu vào Ảnh".';
+        tip.textContent = 'Mẹo trên iPhone/Safari: bạn cũng có thể nhấn giữ trực tiếp vào ảnh rồi chọn "Lưu vào Ảnh".';
         content.appendChild(tip);
 
         if (tabPhoto && tabGif && imgPhoto && imgGif) {

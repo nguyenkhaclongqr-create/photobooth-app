@@ -6,30 +6,64 @@
       css: "none",
       rosyOverlay: 0,
       warmOverlay: 0,
+      coolOverlay: 0,
     },
-    korean_rosy: {
-      label: "🌸 Sáng hồng Hàn Quốc",
-      css: "brightness(1.09) contrast(0.95) saturate(1.12)",
-      rosyOverlay: 0.11,
+    bw_korean: {
+      label: "🖤 B&W Hàn Quốc",
+      css: "grayscale(1) contrast(1.18) brightness(1.06)",
+      rosyOverlay: 0,
       warmOverlay: 0,
+      coolOverlay: 0,
     },
-    warm_vintage: {
-      label: "🎞️ Vintage ấm",
+    peach_soft: {
+      label: "🍑 Peach Soft",
+      css: "brightness(1.08) contrast(0.95) saturate(1.12)",
+      rosyOverlay: 0.12,
+      warmOverlay: 0,
+      coolOverlay: 0,
+    },
+    vintage_film: {
+      label: "🎞️ Vintage Film",
       css: "brightness(1.03) contrast(0.96) saturate(0.84) sepia(0.24)",
       rosyOverlay: 0,
-      warmOverlay: 0.12,
+      warmOverlay: 0.13,
+      coolOverlay: 0,
+    },
+    cool_tone: {
+      label: "❄️ Cool Tone",
+      css: "brightness(1.05) contrast(1.08) saturate(0.96)",
+      rosyOverlay: 0,
+      warmOverlay: 0,
+      coolOverlay: 0.11,
+    },
+    // Backwards-compatible aliases
+    korean_rosy: {
+      label: "🍑 Peach Soft",
+      css: "brightness(1.08) contrast(0.95) saturate(1.12)",
+      rosyOverlay: 0.12,
+      warmOverlay: 0,
+      coolOverlay: 0,
+    },
+    warm_vintage: {
+      label: "🎞️ Vintage Film",
+      css: "brightness(1.03) contrast(0.96) saturate(0.84) sepia(0.24)",
+      rosyOverlay: 0,
+      warmOverlay: 0.13,
+      coolOverlay: 0,
     },
     bw_classic: {
-      label: "🖤 Đen trắng",
-      css: "grayscale(1) contrast(1.22) brightness(1.03)",
+      label: "🖤 B&W Hàn Quốc",
+      css: "grayscale(1) contrast(1.18) brightness(1.06)",
       rosyOverlay: 0,
       warmOverlay: 0,
+      coolOverlay: 0,
     },
     clean_fresh: {
-      label: "💎 Trong trẻo",
-      css: "brightness(1.07) contrast(1.08) saturate(1.06)",
+      label: "❄️ Cool Tone",
+      css: "brightness(1.05) contrast(1.08) saturate(0.96)",
       rosyOverlay: 0,
       warmOverlay: 0,
+      coolOverlay: 0.11,
     },
   };
 
@@ -72,7 +106,12 @@
     pendingOrder: null, // {order_code, frame_id}
     exporting: false,
 
-    // Live camera state
+    // Live camera & Mall Booth session state
+    boothToken: null,
+    boothSession: null,
+    captureEnded: false,
+    autoShooting: false,
+    frameSelectTimeLeftSec: 90,
     mediaStream: null,
     facingMode: "user",
     mirror: true,
@@ -108,7 +147,13 @@
   const btnOpenAlbum = document.getElementById("btnOpenAlbum");
   const albumCountBadge = document.getElementById("albumCountBadge");
 
-  // DOM: Shoot Packages & Timer Bar
+  // DOM: 5-Step Mall Booth Stepper & Shoot Packages
+  const boothStepper = document.getElementById("boothStepper");
+  const boothSessionBadge = document.getElementById("boothSessionBadge");
+  const captureLockedBanner = document.getElementById("captureLockedBanner");
+  const frameSelectTimerPill = document.getElementById("frameSelectTimerPill");
+  const stepPackages = document.getElementById("stepPackages");
+  const stepIntake = document.getElementById("stepIntake");
   const activePackagePill = document.getElementById("activePackagePill");
   const packageGrid = document.getElementById("packageGrid");
   const packageSessionTimerBar = document.getElementById("packageSessionTimerBar");
@@ -128,6 +173,9 @@
   const cameraPlaceholder = document.getElementById("cameraPlaceholder");
   const cameraFlash = document.getElementById("cameraFlash");
   const cameraCountdown = document.getElementById("cameraCountdown");
+  const shotReviewOverlay = document.getElementById("shotReviewOverlay");
+  const shotReviewImg = document.getElementById("shotReviewImg");
+  const shotReviewBadge = document.getElementById("shotReviewBadge");
   const camFilterBadge = document.getElementById("camFilterBadge");
   const btnStartCamera = document.getElementById("btnStartCamera");
   const btnStopCamera = document.getElementById("btnStopCamera");
@@ -136,6 +184,7 @@
   const timerRow = document.getElementById("timerRow");
   const liveFilterRow = document.getElementById("liveFilterRow");
   const btnCapture = document.getElementById("btnCapture");
+  const btnAutoShoot = document.getElementById("btnAutoShoot");
   const captureCanvas = document.getElementById("captureCanvas");
 
   // DOM: Upload & Photo Tray
@@ -191,6 +240,7 @@
   const exportModal = document.getElementById("exportModal");
   const exportModalTitle = document.getElementById("exportModalTitle");
   const exportSizePill = document.getElementById("exportSizePill");
+  const exportExpiryBadge = document.getElementById("exportExpiryBadge");
   const btnPrintSheetDownload = document.getElementById("btnPrintSheetDownload");
   const btnCloseExportModal = document.getElementById("btnCloseExportModal");
   const tabExportPhoto = document.getElementById("tabExportPhoto");
@@ -388,9 +438,125 @@
     appShell.classList.remove("hidden");
 
     await Promise.all([fetchModes(), fetchPackages(), fetchFrames(), fetchSessions(false), fetchAlbum()]);
+    await initBoothSession(false);
     if (!sseConnected) {
       sseConnected = true;
       connectSSE();
+    }
+  }
+
+  // ---------- 5-Step Mall Photobooth Session State Machine ----------
+  let frameSelectTimerInterval = null;
+
+  function stopFrameSelectTimer() {
+    if (frameSelectTimerInterval) {
+      clearInterval(frameSelectTimerInterval);
+      frameSelectTimerInterval = null;
+    }
+  }
+
+  function startFrameSelectTimer() {
+    stopFrameSelectTimer();
+    state.frameSelectTimeLeftSec = 90;
+    const renderTick = () => {
+      if (!frameSelectTimerPill) return;
+      frameSelectTimerPill.textContent = `⏱️ Nhắc chọn khung: ${formatMMSS(state.frameSelectTimeLeftSec)}`;
+      frameSelectTimerPill.classList.toggle("low", state.frameSelectTimeLeftSec <= 20);
+    };
+    renderTick();
+    frameSelectTimerInterval = setInterval(() => {
+      if (state.frameSelectTimeLeftSec <= 1) {
+        state.frameSelectTimeLeftSec = 0;
+        renderTick();
+        stopFrameSelectTimer();
+        showToast("⏰ Hết 90 giây nhắc chọn khung — bạn hãy bấm Ghép ảnh & Tạo mã QR nhé!");
+        return;
+      }
+      state.frameSelectTimeLeftSec -= 1;
+      renderTick();
+    }, 1000);
+  }
+
+  function getActiveBoothStepNumber() {
+    const st = (state.boothSession && state.boothSession.status) || "created";
+    if (st === "completed") return 5;
+    if (st === "capture_ended" || state.captureEnded) return 4;
+    if (st === "paid" || st === "capturing") return 3;
+    if (st === "package_selected") return 2;
+    return 1;
+  }
+
+  function syncBoothStepperUI() {
+    const activeStep = getActiveBoothStepNumber();
+    if (boothStepper) {
+      boothStepper.querySelectorAll(".stepper-item").forEach((el) => {
+        const step = Number(el.getAttribute("data-step") || 1);
+        el.classList.toggle("done", step < activeStep);
+        el.classList.toggle("active", step === activeStep);
+      });
+    }
+    if (boothSessionBadge) {
+      boothSessionBadge.textContent = state.boothToken
+        ? `Phiên #${state.boothToken.slice(0, 6).toUpperCase()}`
+        : "Phiên chụp mới";
+    }
+
+    const locked = Boolean(state.captureEnded || (state.boothSession && ["capture_ended", "completed"].includes(state.boothSession.status)));
+    state.captureEnded = locked;
+    if (stepPackages) stepPackages.classList.toggle("hidden", locked);
+    if (stepIntake) stepIntake.classList.toggle("hidden", locked);
+    if (captureLockedBanner) captureLockedBanner.classList.toggle("hidden", !locked);
+  }
+
+  async function initBoothSession(forceNew = false) {
+    stopFrameSelectTimer();
+    state.captureEnded = false;
+    state.autoShooting = false;
+
+    const params = new URLSearchParams(window.location.search);
+    const urlBooth = !forceNew ? (params.get("booth") || "").trim() : "";
+
+    try {
+      if (urlBooth) {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(urlBooth)}`);
+        if (res.ok) {
+          const data = await res.json();
+          state.boothSession = data.session;
+          state.boothToken = data.session.session_token;
+          state.cameraSessionId = data.session.photo_folder_id || null;
+          if (data.session.photo_folder_id) {
+            state.selectedSessionId = data.session.photo_folder_id;
+          }
+          if (data.package) {
+            applySelectedPackage(data.package, false);
+          }
+          if (["capture_ended", "completed"].includes(data.session.status)) {
+            state.captureEnded = true;
+            stopCamera();
+            if (data.session.status === "capture_ended") startFrameSelectTimer();
+          }
+          await fetchSessions(false);
+          syncBoothStepperUI();
+          showToast(`🎫 Đã kết nối phiên chụp #${state.boothToken.slice(0, 6).toUpperCase()}!`);
+          return;
+        }
+      }
+
+      const res = await fetch("/api/sessions/start", { method: "POST" });
+      if (handleAuthFailure(res.status)) return;
+      if (res.ok) {
+        const data = await res.json();
+        state.boothSession = data.session;
+        state.boothToken = data.session.session_token;
+        state.cameraSessionId = data.session.photo_folder_id || null;
+        if (forceNew) {
+          window.history.replaceState({}, "", "/");
+        }
+        syncBoothStepperUI();
+      }
+    } catch (e) {
+      console.error(e);
+      syncBoothStepperUI();
     }
   }
 
@@ -612,15 +778,132 @@
       card.append(topRow, specs, desc);
 
       card.addEventListener("click", () => {
-        if (locked) {
-          openVietqrForPackage(pkg);
+        if (state.captureEnded) {
+          showToast("🔒 Phiên chụp đã kết thúc, không thể đổi gói chụp.");
           return;
         }
-        applySelectedPackage(pkg, true);
+        handleSelectPackageStep(pkg);
       });
 
       packageGrid.appendChild(card);
     });
+  }
+
+  async function handleSelectPackageStep(pkg) {
+    if (!state.boothToken) {
+      if (isPackageLocked(pkg)) {
+        openVietqrForPackage(pkg);
+      } else {
+        applySelectedPackage(pkg, true);
+      }
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.boothToken)}/select-package`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ package_id: pkg.id }),
+      });
+      if (handleAuthFailure(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể chọn gói chụp");
+
+      if (data.session) {
+        state.boothSession = data.session;
+        state.cameraSessionId = data.session.photo_folder_id || state.cameraSessionId;
+      }
+
+      if (data.unlocked || data.free || data.already_paid) {
+        state.unlockedPackageIds.add(pkg.id);
+        applySelectedPackage(pkg, true);
+        syncBoothStepperUI();
+        if (stepIntake) stepIntake.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+
+      syncBoothStepperUI();
+      openVietqrModalForSessionPackage(pkg, data.order, data.payment);
+    } catch (err) {
+      showToast("❌ " + err.message);
+    }
+  }
+
+  function openVietqrModalForSessionPackage(pkg, ord, pay) {
+    state.pendingOrder = { order_code: ord.order_code, package_id: pkg.id, booth_token: state.boothToken };
+
+    vietqrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
+    vietqrFrameName.textContent = pkg.name;
+    vietqrAmount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
+    vietqrBankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
+    vietqrAccountName.textContent = pay.account_name || "-";
+    vietqrOrderCode.textContent = ord.order_code;
+    vietqrStatusPill.textContent = "⏳ Đang chờ thanh toán (QR hoặc tiền mặt tại quầy)...";
+    vietqrStatusPill.classList.remove("ready");
+
+    if (pay.checkout_url) {
+      btnPayosCheckout.href = safeUrl(pay.checkout_url);
+      btnPayosCheckout.classList.remove("hidden");
+    } else {
+      btnPayosCheckout.classList.add("hidden");
+    }
+
+    vietqrModal.classList.remove("hidden");
+    stopVietqrPolling();
+    vietqrPollTimer = setInterval(async () => {
+      if (!state.pendingOrder) return;
+      await checkPendingSessionPayment(pkg);
+    }, 2500);
+  }
+
+  async function checkPendingSessionPayment(pkg) {
+    if (!state.pendingOrder) return;
+    try {
+      let paidNow = false;
+      if (state.pendingOrder.booth_token) {
+        const sRes = await fetch(`/api/sessions/${encodeURIComponent(state.pendingOrder.booth_token)}`);
+        if (sRes.ok) {
+          const sData = await sRes.json();
+          if (sData.session) {
+            state.boothSession = sData.session;
+            if (["paid", "capturing", "capture_ended", "completed"].includes(sData.session.status)) {
+              paidNow = true;
+            }
+          }
+        }
+      }
+      if (!paidNow && state.pendingOrder.order_code) {
+        const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`);
+        if (stRes.ok) {
+          const stData = await stRes.json();
+          if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
+            paidNow = true;
+          } else if (stData.order && stData.order.status === "expired") {
+            vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
+            stopVietqrPolling();
+            return;
+          }
+        }
+      }
+      if (paidNow) {
+        const paidPkgId = state.pendingOrder.package_id;
+        state.unlockedPackageIds.add(paidPkgId);
+        if (state.boothSession && state.boothSession.status === "package_selected") {
+          state.boothSession.status = "paid";
+        }
+        vietqrStatusPill.textContent = "✅ Đã nhận thanh toán! Mời bạn vào chụp ảnh...";
+        vietqrStatusPill.classList.add("ready");
+        stopVietqrPolling();
+        setTimeout(() => {
+          closeVietqrModal();
+          const matched = state.packages.find((p) => p.id === paidPkgId) || pkg;
+          applySelectedPackage(matched, true);
+          syncBoothStepperUI();
+          if (stepIntake) stepIntake.scrollIntoView({ behavior: "smooth", block: "start" });
+          showToast(`🎉 Thanh toán thành công ${matched.name}! Bật Camera và chụp ngay.`);
+        }, 650);
+      }
+    } catch (_) {}
   }
 
   async function openVietqrForPackage(pkg) {
@@ -1000,6 +1283,7 @@
       cameraPlaceholder.classList.add("hidden");
       btnStopCamera.classList.remove("hidden");
       btnCapture.disabled = false;
+      if (btnAutoShoot) btnAutoShoot.disabled = false;
       applyLiveVideoFilter();
       if (!state.pkgTimerRunning && getSelectedPackage()) {
         startPackageSessionTimer();
@@ -1011,6 +1295,12 @@
   }
 
   function stopCamera() {
+    state.autoShooting = false;
+    if (btnAutoShoot) {
+      btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)";
+      btnAutoShoot.disabled = true;
+    }
+    if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
     if (state.mediaStream) {
       state.mediaStream.getTracks().forEach((t) => t.stop());
       state.mediaStream = null;
@@ -1028,7 +1318,7 @@
     state.mirror = !state.mirror;
     cameraVideo.classList.toggle("mirrored", state.mirror);
     btnToggleMirror.classList.toggle("active", state.mirror);
-    btnToggleMirror.textContent = state.mirror ? "🪞 Lật gương: BẬT" : "🪞 Lật gương: TẮT";
+    btnToggleMirror.textContent = state.mirror ? "🪞 Lật gương Live: BẬT" : "🪞 Lật gương Live: TẮT";
   });
 
   btnSwitchCam.addEventListener("click", () => {
@@ -1037,12 +1327,12 @@
       state.mirror = false;
       cameraVideo.classList.remove("mirrored");
       btnToggleMirror.classList.remove("active");
-      btnToggleMirror.textContent = "🪞 Lật gương: TẮT";
+      btnToggleMirror.textContent = "🪞 Lật gương Live: TẮT";
     } else if (state.facingMode === "user" && !state.mirror) {
       state.mirror = true;
       cameraVideo.classList.add("mirrored");
       btnToggleMirror.classList.add("active");
-      btnToggleMirror.textContent = "🪞 Lật gương: BẬT";
+      btnToggleMirror.textContent = "🪞 Lật gương Live: BẬT";
     }
     if (state.mediaStream) startCamera();
   });
@@ -1068,16 +1358,31 @@
     if (sec <= 0) return;
     cameraCountdown.classList.remove("hidden");
     for (let i = sec; i >= 1; i--) {
+      if (state.captureEnded || !state.mediaStream) {
+        cameraCountdown.classList.add("hidden");
+        return;
+      }
       cameraCountdown.textContent = String(i);
-      playCountdownBeep(i === 1);
+      // Mall booth standard: crisp countdown beep on final 3 seconds
+      if (i <= 3) {
+        playCountdownBeep(i === 1);
+      }
       await new Promise((r) => setTimeout(r, 950));
     }
     cameraCountdown.classList.add("hidden");
   }
 
   async function captureCameraFrame() {
-    if (!state.mediaStream || state.capturing) return;
-    if (!state.pkgTimerRunning && getSelectedPackage()) {
+    if (!state.mediaStream || state.capturing || state.captureEnded) return false;
+    const activePkg = getSelectedPackage();
+    if (state.pricingEnabled && state.boothSession && !["paid", "capturing"].includes(state.boothSession.status)) {
+      if (activePkg && isPackageLocked(activePkg)) {
+        showToast("💳 Vui lòng chọn gói và hoàn tất thanh toán trước khi chụp!");
+        handleSelectPackageStep(activePkg);
+        return false;
+      }
+    }
+    if (!state.pkgTimerRunning && activePkg) {
       startPackageSessionTimer();
     }
     state.capturing = true;
@@ -1085,6 +1390,7 @@
 
     try {
       await runCountdown(state.timerSeconds);
+      if (state.captureEnded || !state.mediaStream) return false;
 
       const vw = cameraVideo.videoWidth || 1280;
       const vh = cameraVideo.videoHeight || 960;
@@ -1092,17 +1398,15 @@
       captureCanvas.height = vh;
       const cctx = captureCanvas.getContext("2d");
 
+      // Mall booth mirror rule: Live <video> is mirrored for posing,
+      // while captured / 300 DPI output is ALWAYS un-mirrored (true orientation, readable text).
       const filterDef = FILTERS[state.cameraFilter] || FILTERS.original;
       cctx.save();
       cctx.filter = filterDef.css;
-      if (state.mirror) {
-        cctx.translate(vw, 0);
-        cctx.scale(-1, 1);
-      }
       cctx.drawImage(cameraVideo, 0, 0, vw, vh);
       cctx.restore();
 
-      // Subtle tint overlay matching Korean Rosy / Warm Vintage
+      // Subtle tint overlay matching Korean presets
       if (filterDef.rosyOverlay > 0) {
         cctx.save();
         cctx.fillStyle = `rgba(255, 214, 228, ${filterDef.rosyOverlay})`;
@@ -1113,10 +1417,29 @@
         cctx.fillStyle = `rgba(255, 226, 178, ${filterDef.warmOverlay})`;
         cctx.fillRect(0, 0, vw, vh);
         cctx.restore();
+      } else if (filterDef.coolOverlay > 0) {
+        cctx.save();
+        cctx.fillStyle = `rgba(205, 232, 255, ${filterDef.coolOverlay})`;
+        cctx.fillRect(0, 0, vw, vh);
+        cctx.restore();
       }
 
       playShutterSound();
       triggerFlashEffect();
+
+      // Instant 1.5-second shot review overlay while uploading in parallel
+      const reviewPromise = (async () => {
+        if (shotReviewOverlay && shotReviewImg) {
+          shotReviewImg.src = captureCanvas.toDataURL("image/jpeg", 0.86);
+          if (shotReviewBadge) {
+            const targetShots = activePkg ? activePkg.shot_count : 4;
+            shotReviewBadge.textContent = `✨ Tấm #${state.pkgShotsTaken + 1} / ${targetShots} • Xem lại 1.5s`;
+          }
+          shotReviewOverlay.classList.remove("hidden");
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
+      })();
 
       const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.92));
       const fd = new FormData();
@@ -1124,14 +1447,30 @@
       if (state.cameraSessionId) {
         fd.append("session_id", state.cameraSessionId);
       }
+      if (state.boothToken) {
+        fd.append("session_token", state.boothToken);
+      }
 
-      const res = await fetch("/api/camera-capture", { method: "POST", body: fd });
-      if (handleAuthFailure(res.status)) return;
+      const [res] = await Promise.all([
+        fetch("/api/camera-capture", { method: "POST", body: fd }),
+        reviewPromise,
+      ]);
+      if (handleAuthFailure(res.status)) return false;
       const data = await res.json();
+      if (res.status === 409) {
+        state.captureEnded = true;
+        stopCamera();
+        syncBoothStepperUI();
+        throw new Error(data.detail || "Phiên chụp đã kết thúc, không thể nhận thêm ảnh.");
+      }
       if (!res.ok) throw new Error(data.detail || "Không thể lưu ảnh chụp");
 
       state.cameraSessionId = data.session_id;
       state.selectedSessionId = data.session_id;
+      if (state.boothSession && state.boothSession.status !== "capture_ended" && state.boothSession.status !== "completed") {
+        state.boothSession.status = "capturing";
+        syncBoothStepperUI();
+      }
 
       await fetchSessions(false);
       // Auto-select newly captured photo if under slot limit
@@ -1143,34 +1482,87 @@
       updatePackageTimerUI();
       renderPhotos();
       await renderPreview();
-      const activePkg = getSelectedPackage();
       const targetShots = activePkg ? activePkg.shot_count : (getSelectedSession()?.photos.length || 1);
       showToast(`📸 Đã chụp tấm #${state.pkgShotsTaken} / ${targetShots}!`);
+      return true;
     } catch (err) {
+      if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
       showToast("❌ Lỗi chụp ảnh: " + err.message);
+      return false;
     } finally {
       state.capturing = false;
-      btnCapture.disabled = !state.mediaStream;
+      btnCapture.disabled = !state.mediaStream || state.captureEnded;
     }
   }
 
   btnCapture.addEventListener("click", captureCameraFrame);
 
+  if (btnAutoShoot) {
+    btnAutoShoot.addEventListener("click", async () => {
+      if (!state.mediaStream || state.captureEnded) return;
+      if (state.autoShooting) {
+        state.autoShooting = false;
+        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)";
+        showToast("⏸ Đã dừng chụp tự động.");
+        return;
+      }
+      const pkg = getSelectedPackage();
+      const targetShots = pkg ? pkg.shot_count : 4;
+      state.autoShooting = true;
+      btnAutoShoot.textContent = "⏹ Dừng chụp tự động";
+      try {
+        while (state.autoShooting && state.mediaStream && !state.captureEnded && state.pkgShotsTaken < targetShots) {
+          if (state.pkgTimeLeftSec <= 0) break;
+          const ok = await captureCameraFrame();
+          if (!ok) break;
+        }
+        if (state.pkgShotsTaken >= targetShots && !state.captureEnded) {
+          showToast(`🎉 Đã chụp xong đủ ${targetShots} tấm! Hãy bấm "Chọn khung (Kết thúc chụp)"!`);
+        }
+      } finally {
+        state.autoShooting = false;
+        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)";
+      }
+    });
+  }
+
   // ---------- Upload Multiple Photos ----------
   async function uploadSelectedFiles(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
+    if (state.captureEnded) {
+      showToast("🔒 Phiên chụp đã kết thúc, không thể tải thêm ảnh.");
+      uploadPhotosInput.value = "";
+      return;
+    }
     showToast(`⏳ Đang tải lên ${files.length} ảnh...`);
 
     try {
       const fd = new FormData();
       files.forEach((f) => fd.append("files", f));
+      if (state.cameraSessionId) {
+        fd.append("session_id", state.cameraSessionId);
+      }
+      if (state.boothToken) {
+        fd.append("session_token", state.boothToken);
+      }
       const res = await fetch("/api/upload-photos", { method: "POST", body: fd });
       if (handleAuthFailure(res.status)) return;
       const data = await res.json();
+      if (res.status === 409) {
+        state.captureEnded = true;
+        stopCamera();
+        syncBoothStepperUI();
+        throw new Error(data.detail || "Phiên chụp đã kết thúc.");
+      }
       if (!res.ok) throw new Error(data.detail || "Không thể tải ảnh lên");
 
+      state.cameraSessionId = data.session_id;
       state.selectedSessionId = data.session_id;
+      if (state.boothSession && !["capture_ended", "completed"].includes(state.boothSession.status)) {
+        state.boothSession.status = "capturing";
+        syncBoothStepperUI();
+      }
       await fetchSessions(false);
       const needed = getRequiredSlotCount();
       state.selectedPhotos = (data.files || []).slice(0, needed);
@@ -1441,7 +1833,28 @@
     renderPreview();
   });
 
-  btnGoToFrame.addEventListener("click", () => {
+  btnGoToFrame.addEventListener("click", async () => {
+    // Mall Photobooth Step 4: Clicking "Chọn khung" permanently ends capture, turns off camera & starts 90s reminder
+    state.autoShooting = false;
+    stopPackageSessionTimer();
+    stopCamera();
+
+    if (state.boothToken) {
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(state.boothToken)}/finish-capture`, {
+          method: "POST",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.session) state.boothSession = data.session;
+        }
+      } catch (_) {}
+    }
+
+    state.captureEnded = true;
+    syncBoothStepperUI();
+    startFrameSelectTimer();
+
     const session = getSelectedSession();
     const needed = getRequiredSlotCount();
     if (session && state.selectedPhotos.length < needed) {
@@ -1449,6 +1862,7 @@
       renderPhotos();
       renderPreview();
     }
+    showToast("🔒 Đã kết thúc chụp & tắt Camera! Chọn khung, Filter màu rồi bấm Ghép ảnh nhé.");
     stepStudio.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
@@ -1973,6 +2387,9 @@
         } else if (filterDef.warmOverlay > 0) {
           ctx.fillStyle = `rgba(255, 226, 178, ${filterDef.warmOverlay})`;
           ctx.fillRect(sx, sy, sw, sh);
+        } else if (filterDef.coolOverlay > 0) {
+          ctx.fillStyle = `rgba(205, 232, 255, ${filterDef.coolOverlay})`;
+          ctx.fillRect(sx, sy, sw, sh);
         }
       } else {
         ctx.fillStyle = "#F4F2EC";
@@ -2235,10 +2652,10 @@
       return;
     }
     btnExport.disabled = false;
-    btnExport.textContent = "✨ XUẤT ẢNH & TẠO MÃ QR";
+    btnExport.textContent = "✨ GHÉP ẢNH & TẠO MÃ QR";
   }
 
-  function showExportModalWithData(data, titleText = "🎉 Bộ ảnh & Boomerang đã sẵn sàng!") {
+  function showExportModalWithData(data, titleText = "🎉 Ảnh & Video quá trình chụp đã sẵn sàng!") {
     exportModalTitle.textContent = titleText;
     exportResultImg.src = data.image_url;
     exportQrImg.src = data.qr_data_uri;
@@ -2255,6 +2672,9 @@
     const hOut = Number(data.height || 1800);
     const fmtLabel = wOut <= 700 ? "2×6 Strip" : "4×6 Sheet";
     exportSizePill.textContent = `✓ ${wOut}×${hOut}px (${fmtLabel} • 300 DPI)`;
+    if (exportExpiryBadge) {
+      exportExpiryBadge.textContent = "⏳ Link có hiệu lực 24 giờ";
+    }
 
     if (data.print_sheet_download_url) {
       btnPrintSheetDownload.href = safeUrl(data.print_sheet_download_url);
@@ -2317,7 +2737,10 @@
         cropsPayload.push({ zoom: c.zoom, offset_x: c.offset_x, offset_y: c.offset_y });
       }
 
-      const res = await fetch("/api/export", {
+      const endpoint = state.boothToken
+        ? `/api/sessions/${encodeURIComponent(state.boothToken)}/complete`
+        : "/api/export";
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2345,6 +2768,11 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không thể xuất ảnh");
 
+      if (data.session) {
+        state.boothSession = data.session;
+      }
+      stopFrameSelectTimer();
+      syncBoothStepperUI();
       showExportModalWithData(data);
       fetchAlbum();
     } catch (err) {
@@ -2360,13 +2788,16 @@
     if (e.target === exportModal) exportModal.classList.add("hidden");
   });
   btnPrintPhoto.addEventListener("click", () => window.print());
-  btnNewTurn.addEventListener("click", () => {
+  btnNewTurn.addEventListener("click", async () => {
     exportModal.classList.add("hidden");
     state.selectedPhotos = [];
     state.cameraSessionId = null;
     state.stickers = [];
     state.selectedStickerId = null;
+    state.pkgShotsTaken = 0;
+    state.captureEnded = false;
     updateStickerControlsUI();
+    await initBoothSession(true);
     renderPhotos();
     renderPreview();
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -2473,6 +2904,15 @@
         } else if (msg.type === "settings_updated" || msg.type === "order_paid") {
           fetchModes();
           fetchPackages();
+          if (state.pendingOrder && state.pendingOrder.booth_token) {
+            const matchedPkg = state.packages.find((p) => p.id === state.pendingOrder.package_id);
+            if (matchedPkg) checkPendingSessionPayment(matchedPkg);
+          }
+        } else if (msg.type === "booth_sessions_updated") {
+          if (state.pendingOrder && state.pendingOrder.booth_token) {
+            const matchedPkg = state.packages.find((p) => p.id === state.pendingOrder.package_id);
+            if (matchedPkg) checkPendingSessionPayment(matchedPkg);
+          }
         }
       } catch (_) {}
     };

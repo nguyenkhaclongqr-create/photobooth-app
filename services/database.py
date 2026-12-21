@@ -2,7 +2,7 @@ import json
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import bcrypt
@@ -186,6 +186,55 @@ class ExportRecord(Base):
     user_name = Column(String(150), nullable=True)
     footer_text = Column(String(200), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class BoothSession(Base):
+    __tablename__ = "sessions"
+
+    id = Column(String(64), primary_key=True)
+    session_token = Column(String(32), unique=True, index=True, nullable=False)
+    status = Column(String(32), default="created", index=True, nullable=False)
+    user_id = Column(String(64), index=True, nullable=True)
+    package_id = Column(String(64), nullable=True)
+    frame_id = Column(String(64), nullable=True)
+    filter_preset = Column(String(32), default="original", nullable=False)
+    photo_folder_id = Column(String(128), index=True, nullable=True)
+    order_code = Column(String(32), index=True, nullable=True)
+    export_id = Column(String(64), nullable=True)
+    result_image_url = Column(String(1000), nullable=True)
+    result_filename = Column(String(255), nullable=True)
+    process_video_url = Column(String(1000), nullable=True)
+    process_video_filename = Column(String(255), nullable=True)
+    format_type = Column(String(32), default="sheet_4x6", nullable=False)
+    result_width = Column(Integer, default=1200, nullable=False)
+    result_height = Column(Integer, default=1800, nullable=False)
+    footer_text = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    paid_at = Column(DateTime, nullable=True)
+    capture_ended_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+
+
+class PrintJob(Base):
+    __tablename__ = "print_jobs"
+
+    id = Column(String(64), primary_key=True)
+    print_code = Column(String(16), unique=True, index=True, nullable=False)
+    session_token = Column(String(32), index=True, nullable=False)
+    image_url = Column(String(1000), nullable=False)
+    filename = Column(String(255), nullable=True)
+    format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
+    copies = Column(Integer, default=1, nullable=False)
+    status = Column(String(24), default="pending", index=True, nullable=False)  # pending / printed / cancelled
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    printed_at = Column(DateTime, nullable=True)
 
 
 def init_db() -> None:
@@ -1575,3 +1624,353 @@ def delete_db_export(export_id: str, user_id: str, user_email: str = "", google_
         db.delete(row)
         db.commit()
         return snap
+
+
+# ---------- Mall Photobooth Session State Machine (`sessions`) ----------
+
+def _iso_utc(dt: Optional[datetime]) -> str:
+    if not dt:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat(timespec="seconds")
+
+
+def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    is_expired = False
+    if s.expires_at:
+        exp = s.expires_at if s.expires_at.tzinfo else s.expires_at.replace(tzinfo=timezone.utc)
+        is_expired = now > exp
+    return {
+        "id": s.id,
+        "session_token": s.session_token,
+        "status": s.status,
+        "user_id": s.user_id or "",
+        "package_id": s.package_id or "",
+        "frame_id": s.frame_id or "",
+        "filter_preset": s.filter_preset or "original",
+        "photo_folder_id": s.photo_folder_id or "",
+        "order_code": s.order_code or "",
+        "export_id": s.export_id or "",
+        "result_image_url": s.result_image_url or "",
+        "result_filename": s.result_filename or "",
+        "process_video_url": s.process_video_url or "",
+        "process_video_filename": s.process_video_filename or "",
+        "format_type": s.format_type or "sheet_4x6",
+        "result_width": int(s.result_width or 1200),
+        "result_height": int(s.result_height or 1800),
+        "footer_text": s.footer_text or "",
+        "created_at": _iso_utc(s.created_at),
+        "updated_at": _iso_utc(s.updated_at),
+        "paid_at": _iso_utc(s.paid_at),
+        "capture_ended_at": _iso_utc(s.capture_ended_at),
+        "completed_at": _iso_utc(s.completed_at),
+        "expires_at": _iso_utc(s.expires_at),
+        "is_expired": is_expired,
+    }
+
+
+def create_booth_session(user_id: Optional[str] = None) -> Dict[str, Any]:
+    import secrets as _secrets
+    with SessionLocal() as db:
+        token = ""
+        for _ in range(20):
+            cand = _secrets.token_hex(6)  # 12 unpredictable hex chars
+            if not db.query(BoothSession).filter(BoothSession.session_token == cand).first():
+                token = cand
+                break
+        if not token:
+            token = uuid.uuid4().hex[:12]
+        folder_id = f"Booth_{token}"
+        row = BoothSession(
+            id=f"bs_{uuid.uuid4().hex[:12]}",
+            session_token=token,
+            status="created",
+            user_id=(user_id or "").strip() or None,
+            photo_folder_id=folder_id,
+            filter_preset="original",
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def get_booth_session(session_token: str) -> Optional[Dict[str, Any]]:
+    tok = (session_token or "").strip()
+    if not tok:
+        return None
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == tok).first()
+        return _booth_session_to_dict(row) if row else None
+
+
+def get_booth_session_by_folder(folder_id: str) -> Optional[Dict[str, Any]]:
+    fid = (folder_id or "").strip()
+    if not fid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.photo_folder_id == fid).first()
+        return _booth_session_to_dict(row) if row else None
+
+
+def get_booth_session_by_order_code(order_code: str) -> Optional[Dict[str, Any]]:
+    code = (order_code or "").strip().upper()
+    if not code:
+        return None
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.order_code == code).first()
+        return _booth_session_to_dict(row) if row else None
+
+
+def list_booth_sessions(limit: int = 30) -> List[Dict[str, Any]]:
+    with SessionLocal() as db:
+        rows = db.query(BoothSession).order_by(BoothSession.created_at.desc()).limit(limit).all()
+        return [_booth_session_to_dict(r) for r in rows]
+
+
+def update_booth_session_package(
+    session_token: str,
+    package_id: str,
+    order_code: str = "",
+    auto_paid: bool = False,
+    user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        row.package_id = package_id
+        if user_id and not row.user_id:
+            row.user_id = user_id
+        if order_code:
+            row.order_code = order_code.strip().upper()
+        if auto_paid:
+            row.status = "paid"
+            row.paid_at = datetime.now(timezone.utc)
+        elif row.status in ("created", "package_selected"):
+            row.status = "package_selected"
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def confirm_booth_session_payment(session_token: str, order_code: str = "") -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        if order_code:
+            row.order_code = order_code.strip().upper()
+        if row.status in ("created", "package_selected"):
+            row.status = "paid"
+        if not row.paid_at:
+            row.paid_at = datetime.now(timezone.utc)
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def mark_booth_session_capturing(session_token: str, folder_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        if row.status in ("capture_ended", "completed"):
+            return _booth_session_to_dict(row)
+        row.status = "capturing"
+        if folder_id:
+            row.photo_folder_id = folder_id
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def finish_booth_session_capture(session_token: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        if row.status != "completed":
+            row.status = "capture_ended"
+        if not row.capture_ended_at:
+            row.capture_ended_at = datetime.now(timezone.utc)
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def complete_booth_session(
+    session_token: str,
+    frame_id: str,
+    filter_preset: str,
+    export_id: str,
+    result_image_url: str,
+    result_filename: str,
+    process_video_url: str = "",
+    process_video_filename: str = "",
+    format_type: str = "sheet_4x6",
+    result_width: int = 1200,
+    result_height: int = 1800,
+    footer_text: str = "",
+    expires_hours: int = 24,
+) -> Optional[Dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        row.status = "completed"
+        row.frame_id = frame_id
+        row.filter_preset = filter_preset or "original"
+        row.export_id = export_id
+        row.result_image_url = result_image_url
+        row.result_filename = result_filename
+        row.process_video_url = process_video_url or None
+        row.process_video_filename = process_video_filename or None
+        row.format_type = format_type or "sheet_4x6"
+        row.result_width = int(result_width or 1200)
+        row.result_height = int(result_height or 1800)
+        row.footer_text = (footer_text or "")[:200] or None
+        if not row.capture_ended_at:
+            row.capture_ended_at = now
+        row.completed_at = now
+        row.expires_at = now + timedelta(hours=max(1, int(expires_hours)))
+        row.updated_at = now
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+# ---------- Batch Print Queue (`print_jobs`) ----------
+
+def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
+    return {
+        "id": j.id,
+        "print_code": j.print_code,
+        "session_token": j.session_token,
+        "image_url": j.image_url,
+        "filename": j.filename or "",
+        "format_type": j.format_type or "sheet_4x6",
+        "copies": max(1, min(3, int(j.copies or 1))),
+        "status": j.status,
+        "created_at": _iso_utc(j.created_at),
+        "printed_at": _iso_utc(j.printed_at),
+    }
+
+
+def get_pending_print_job_for_session(session_token: str) -> Optional[Dict[str, Any]]:
+    tok = (session_token or "").strip()
+    if not tok:
+        return None
+    with SessionLocal() as db:
+        row = (
+            db.query(PrintJob)
+            .filter(PrintJob.session_token == tok, PrintJob.status == "pending")
+            .order_by(PrintJob.created_at.desc())
+            .first()
+        )
+        return _print_job_to_dict(row) if row else None
+
+
+def get_latest_print_job_for_session(session_token: str) -> Optional[Dict[str, Any]]:
+    tok = (session_token or "").strip()
+    if not tok:
+        return None
+    with SessionLocal() as db:
+        row = (
+            db.query(PrintJob)
+            .filter(PrintJob.session_token == tok)
+            .order_by(PrintJob.created_at.desc())
+            .first()
+        )
+        return _print_job_to_dict(row) if row else None
+
+
+def create_print_job(
+    session_token: str,
+    image_url: str,
+    filename: str = "",
+    format_type: str = "sheet_4x6",
+    copies: int = 1,
+) -> Dict[str, Any]:
+    clamped_copies = max(1, min(3, int(copies or 1)))
+    fmt = "strip_2x6" if (format_type or "").strip().lower() == "strip_2x6" else "sheet_4x6"
+    with SessionLocal() as db:
+        # Allocate sequential P01, P02, P03...
+        existing_codes = [r[0] for r in db.query(PrintJob.print_code).all() if r[0]]
+        max_num = 0
+        for code in existing_codes:
+            m = re.match(r"^P(\d+)$", code.strip().upper())
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+        next_code = f"P{max_num + 1:02d}"
+
+        row = PrintJob(
+            id=f"pj_{uuid.uuid4().hex[:12]}",
+            print_code=next_code,
+            session_token=session_token,
+            image_url=image_url,
+            filename=filename or None,
+            format_type=fmt,
+            copies=clamped_copies,
+            status="pending",
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _print_job_to_dict(row)
+
+
+def count_pending_print_jobs() -> int:
+    with SessionLocal() as db:
+        return int(db.query(PrintJob).filter(PrintJob.status == "pending").count())
+
+
+def list_print_jobs(status_filter: str = "pending", limit: int = 100) -> List[Dict[str, Any]]:
+    st = (status_filter or "pending").strip().lower()
+    with SessionLocal() as db:
+        q = db.query(PrintJob)
+        if st in ("pending", "printed", "cancelled"):
+            q = q.filter(PrintJob.status == st)
+        rows = q.order_by(PrintJob.created_at.desc()).limit(limit).all()
+        return [_print_job_to_dict(r) for r in rows]
+
+
+def get_print_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(PrintJob).filter(PrintJob.id == job_id).first()
+        return _print_job_to_dict(row) if row else None
+
+
+def get_print_jobs_by_ids(job_ids: List[str]) -> List[Dict[str, Any]]:
+    clean_ids = [str(i).strip() for i in (job_ids or []) if str(i).strip()]
+    with SessionLocal() as db:
+        if clean_ids:
+            rows = db.query(PrintJob).filter(PrintJob.id.in_(clean_ids)).order_by(PrintJob.created_at.asc()).all()
+        else:
+            rows = db.query(PrintJob).filter(PrintJob.status == "pending").order_by(PrintJob.created_at.asc()).all()
+        return [_print_job_to_dict(r) for r in rows]
+
+
+def mark_print_jobs_status(job_ids: List[str], new_status: str) -> int:
+    st = (new_status or "").strip().lower()
+    if st not in ("pending", "printed", "cancelled"):
+        return 0
+    clean_ids = [str(i).strip() for i in (job_ids or []) if str(i).strip()]
+    if not clean_ids:
+        return 0
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        rows = db.query(PrintJob).filter(PrintJob.id.in_(clean_ids)).all()
+        for r in rows:
+            r.status = st
+            if st == "printed":
+                r.printed_at = now
+        db.commit()
+        return len(rows)
