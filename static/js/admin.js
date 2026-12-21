@@ -19,6 +19,8 @@
     slots: [], // [{x, y, w, h, border_radius}] in normalized 0..1 coords
     selectedSlotIdx: -1,
     frames: [],
+    packages: [],
+    pricingEnabled: true,
     sessions: [],
     showSamples: true,
     snapGrid: true,
@@ -77,6 +79,10 @@
 
   const savedFramesGrid = document.getElementById("savedFramesGrid");
   const savedFramesCount = document.getElementById("savedFramesCount");
+  const adminPackagesCount = document.getElementById("adminPackagesCount");
+  const packagesPricingStatusNote = document.getElementById("packagesPricingStatusNote");
+  const adminPackagesTableBody = document.getElementById("adminPackagesTableBody");
+  const btnResetDefaultPackages = document.getElementById("btnResetDefaultPackages");
 
   const btnMockShootTop = document.getElementById("btnMockShootTop");
   const btnMockShootPanel = document.getElementById("btnMockShootPanel");
@@ -1271,6 +1277,189 @@
     }
   });
 
+  // ---------- Shoot Packages Manager (6 Default Packages) ----------
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  async function fetchPackages() {
+    try {
+      const res = await fetch("/api/packages");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.packages = data.packages || [];
+      if (data.pricing_enabled !== undefined) {
+        state.pricingEnabled = Boolean(data.pricing_enabled);
+      }
+      renderAdminPackages();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderAdminPackages() {
+    adminPackagesCount.textContent = `${state.packages.length} gói`;
+    if (state.pricingEnabled) {
+      packagesPricingStatusNote.textContent =
+        "🟢 Paid Mode đang BẬT — Khách chọn gói sẽ quét VietQR đúng theo Giá tiền bên dưới. Sửa trực tiếp và bấm Lưu bất cứ lúc nào.";
+    } else {
+      packagesPricingStatusNote.textContent =
+        "⚠️ Paid Mode đang TẮT (FREE toàn bộ) — Khách thấy nhãn FREE và không cần quét VietQR, nhưng Giá gốc bên dưới vẫn được giữ nguyên trong database.";
+    }
+
+    adminPackagesTableBody.replaceChildren();
+    state.packages.forEach((pkg) => {
+      const tr = document.createElement("tr");
+
+      // Col 1: Name + Description
+      const tdName = document.createElement("td");
+      tdName.setAttribute("data-label", "Tên gói & Mô tả");
+      const nameInp = document.createElement("input");
+      nameInp.className = "form-input pkg-inp-name";
+      nameInp.type = "text";
+      nameInp.value = pkg.name || "";
+      const descInp = document.createElement("input");
+      descInp.className = "form-input pkg-inp-desc";
+      descInp.type = "text";
+      descInp.value = pkg.description || "";
+      descInp.placeholder = "Mô tả gợi ý số người...";
+      tdName.append(nameInp, descInp);
+
+      // Col 2: Price
+      const tdPrice = document.createElement("td");
+      tdPrice.setAttribute("data-label", "Giá tiền (VNĐ)");
+      const priceInp = document.createElement("input");
+      priceInp.className = "form-input pkg-inp-num";
+      priceInp.type = "number";
+      priceInp.min = "0";
+      priceInp.step = "1000";
+      priceInp.value = String(pkg.price || 0);
+      const priceHint = document.createElement("div");
+      priceHint.className = "pkg-cell-hint";
+      priceHint.textContent = state.pricingEnabled
+        ? `${Number(pkg.price || 0).toLocaleString("vi-VN")}đ`
+        : `FREE (Gốc: ${Number(pkg.price || 0).toLocaleString("vi-VN")}đ)`;
+      priceInp.addEventListener("input", () => {
+        const v = Math.max(0, Number(priceInp.value) || 0);
+        priceHint.textContent = state.pricingEnabled
+          ? `${v.toLocaleString("vi-VN")}đ`
+          : `FREE (Gốc: ${v.toLocaleString("vi-VN")}đ)`;
+      });
+      tdPrice.append(priceInp, priceHint);
+
+      // Col 3: Shot count
+      const tdShots = document.createElement("td");
+      tdShots.setAttribute("data-label", "Số ảnh");
+      const shotsInp = document.createElement("input");
+      shotsInp.className = "form-input pkg-inp-num";
+      shotsInp.type = "number";
+      shotsInp.min = "1";
+      shotsInp.max = "30";
+      shotsInp.value = String(pkg.shot_count || 4);
+      const shotsHint = document.createElement("div");
+      shotsHint.className = "pkg-cell-hint";
+      shotsHint.textContent = `${pkg.shot_count || 4} tấm`;
+      shotsInp.addEventListener("input", () => {
+        shotsHint.textContent = `${Math.max(1, Number(shotsInp.value) || 1)} tấm`;
+      });
+      tdShots.append(shotsInp, shotsHint);
+
+      // Col 4: Shoot duration
+      const tdDur = document.createElement("td");
+      tdDur.setAttribute("data-label", "Thời gian chụp (giây)");
+      const durInp = document.createElement("input");
+      durInp.className = "form-input pkg-inp-num";
+      durInp.type = "number";
+      durInp.min = "15";
+      durInp.max = "1800";
+      durInp.step = "5";
+      durInp.value = String(pkg.shoot_duration_sec || 90);
+      const durHint = document.createElement("div");
+      durHint.className = "pkg-cell-hint";
+      durHint.textContent = `Tổng ${formatMMSS(pkg.shoot_duration_sec || 90)}`;
+      durInp.addEventListener("input", () => {
+        durHint.textContent = `Tổng ${formatMMSS(durInp.value)}`;
+      });
+      tdDur.append(durInp, durHint);
+
+      // Col 5: Countdown per shot
+      const tdCd = document.createElement("td");
+      tdCd.setAttribute("data-label", "Đếm ngược mỗi tấm (giây)");
+      const cdInp = document.createElement("input");
+      cdInp.className = "form-input pkg-inp-num";
+      cdInp.type = "number";
+      cdInp.min = "0";
+      cdInp.max = "60";
+      cdInp.value = String(pkg.countdown_per_shot_sec ?? 7);
+      const cdHint = document.createElement("div");
+      cdHint.className = "pkg-cell-hint";
+      cdHint.textContent = `${pkg.countdown_per_shot_sec ?? 7} giây / tấm`;
+      cdInp.addEventListener("input", () => {
+        cdHint.textContent = `${Math.max(0, Number(cdInp.value) || 0)} giây / tấm`;
+      });
+      tdCd.append(cdInp, cdHint);
+
+      // Col 6: Save button
+      const tdAct = document.createElement("td");
+      tdAct.setAttribute("data-label", "Thao tác");
+      const saveBtn = document.createElement("button");
+      saveBtn.className = "btn btn-primary btn-sm";
+      saveBtn.type = "button";
+      saveBtn.textContent = "💾 Lưu";
+      saveBtn.addEventListener("click", async () => {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "⏳...";
+        try {
+          const res = await fetch(`/api/admin/packages/${encodeURIComponent(pkg.id)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: nameInp.value.trim(),
+              description: descInp.value.trim(),
+              price: Math.max(0, Number(priceInp.value) || 0),
+              shot_count: Math.max(1, Number(shotsInp.value) || 1),
+              shoot_duration_sec: Math.max(15, Number(durInp.value) || 60),
+              countdown_per_shot_sec: Math.max(0, Number(cdInp.value) || 0),
+            }),
+          });
+          if (handleAdminAuthError(res.status)) return;
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "Không thể lưu gói");
+          showToast(`✅ Đã cập nhật "${data.package.name}"!`);
+          await fetchPackages();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "💾 Lưu";
+        }
+      });
+      tdAct.appendChild(saveBtn);
+
+      tr.append(tdName, tdPrice, tdShots, tdDur, tdCd, tdAct);
+      adminPackagesTableBody.appendChild(tr);
+    });
+  }
+
+  btnResetDefaultPackages.addEventListener("click", async () => {
+    if (!confirm("Khôi phục toàn bộ 6 gói chụp về giá và thời gian hẹn giờ mặc định?")) return;
+    btnResetDefaultPackages.disabled = true;
+    try {
+      const res = await fetch("/api/admin/packages/reset-defaults", { method: "POST" });
+      if (handleAdminAuthError(res.status)) return;
+      if (!res.ok) throw new Error("Không thể khôi phục");
+      await fetchPackages();
+      showToast("↺ Đã khôi phục 6 gói chụp mặc định!");
+    } catch (err) {
+      showToast("❌ " + err.message);
+    } finally {
+      btnResetDefaultPackages.disabled = false;
+    }
+  });
+
   // ---------- SSE Live Updates ----------
   function connectSSE() {
     const es = new EventSource("/api/events");
@@ -1279,6 +1468,7 @@
         const msg = JSON.parse(event.data);
         if (msg.type === "sessions_updated") fetchSessions();
         if (msg.type === "frames_updated") fetchFrames();
+        if (msg.type === "packages_updated" || msg.type === "settings_updated") fetchPackages();
         if (msg.type === "tether_updated") fetchTetherStatus();
       } catch (_) {}
     };
@@ -1298,7 +1488,7 @@
     adminLoginGate.classList.add("hidden");
     adminAppShell.classList.remove("hidden");
 
-    await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchSessions(), fetchTetherStatus()]);
+    await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchPackages(), fetchSessions(), fetchTetherStatus()]);
     renderStage();
     if (!sseStarted) {
       sseStarted = true;

@@ -37,6 +37,12 @@
     user: null,
     sessions: [],
     frames: [],
+    packages: [],
+    selectedPackageId: null,
+    unlockedPackageIds: new Set(),
+    pkgTimeLeftSec: 90,
+    pkgTimerRunning: false,
+    pkgShotsTaken: 0,
     album: [],
     selectedSessionId: null,
     cameraSessionId: null,
@@ -93,6 +99,18 @@
   const btnLogout = document.getElementById("btnLogout");
   const btnOpenAlbum = document.getElementById("btnOpenAlbum");
   const albumCountBadge = document.getElementById("albumCountBadge");
+
+  // DOM: Shoot Packages & Timer Bar
+  const activePackagePill = document.getElementById("activePackagePill");
+  const packageGrid = document.getElementById("packageGrid");
+  const packageSessionTimerBar = document.getElementById("packageSessionTimerBar");
+  const pkgTimerName = document.getElementById("pkgTimerName");
+  const pkgShotsProgress = document.getElementById("pkgShotsProgress");
+  const pkgPerShotPill = document.getElementById("pkgPerShotPill");
+  const pkgDurationClock = document.getElementById("pkgDurationClock");
+  const btnStartPkgTimer = document.getElementById("btnStartPkgTimer");
+  const btnResetPkgTimer = document.getElementById("btnResetPkgTimer");
+  const btnPkgTimerChip = document.getElementById("btnPkgTimerChip");
 
   // DOM: Intake & Camera
   const trayStatusPill = document.getElementById("trayStatusPill");
@@ -358,7 +376,7 @@
     loginGate.classList.add("hidden");
     appShell.classList.remove("hidden");
 
-    await Promise.all([fetchModes(), fetchFrames(), fetchSessions(false), fetchAlbum()]);
+    await Promise.all([fetchModes(), fetchPackages(), fetchFrames(), fetchSessions(false), fetchAlbum()]);
     if (!sseConnected) {
       sseConnected = true;
       connectSSE();
@@ -373,10 +391,296 @@
       state.pricingEnabled = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
       state.freeWatermarkEnabled = Boolean(data.free_watermark_enabled);
       state.unlockedFrameIds = new Set(data.unlocked_frame_ids || []);
+      state.unlockedPackageIds = new Set(data.unlocked_package_ids || []);
+      renderPackages();
       renderFrames();
       updateExportButton();
       renderPreview();
     } catch (_) {}
+  }
+
+  // ---------- 6 Shoot Packages & Synced Countdown Timers ----------
+  let pkgTimerInterval = null;
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function getSelectedPackage() {
+    return state.packages.find((p) => p.id === state.selectedPackageId) || state.packages[0] || null;
+  }
+
+  function getPackageEffectivePrice(pkg) {
+    if (!pkg || !state.pricingEnabled) return 0;
+    if (pkg.effective_price !== undefined) return Math.max(0, Number(pkg.effective_price || 0));
+    return Math.max(0, Number(pkg.price || 0));
+  }
+
+  function isPackageLocked(pkg) {
+    if (!state.pricingEnabled || !pkg) return false;
+    const eff = getPackageEffectivePrice(pkg);
+    if (eff <= 0) return false;
+    return !state.unlockedPackageIds.has(pkg.id);
+  }
+
+  function stopPackageSessionTimer() {
+    if (pkgTimerInterval) {
+      clearInterval(pkgTimerInterval);
+      pkgTimerInterval = null;
+    }
+    state.pkgTimerRunning = false;
+    btnStartPkgTimer.textContent = "▶ Bắt đầu";
+  }
+
+  function updatePackageTimerUI() {
+    const pkg = getSelectedPackage();
+    if (!pkg) return;
+    pkgTimerName.textContent = pkg.name;
+    pkgShotsProgress.textContent = `Đã chụp: ${state.pkgShotsTaken} / ${pkg.shot_count} tấm`;
+    pkgPerShotPill.textContent = `⏳ ${pkg.countdown_per_shot_sec}s / tấm`;
+    pkgDurationClock.textContent = formatMMSS(state.pkgTimeLeftSec);
+    pkgDurationClock.classList.toggle("low", state.pkgTimeLeftSec <= 15 && state.pkgTimeLeftSec > 0);
+    pkgDurationClock.classList.toggle("done", state.pkgTimeLeftSec <= 0);
+    activePackagePill.textContent = `${pkg.name} • ${formatMMSS(pkg.shoot_duration_sec)} • ${pkg.countdown_per_shot_sec}s/tấm`;
+  }
+
+  function startPackageSessionTimer() {
+    const pkg = getSelectedPackage();
+    if (!pkg) return;
+    if (state.pkgTimeLeftSec <= 0) {
+      state.pkgTimeLeftSec = pkg.shoot_duration_sec;
+    }
+    if (pkgTimerInterval) return;
+    state.pkgTimerRunning = true;
+    btnStartPkgTimer.textContent = "⏸ Tạm dừng";
+    updatePackageTimerUI();
+    pkgTimerInterval = setInterval(() => {
+      if (state.pkgTimeLeftSec <= 1) {
+        state.pkgTimeLeftSec = 0;
+        stopPackageSessionTimer();
+        updatePackageTimerUI();
+        playCountdownBeep(true);
+        showToast(`⏰ Đã hết thời gian chụp (${formatMMSS(pkg.shoot_duration_sec)}) của ${pkg.name}!`);
+        return;
+      }
+      state.pkgTimeLeftSec -= 1;
+      updatePackageTimerUI();
+    }, 1000);
+  }
+
+  function applySelectedPackage(pkg, notify = false) {
+    if (!pkg) return;
+    state.selectedPackageId = pkg.id;
+    stopPackageSessionTimer();
+    state.pkgTimeLeftSec = pkg.shoot_duration_sec;
+    state.pkgShotsTaken = 0;
+
+    // Sync per-shot countdown timer to package setting
+    const perShot = Math.max(0, Number(pkg.countdown_per_shot_sec || 0));
+    state.timerSeconds = perShot;
+    btnPkgTimerChip.setAttribute("data-timer", String(perShot));
+    btnPkgTimerChip.textContent = `📦 Theo gói (${perShot}s)`;
+    timerRow.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+    btnPkgTimerChip.classList.add("active");
+
+    updatePackageTimerUI();
+    renderPackages();
+    if (notify) {
+      showToast(`📦 Đã chọn ${pkg.name} — Tổng giờ ${formatMMSS(pkg.shoot_duration_sec)}, đếm ngược ${perShot}s/tấm!`);
+    }
+  }
+
+  btnStartPkgTimer.addEventListener("click", () => {
+    if (state.pkgTimerRunning) {
+      stopPackageSessionTimer();
+    } else {
+      startPackageSessionTimer();
+    }
+  });
+
+  btnResetPkgTimer.addEventListener("click", () => {
+    const pkg = getSelectedPackage();
+    if (!pkg) return;
+    stopPackageSessionTimer();
+    state.pkgTimeLeftSec = pkg.shoot_duration_sec;
+    state.pkgShotsTaken = 0;
+    updatePackageTimerUI();
+    showToast(`↺ Đã đặt lại đồng hồ về ${formatMMSS(pkg.shoot_duration_sec)}`);
+  });
+
+  async function fetchPackages() {
+    try {
+      const res = await fetch("/api/packages");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.packages = data.packages || [];
+      if (data.pricing_enabled !== undefined) {
+        state.pricingEnabled = Boolean(data.pricing_enabled);
+      }
+      if (Array.isArray(data.unlocked_package_ids)) {
+        state.unlockedPackageIds = new Set(data.unlocked_package_ids);
+      }
+      const existing = state.packages.find((p) => p.id === state.selectedPackageId);
+      if (!existing && state.packages.length) {
+        // Default select Gói Chuẩn (4 ảnh) or first package
+        const defPkg = state.packages.find((p) => p.id === "pkg_standard") || state.packages[0];
+        applySelectedPackage(defPkg, false);
+      } else if (existing) {
+        // Sync updated countdown / duration if not currently ticking
+        if (!state.pkgTimerRunning) {
+          state.pkgTimeLeftSec = existing.shoot_duration_sec;
+        }
+        const perShot = Math.max(0, Number(existing.countdown_per_shot_sec || 0));
+        btnPkgTimerChip.setAttribute("data-timer", String(perShot));
+        btnPkgTimerChip.textContent = `📦 Theo gói (${perShot}s)`;
+        if (btnPkgTimerChip.classList.contains("active")) {
+          state.timerSeconds = perShot;
+        }
+        updatePackageTimerUI();
+        renderPackages();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderPackages() {
+    packageGrid.replaceChildren();
+    if (!state.packages.length) return;
+
+    state.packages.forEach((pkg) => {
+      const isSelected = pkg.id === state.selectedPackageId;
+      const locked = isPackageLocked(pkg);
+      const effPrice = getPackageEffectivePrice(pkg);
+
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "package-card" + (isSelected ? " active" : "");
+
+      const topRow = document.createElement("div");
+      topRow.className = "package-card-top";
+
+      const title = document.createElement("div");
+      title.className = "package-card-title";
+      title.textContent = pkg.name;
+
+      const badge = document.createElement("span");
+      if (!state.pricingEnabled || effPrice <= 0) {
+        badge.className = "frame-price-badge unlocked";
+        badge.textContent = "✨ FREE";
+      } else if (!locked) {
+        badge.className = "frame-price-badge unlocked";
+        badge.textContent = `✅ ${effPrice.toLocaleString("vi-VN")}đ`;
+      } else {
+        badge.className = "frame-price-badge paid";
+        badge.textContent = `${effPrice.toLocaleString("vi-VN")}đ`;
+      }
+
+      topRow.append(title, badge);
+
+      const specs = document.createElement("div");
+      specs.className = "package-specs";
+      const spShots = document.createElement("span");
+      spShots.className = "pkg-spec-pill";
+      spShots.textContent = `📷 ${pkg.shot_count} ảnh`;
+      const spDur = document.createElement("span");
+      spDur.className = "pkg-spec-pill";
+      spDur.textContent = `⏱️ ${formatMMSS(pkg.shoot_duration_sec)}`;
+      const spCd = document.createElement("span");
+      spCd.className = "pkg-spec-pill";
+      spCd.textContent = `⏳ ${pkg.countdown_per_shot_sec}s/tấm`;
+      specs.append(spShots, spDur, spCd);
+
+      const desc = document.createElement("div");
+      desc.className = "package-card-desc";
+      desc.textContent = pkg.description || "";
+
+      card.append(topRow, specs, desc);
+
+      card.addEventListener("click", () => {
+        if (locked) {
+          openVietqrForPackage(pkg);
+          return;
+        }
+        applySelectedPackage(pkg, true);
+      });
+
+      packageGrid.appendChild(card);
+    });
+  }
+
+  async function openVietqrForPackage(pkg) {
+    try {
+      const res = await fetch("/api/orders/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          package_id: pkg.id,
+          session_id: state.selectedSessionId || "online_session",
+        }),
+      });
+      if (handleAuthFailure(res.status)) return;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo mã thanh toán gói chụp");
+
+      if (data.unlocked || data.free || data.already_paid) {
+        state.unlockedPackageIds.add(pkg.id);
+        applySelectedPackage(pkg, true);
+        return;
+      }
+
+      const ord = data.order;
+      const pay = data.payment;
+      state.pendingOrder = { order_code: ord.order_code, package_id: pkg.id };
+
+      vietqrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
+      vietqrFrameName.textContent = data.frame_name || pkg.name;
+      vietqrAmount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
+      vietqrBankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
+      vietqrAccountName.textContent = pay.account_name || "-";
+      vietqrOrderCode.textContent = ord.order_code;
+      vietqrStatusPill.textContent = "⏳ Đang chờ thanh toán gói chụp...";
+      vietqrStatusPill.classList.remove("ready");
+
+      if (pay.checkout_url) {
+        btnPayosCheckout.href = safeUrl(pay.checkout_url);
+        btnPayosCheckout.classList.remove("hidden");
+      } else {
+        btnPayosCheckout.classList.add("hidden");
+      }
+
+      vietqrModal.classList.remove("hidden");
+      stopVietqrPolling();
+      vietqrPollTimer = setInterval(async () => {
+        if (!state.pendingOrder) return;
+        try {
+          const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`);
+          if (!stRes.ok) return;
+          const stData = await stRes.json();
+          if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
+            const paidPkgId = state.pendingOrder.package_id;
+            state.unlockedPackageIds.add(paidPkgId);
+            vietqrStatusPill.textContent = "✅ Thanh toán thành công! Đang kích hoạt gói...";
+            vietqrStatusPill.classList.add("ready");
+            stopVietqrPolling();
+            setTimeout(() => {
+              closeVietqrModal();
+              const matched = state.packages.find((p) => p.id === paidPkgId) || pkg;
+              applySelectedPackage(matched, true);
+              showToast(`🎉 Đã mở khóa ${matched.name}! Bắt đầu chụp ngay.`);
+            }, 650);
+          } else if (stData.order && stData.order.status === "expired") {
+            vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
+            stopVietqrPolling();
+          }
+        } catch (_) {}
+      }, 2500);
+    } catch (err) {
+      showToast("❌ " + err.message);
+    }
   }
 
   function getEffectivePrice(fr) {
@@ -686,6 +990,9 @@
       btnStopCamera.classList.remove("hidden");
       btnCapture.disabled = false;
       applyLiveVideoFilter();
+      if (!state.pkgTimerRunning && getSelectedPackage()) {
+        startPackageSessionTimer();
+      }
     } catch (err) {
       console.error(err);
       showToast("❌ Không thể mở Camera: hãy cấp quyền truy cập Camera cho trình duyệt.");
@@ -759,6 +1066,9 @@
 
   async function captureCameraFrame() {
     if (!state.mediaStream || state.capturing) return;
+    if (!state.pkgTimerRunning && getSelectedPackage()) {
+      startPackageSessionTimer();
+    }
     state.capturing = true;
     btnCapture.disabled = true;
 
@@ -818,9 +1128,13 @@
       if (data.photo && !state.selectedPhotos.includes(data.photo.filename) && state.selectedPhotos.length < needed) {
         state.selectedPhotos.push(data.photo.filename);
       }
+      state.pkgShotsTaken += 1;
+      updatePackageTimerUI();
       renderPhotos();
       await renderPreview();
-      showToast(`📸 Đã chụp tấm #${getSelectedSession()?.photos.length || 1}!`);
+      const activePkg = getSelectedPackage();
+      const targetShots = activePkg ? activePkg.shot_count : (getSelectedSession()?.photos.length || 1);
+      showToast(`📸 Đã chụp tấm #${state.pkgShotsTaken} / ${targetShots}!`);
     } catch (err) {
       showToast("❌ Lỗi chụp ảnh: " + err.message);
     } finally {
@@ -2086,8 +2400,11 @@
         else if (msg.type === "frames_updated") {
           imageCache.clear();
           fetchFrames();
+        } else if (msg.type === "packages_updated") {
+          fetchPackages();
         } else if (msg.type === "settings_updated" || msg.type === "order_paid") {
           fetchModes();
+          fetchPackages();
         }
       } catch (_) {}
     };

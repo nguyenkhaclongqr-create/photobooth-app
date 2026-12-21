@@ -130,6 +130,7 @@ class Order(Base):
     order_code = Column(String(32), unique=True, index=True, nullable=False)
     user_id = Column(String(64), index=True, nullable=True)
     frame_id = Column(String(64), index=True, nullable=False)
+    package_id = Column(String(64), index=True, nullable=True)
     session_id = Column(String(128), index=True, nullable=False)
     amount = Column(Integer, nullable=False)
     status = Column(String(24), default="pending", index=True, nullable=False)  # pending / paid / expired
@@ -137,6 +138,29 @@ class Order(Base):
     provider_tx_id = Column(String(128), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     paid_at = Column(DateTime, nullable=True)
+
+
+class ShootPackage(Base):
+    __tablename__ = "shoot_packages"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    price = Column(Integer, default=10000, nullable=False)
+    shot_count = Column(Integer, default=4, nullable=False)
+    countdown_per_shot_sec = Column(Integer, default=7, nullable=False)
+    shoot_duration_sec = Column(Integer, default=90, nullable=False)
+    description = Column(String(300), default="", nullable=False)
+    sort_order = Column(Integer, default=0, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    is_default = Column(Boolean, default=True, nullable=False)
+    customized_by_admin = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
 
 
 class ExportRecord(Base):
@@ -176,6 +200,8 @@ def init_db() -> None:
         ("tether_sessions", "video_public_id", "ALTER TABLE tether_sessions ADD COLUMN video_public_id VARCHAR(255)"),
         ("tether_sessions", "composed_filename", "ALTER TABLE tether_sessions ADD COLUMN composed_filename VARCHAR(255)"),
         ("tether_sessions", "composed_url", "ALTER TABLE tether_sessions ADD COLUMN composed_url VARCHAR(1000)"),
+        ("orders", "package_id", "ALTER TABLE orders ADD COLUMN package_id VARCHAR(64)"),
+        ("shoot_packages", "customized_by_admin", "ALTER TABLE shoot_packages ADD COLUMN customized_by_admin BOOLEAN NOT NULL DEFAULT FALSE"),
     ]
     try:
         insp = inspect(engine)
@@ -947,6 +973,7 @@ def _order_to_dict(o: Order) -> Dict[str, Any]:
         "order_code": o.order_code,
         "user_id": o.user_id or "",
         "frame_id": o.frame_id,
+        "package_id": o.package_id or "",
         "session_id": o.session_id,
         "amount": int(o.amount or 0),
         "status": o.status,
@@ -972,22 +999,22 @@ def create_payment_order(
     frame_id: str,
     session_id: str,
     amount: int,
+    package_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     import secrets as _secrets
+    pkg_id = (package_id or "").strip() or None
     with SessionLocal() as db:
-        # Reuse existing valid pending order for the same (user, frame, session, amount) to avoid clutter
-        existing_pending = (
-            db.query(Order)
-            .filter(
-                Order.user_id == user_id,
-                Order.frame_id == frame_id,
-                Order.session_id == session_id,
-                Order.amount == int(amount),
-                Order.status == "pending",
-            )
-            .order_by(Order.created_at.desc())
-            .first()
+        # Reuse existing valid pending order for the same (user, frame/package, session, amount) to avoid clutter
+        q = db.query(Order).filter(
+            Order.user_id == user_id,
+            Order.frame_id == frame_id,
+            Order.session_id == session_id,
+            Order.amount == int(amount),
+            Order.status == "pending",
         )
+        if pkg_id:
+            q = q.filter(Order.package_id == pkg_id)
+        existing_pending = q.order_by(Order.created_at.desc()).first()
         if existing_pending and not _is_order_expired(existing_pending):
             return _order_to_dict(existing_pending)
 
@@ -1006,6 +1033,7 @@ def create_payment_order(
             order_code=order_code,
             user_id=user_id,
             frame_id=frame_id,
+            package_id=pkg_id,
             session_id=session_id,
             amount=max(0, int(amount)),
             status="pending",
@@ -1102,8 +1130,245 @@ def list_user_unlocked_frame_ids(user_id: str) -> List[str]:
                 continue
             pt = r.paid_at if r.paid_at.tzinfo else r.paid_at.replace(tzinfo=timezone.utc)
             if (now - pt).total_seconds() <= 86400:
-                unlocked.add(r.frame_id)
+                if r.frame_id and not r.frame_id.startswith("pkg:"):
+                    unlocked.add(r.frame_id)
         return sorted(unlocked)
+
+
+def has_paid_package_order(
+    user_id: str,
+    package_id: str,
+    session_id: Optional[str] = None,
+    order_code: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    uid = str(user_id or "").strip()
+    pid = str(package_id or "").strip()
+    if not uid or not pid:
+        return None
+    with SessionLocal() as db:
+        q = db.query(Order).filter(
+            Order.user_id == uid,
+            or_(Order.package_id == pid, Order.frame_id == f"pkg:{pid}"),
+            Order.status == "paid",
+        )
+        if order_code:
+            match = q.filter(Order.order_code == order_code.strip().upper()).first()
+            if match:
+                return _order_to_dict(match)
+        if session_id:
+            match = q.filter(Order.session_id == session_id).order_by(Order.paid_at.desc()).first()
+            if match:
+                return _order_to_dict(match)
+        latest = q.order_by(Order.paid_at.desc()).first()
+        if latest and latest.paid_at:
+            pt = latest.paid_at if latest.paid_at.tzinfo else latest.paid_at.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - pt).total_seconds() <= 86400:
+                return _order_to_dict(latest)
+        return None
+
+
+def list_user_unlocked_package_ids(user_id: str) -> List[str]:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    with SessionLocal() as db:
+        rows = db.query(Order).filter(Order.user_id == uid, Order.status == "paid").all()
+        now = datetime.now(timezone.utc)
+        unlocked = set()
+        for r in rows:
+            if not r.paid_at:
+                continue
+            pt = r.paid_at if r.paid_at.tzinfo else r.paid_at.replace(tzinfo=timezone.utc)
+            if (now - pt).total_seconds() <= 86400:
+                if r.package_id:
+                    unlocked.add(r.package_id)
+                elif r.frame_id and r.frame_id.startswith("pkg:"):
+                    unlocked.add(r.frame_id[4:])
+        return sorted(unlocked)
+
+
+# ---------- 6 Default Shoot Packages (Idempotent Seed & Admin CRUD) ----------
+
+DEFAULT_SHOOT_PACKAGES: List[Dict[str, Any]] = [
+    {
+        "id": "pkg_mini",
+        "name": "Gói Mini (3 ảnh)",
+        "price": 10000,
+        "shot_count": 3,
+        "countdown_per_shot_sec": 5,
+        "shoot_duration_sec": 60,
+        "description": "1–2 người, chụp nhanh",
+        "sort_order": 1,
+    },
+    {
+        "id": "pkg_standard",
+        "name": "Gói Chuẩn (4 ảnh)",
+        "price": 15000,
+        "shot_count": 4,
+        "countdown_per_shot_sec": 7,
+        "shoot_duration_sec": 90,
+        "description": "2–3 người, khung 1x4 hoặc 2x2",
+        "sort_order": 2,
+    },
+    {
+        "id": "pkg_long",
+        "name": "Gói Dài (6 ảnh)",
+        "price": 20000,
+        "shot_count": 6,
+        "countdown_per_shot_sec": 7,
+        "shoot_duration_sec": 120,
+        "description": "3–4 người, chụp dư lọc ảnh đẹp",
+        "sort_order": 3,
+    },
+    {
+        "id": "pkg_group",
+        "name": "Gói Nhóm (8 ảnh)",
+        "price": 30000,
+        "shot_count": 8,
+        "countdown_per_shot_sec": 10,
+        "shoot_duration_sec": 180,
+        "description": "Nhóm 4–6 người, thoải mái xếp đội hình",
+        "sort_order": 4,
+    },
+    {
+        "id": "pkg_team",
+        "name": "Gói Đại Gia Đình / Team (10 ảnh)",
+        "price": 40000,
+        "shot_count": 10,
+        "countdown_per_shot_sec": 10,
+        "shoot_duration_sec": 240,
+        "description": "Nhóm 6–10 người (hội bạn thân, ban điều hành CLB)",
+        "sort_order": 5,
+    },
+    {
+        "id": "pkg_class",
+        "name": "Gói Lớp / Đông Vui (12 ảnh)",
+        "price": 50000,
+        "shot_count": 12,
+        "countdown_per_shot_sec": 12,
+        "shoot_duration_sec": 300,
+        "description": "Nhóm 10+ người, vừa xếp đội hình vừa tạo dáng thoải mái",
+        "sort_order": 6,
+    },
+]
+
+
+def _package_to_dict(p: ShootPackage) -> Dict[str, Any]:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "price": max(0, int(p.price or 0)),
+        "shot_count": max(1, int(p.shot_count or 4)),
+        "countdown_per_shot_sec": max(0, int(p.countdown_per_shot_sec if p.countdown_per_shot_sec is not None else 7)),
+        "shoot_duration_sec": max(10, int(p.shoot_duration_sec or 90)),
+        "description": p.description or "",
+        "sort_order": int(p.sort_order or 0),
+        "is_active": bool(p.is_active),
+        "is_default": bool(p.is_default),
+        "customized_by_admin": bool(p.customized_by_admin),
+        "created_at": p.created_at.isoformat(timespec="seconds") if p.created_at else "",
+        "updated_at": p.updated_at.isoformat(timespec="seconds") if p.updated_at else "",
+    }
+
+
+def seed_default_packages(force_reset: bool = False) -> List[Dict[str, Any]]:
+    """
+    Idempotently seed/update the 6 default shoot packages on startup.
+    - Never creates duplicate packages on server restart.
+    - Preserves Admin customizations unless force_reset=True.
+    """
+    results: List[Dict[str, Any]] = []
+    with SessionLocal() as db:
+        for spec in DEFAULT_SHOOT_PACKAGES:
+            row = db.query(ShootPackage).filter(ShootPackage.id == spec["id"]).first()
+            if row is None:
+                row = ShootPackage(
+                    id=spec["id"],
+                    name=spec["name"],
+                    price=spec["price"],
+                    shot_count=spec["shot_count"],
+                    countdown_per_shot_sec=spec["countdown_per_shot_sec"],
+                    shoot_duration_sec=spec["shoot_duration_sec"],
+                    description=spec["description"],
+                    sort_order=spec["sort_order"],
+                    is_active=True,
+                    is_default=True,
+                    customized_by_admin=False,
+                )
+                db.add(row)
+            elif force_reset or not row.customized_by_admin:
+                row.name = spec["name"]
+                row.price = spec["price"]
+                row.shot_count = spec["shot_count"]
+                row.countdown_per_shot_sec = spec["countdown_per_shot_sec"]
+                row.shoot_duration_sec = spec["shoot_duration_sec"]
+                row.description = spec["description"]
+                row.sort_order = spec["sort_order"]
+                row.is_active = True
+                row.is_default = True
+                if force_reset:
+                    row.customized_by_admin = False
+                row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        rows = db.query(ShootPackage).order_by(ShootPackage.sort_order.asc(), ShootPackage.created_at.asc()).all()
+        results = [_package_to_dict(r) for r in rows]
+    return results
+
+
+def list_db_packages(include_inactive: bool = False) -> List[Dict[str, Any]]:
+    with SessionLocal() as db:
+        q = db.query(ShootPackage)
+        if not include_inactive:
+            q = q.filter(ShootPackage.is_active.is_(True))
+        rows = q.order_by(ShootPackage.sort_order.asc(), ShootPackage.created_at.asc()).all()
+        return [_package_to_dict(r) for r in rows]
+
+
+def get_db_package(package_id: str) -> Optional[Dict[str, Any]]:
+    pid = (package_id or "").strip()
+    if not pid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(ShootPackage).filter(ShootPackage.id == pid).first()
+        return _package_to_dict(row) if row else None
+
+
+def update_db_package(
+    package_id: str,
+    name: Optional[str] = None,
+    price: Optional[int] = None,
+    shot_count: Optional[int] = None,
+    countdown_per_shot_sec: Optional[int] = None,
+    shoot_duration_sec: Optional[int] = None,
+    description: Optional[str] = None,
+    is_active: Optional[bool] = None,
+) -> Optional[Dict[str, Any]]:
+    pid = (package_id or "").strip()
+    if not pid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(ShootPackage).filter(ShootPackage.id == pid).first()
+        if not row:
+            return None
+        if name is not None and name.strip():
+            row.name = name.strip()[:160]
+        if price is not None:
+            row.price = max(0, int(price))
+        if shot_count is not None:
+            row.shot_count = max(1, min(30, int(shot_count)))
+        if countdown_per_shot_sec is not None:
+            row.countdown_per_shot_sec = max(0, min(60, int(countdown_per_shot_sec)))
+        if shoot_duration_sec is not None:
+            row.shoot_duration_sec = max(15, min(1800, int(shoot_duration_sec)))
+        if description is not None:
+            row.description = description.strip()[:300]
+        if is_active is not None:
+            row.is_active = bool(is_active)
+        row.customized_by_admin = True
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _package_to_dict(row)
 
 
 # ---------- Persistent Composed Exports (PostgreSQL / SQLite + Cloudinary URLs) ----------

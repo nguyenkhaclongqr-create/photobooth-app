@@ -110,6 +110,18 @@
     </header>
 
     <main class="container">
+      <!-- STEP 0: SHOOT PACKAGE PICKER (6 DEFAULT PACKAGES) -->
+      <section class="section-card" id="stepPackages" style="margin-bottom:20px;">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">📦</span>
+            Chọn gói chụp Photobooth
+          </h2>
+          <span class="pill" id="activePackagePill">Đang tải gói chụp...</span>
+        </div>
+        <div class="package-grid" id="packageGrid"></div>
+      </section>
+
       <!-- STEP 1: PHOTO INTAKE (LIVE CAMERA OR UPLOAD) -->
       <section class="section-card" id="stepIntake">
         <div class="section-header">
@@ -128,6 +140,23 @@
 
         <!-- MODE B: LIVE CAMERA PHOTOBOOTH -->
         <div id="paneCamera">
+          <!-- Synced Package Countdown Timer Bar -->
+          <div class="pkg-timer-bar" id="packageSessionTimerBar">
+            <div class="pkg-timer-info">
+              <strong id="pkgTimerName">Gói Chuẩn (4 ảnh)</strong>
+              <span class="pkg-timer-meta" id="pkgShotsProgress">Đã chụp: 0 / 4 tấm</span>
+              <span class="pill" id="pkgPerShotPill">⏳ 7s / tấm</span>
+            </div>
+            <div class="pkg-timer-right">
+              <div class="pkg-clock-box">
+                <span class="pkg-clock-label">Thời gian lượt chụp</span>
+                <span class="pkg-clock-val" id="pkgDurationClock">01:30</span>
+              </div>
+              <button class="btn btn-sm btn-primary" id="btnStartPkgTimer" type="button">▶ Bắt đầu</button>
+              <button class="btn btn-sm" id="btnResetPkgTimer" type="button">↺ Đặt lại</button>
+            </div>
+          </div>
+
           <div class="camera-grid">
             <!-- Viewfinder -->
             <div class="camera-stage" id="cameraStage">
@@ -157,10 +186,11 @@
               </div>
 
               <div class="control-block">
-                <span class="control-label">⏱️ Hẹn giờ chụp</span>
+                <span class="control-label">⏱️ Hẹn giờ chụp mỗi tấm</span>
                 <div class="chip-row" id="timerRow">
+                  <button class="chip-btn active" id="btnPkgTimerChip" data-timer="7" type="button">📦 Theo gói (7s)</button>
                   <button class="chip-btn" data-timer="0" type="button">⚡ Chụp ngay</button>
-                  <button class="chip-btn active" data-timer="3" type="button">⏱️ 3 giây</button>
+                  <button class="chip-btn" data-timer="3" type="button">⏱️ 3 giây</button>
                   <button class="chip-btn" data-timer="5" type="button">⏱️ 5 giây</button>
                 </div>
               </div>

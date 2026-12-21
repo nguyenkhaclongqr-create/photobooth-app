@@ -53,6 +53,7 @@ from services.database import (
     get_camera_tether_mode,
     get_db_export,
     get_db_frame,
+    get_db_package,
     get_env_watcher_api_key,
     get_free_watermark_enabled,
     get_online_mode,
@@ -62,17 +63,21 @@ from services.database import (
     get_tether_photo_limit,
     get_tether_session,
     has_paid_order,
+    has_paid_package_order,
     init_db,
     is_admin_env_configured,
     list_db_frames,
+    list_db_packages,
     list_db_user_exports,
     list_tether_sessions,
     list_user_unlocked_frame_ids,
+    list_user_unlocked_package_ids,
     mark_order_paid,
     register_local_user,
     rotate_tether_token,
     save_db_export,
     seed_admin_from_env,
+    seed_default_packages,
     set_active_tether_frame_id,
     set_camera_tether_mode,
     set_free_watermark_enabled,
@@ -82,6 +87,7 @@ from services.database import (
     set_tether_session_composed,
     set_tether_session_video,
     update_db_frame,
+    update_db_package,
     update_tether_session_frame,
     upsert_google_user,
 )
@@ -209,6 +215,7 @@ async def lifespan(app: FastAPI):
     ensure_directories()
     init_db()
     seed_admin_from_env()
+    seed_default_packages()
     ensure_default_frames()
     if not scan_sessions():
         generate_mock_session(photo_count=6)
@@ -712,6 +719,7 @@ async def api_save_settings(
 async def api_modes(request: Request):
     user = _get_session_user(request)
     unlocked = list_user_unlocked_frame_ids(user["id"]) if user else []
+    unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
     pricing_on = get_pricing_enabled()
     return {
         "camera_tether_mode": get_camera_tether_mode(),
@@ -719,6 +727,7 @@ async def api_modes(request: Request):
         "online_mode": pricing_on,
         "free_watermark_enabled": get_free_watermark_enabled(),
         "unlocked_frame_ids": unlocked,
+        "unlocked_package_ids": unlocked_pkgs,
     }
 
 
@@ -1724,11 +1733,94 @@ async def api_delete_frame(
     return {"ok": True}
 
 
+# ---------- Shoot Packages CRUD (6 Default Packages + Paid Mode Sync) ----------
+
+class UpdatePackagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = None
+    price: Optional[int] = None
+    shot_count: Optional[int] = None
+    countdown_per_shot_sec: Optional[int] = None
+    shoot_duration_sec: Optional[int] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+def _decorate_packages(raw_packages: List[Dict[str, Any]], pricing_on: bool) -> List[Dict[str, Any]]:
+    out = []
+    for p in raw_packages:
+        item = dict(p)
+        orig_price = max(0, int(item.get("price") or 0))
+        item["price"] = orig_price
+        item["effective_price"] = orig_price if pricing_on else 0
+        out.append(item)
+    return out
+
+
+@app.get("/api/packages")
+async def api_list_packages(request: Request):
+    pricing_on = get_pricing_enabled()
+    is_admin = _get_session_admin(request) is not None
+    user = _get_session_user(request)
+    raw = list_db_packages(include_inactive=is_admin)
+    if not raw:
+        raw = seed_default_packages()
+    unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
+    return {
+        "ok": True,
+        "packages": _decorate_packages(raw, pricing_on),
+        "pricing_enabled": pricing_on,
+        "unlocked_package_ids": unlocked_pkgs,
+    }
+
+
+@app.put("/api/admin/packages/{package_id}")
+async def api_admin_update_package(
+    package_id: str,
+    payload: UpdatePackagePayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    updated = update_db_package(
+        package_id=package_id,
+        name=payload.name,
+        price=payload.price,
+        shot_count=payload.shot_count,
+        countdown_per_shot_sec=payload.countdown_per_shot_sec,
+        shoot_duration_sec=payload.shoot_duration_sec,
+        description=payload.description,
+        is_active=payload.is_active,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp này.")
+    pricing_on = get_pricing_enabled()
+    _broadcast_event("packages_updated")
+    return {
+        "ok": True,
+        "package": _decorate_packages([updated], pricing_on)[0],
+        "pricing_enabled": pricing_on,
+    }
+
+
+@app.post("/api/admin/packages/reset-defaults")
+async def api_admin_reset_packages(
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    reset_list = seed_default_packages(force_reset=True)
+    pricing_on = get_pricing_enabled()
+    _broadcast_event("packages_updated")
+    return {
+        "ok": True,
+        "packages": _decorate_packages(reset_list, pricing_on),
+        "pricing_enabled": pricing_on,
+    }
+
+
 # ---------- VietQR Orders & Payment Webhooks (PayOS / SePay) ----------
 
 class CreateOrderPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    frame_id: str
+    frame_id: Optional[str] = None
+    package_id: Optional[str] = None
     session_id: str = "online_session"
 
 
@@ -1747,11 +1839,55 @@ async def api_create_order(
         error_message="Quá nhiều yêu cầu tạo đơn thanh toán.",
     )
 
+    pricing_on = get_pricing_enabled()
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+
+    # Branch A: Shoot Package VietQR payment
+    if payload.package_id:
+        pkg = get_db_package(payload.package_id)
+        if not pkg:
+            raise HTTPException(status_code=404, detail="Không tìm thấy gói chụp.")
+
+        amount = max(0, int(pkg.get("price") or 0)) if pricing_on else 0
+        if amount <= 0:
+            return {"ok": True, "free": True, "unlocked": True, "package_id": pkg["id"]}
+
+        paid_existing = has_paid_package_order(user["id"], pkg["id"], payload.session_id)
+        if paid_existing:
+            return {
+                "ok": True,
+                "already_paid": True,
+                "unlocked": True,
+                "package_id": pkg["id"],
+                "order": paid_existing,
+            }
+
+        order = create_payment_order(
+            user_id=user["id"],
+            frame_id=f"pkg:{pkg['id']}",
+            package_id=pkg["id"],
+            session_id=payload.session_id or "online_session",
+            amount=amount,
+        )
+        qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
+        return {
+            "ok": True,
+            "unlocked": False,
+            "order": order,
+            "payment": qr_info,
+            "package_id": pkg["id"],
+            "frame_name": pkg["name"],
+        }
+
+    # Branch B: Frame VietQR payment (existing logic)
+    if not payload.frame_id:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn mẫu khung hoặc gói chụp.")
+
     frame = get_db_frame(payload.frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung.")
 
-    pricing_on = get_pricing_enabled()
     amount = max(0, int(frame.get("price") or 0)) if pricing_on else 0
     if amount <= 0:
         return {"ok": True, "free": True, "unlocked": True, "frame_id": frame["id"]}
@@ -1771,8 +1907,6 @@ async def api_create_order(
         session_id=payload.session_id or "online_session",
         amount=amount,
     )
-    settings = get_settings()
-    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
 
     return {

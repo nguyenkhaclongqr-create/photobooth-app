@@ -117,6 +117,7 @@
     <!-- Tabs -->
     <div class="admin-tabs">
       <button class="tab-btn active" data-tab="editor" type="button">🖼️ Trình Tạo &amp; Quản Lý Khung</button>
+      <button class="tab-btn" data-tab="packages" type="button">📦 Gói Chụp &amp; Giá (6 Gói)</button>
       <button class="tab-btn" data-tab="tether" type="button">📷 Máy Ảnh (Tether Mode)</button>
       <button class="tab-btn" data-tab="sessions" type="button">📁 Chụp Giả Lập &amp; Thư Mục Ảnh</button>
       <button class="tab-btn" data-tab="settings" type="button">⚙️ Cài Đặt Studio &amp; Mã QR</button>
@@ -410,6 +411,42 @@
         </div>
 
         <div class="session-manage-list" id="adminSessionList"></div>
+      </div>
+    </section>
+
+    <!-- TAB: SHOOT PACKAGES MANAGER -->
+    <section class="tab-panel hidden" id="tab-packages">
+      <div class="section-card">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">📦</span>
+            Quản lý 6 Gói Chụp &amp; Thời Gian Hẹn Giờ
+          </h2>
+          <div class="btn-row">
+            <span class="pill" id="adminPackagesCount">6 gói</span>
+            <button class="btn btn-sm" id="btnResetDefaultPackages" type="button">↺ Khôi phục 6 gói mặc định</button>
+          </div>
+        </div>
+
+        <div class="info-box" id="packagesPricingStatusNote" style="margin-bottom:16px;">
+          Đang áp dụng giá gốc từng gói khi tạo mã VietQR. Bạn có thể sửa trực tiếp Giá tiền, Số ảnh, Thời gian chụp và Đếm ngược từng tấm rồi bấm <strong>Lưu</strong>.
+        </div>
+
+        <div class="pkg-table-wrap">
+          <table class="pkg-table">
+            <thead>
+              <tr>
+                <th>Tên gói &amp; Mô tả gợi ý</th>
+                <th>Giá tiền (VNĐ)</th>
+                <th>Số ảnh</th>
+                <th>Thời gian chụp (giây)</th>
+                <th>Đếm ngược mỗi tấm (giây)</th>
+                <th>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="adminPackagesTableBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
