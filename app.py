@@ -587,12 +587,18 @@ async def auth_logout_get(request: Request):
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def page_customer():
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 @app.get("/admin", response_class=HTMLResponse)
 async def page_admin():
-    return FileResponse(STATIC_DIR / "admin.html")
+    return FileResponse(
+        STATIC_DIR / "admin.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])

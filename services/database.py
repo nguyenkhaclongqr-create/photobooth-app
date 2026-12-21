@@ -571,11 +571,21 @@ def list_db_frames(category: Optional[str] = None) -> List[Dict[str, Any]]:
         if cat_filter and cat_filter != "all" and cat_filter in VALID_FRAME_CATEGORY_IDS:
             q = q.filter(Frame.category == cat_filter)
         rows = (
-            q.order_by(Frame.is_default.asc(), Frame.created_at.desc(), Frame.name.asc())
+            q.order_by(Frame.is_default.asc(), Frame.name.asc(), Frame.created_at.desc())
             .all()
         )
+        # Keep custom Admin frames newest-first, while built-in/seeded frames stay cleanly 01 -> 10
+        custom_rows = sorted(
+            [r for r in rows if not r.is_default],
+            key=lambda r: r.created_at or datetime.min,
+            reverse=True,
+        )
+        default_rows = sorted(
+            [r for r in rows if r.is_default],
+            key=lambda r: (r.category or "daily", r.id or "", r.name or ""),
+        )
         valid = []
-        for fr in rows:
+        for fr in custom_rows + default_rows:
             # If local frame (non-HTTP), verify file exists on disk
             if not (fr.image_url or "").startswith("http") and fr.filename:
                 if not (FRAMES_DIR / fr.filename).exists():
