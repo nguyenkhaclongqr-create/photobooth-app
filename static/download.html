@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tải Ảnh &amp; Boomerang — Photobooth Studio</title>
+  <title>Tải Ảnh &amp; Video Kỷ Niệm — SMC Photobooth Studio</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
@@ -297,13 +297,23 @@
       border: 1px solid #FDE68A;
       color: #92400E;
     }
+    .dl-logo {
+      width: 68px;
+      height: 68px;
+      object-fit: contain;
+      border-radius: 50%;
+      margin: 0 auto 10px;
+      display: block;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.10);
+    }
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <div class="card" id="card">
-    <h1>Photobooth Studio</h1>
-    <div class="sub" id="meta">Đang tải ảnh chất lượng cao...</div>
+    <img class="dl-logo" src="/static/img/smc-logo.png" alt="SMC Logo" />
+    <h1>SMC Photobooth Studio</h1>
+    <div class="sub" id="meta">Đang tải ảnh gốc siêu nét...</div>
     <div id="content"></div>
   </div>
   <script>
@@ -319,7 +329,7 @@
       const meta = document.getElementById("meta");
       const content = document.getElementById("content");
       try {
-        const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}`);
+        const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}`, { cache: "no-store" });
         if (res.status === 410) {
           throw new Error("Mã QR / Link đã hết hạn (chỉ có hiệu lực 24 giờ sau khi chụp).");
         }
@@ -328,9 +338,7 @@
           throw new Error(errJson.detail || "Không tìm thấy ảnh hoặc liên kết đã hết hạn.");
         }
         const data = await res.json();
-        const wOut = Number(data.width || 1200);
-        const hOut = Number(data.height || 1800);
-        meta.textContent = `${data.frame_name || "Photobooth"} • ${wOut}×${hOut}px (300 DPI)`;
+        meta.textContent = `${data.frame_name || "SMC Photobooth"} • Ảnh gốc siêu nét & Video kỷ niệm`;
 
         content.replaceChildren();
 
@@ -362,7 +370,7 @@
           tabPhoto = document.createElement("button");
           tabPhoto.className = "media-tab active";
           tabPhoto.type = "button";
-          tabPhoto.textContent = "Ảnh 300 DPI";
+          tabPhoto.textContent = "Ảnh gốc siêu nét";
 
           tabGif = document.createElement("button");
           tabGif.className = "media-tab";
@@ -394,7 +402,7 @@
         dlLink.className = "btn-download";
         dlLink.href = dlUrl;
         dlLink.setAttribute("download", "");
-        dlLink.textContent = `⬇️ Tải Ảnh 300 DPI (${wOut}×${hOut}px)`;
+        dlLink.textContent = "⬇️ Tải ảnh gốc siêu nét";
         content.appendChild(dlLink);
 
         if (processVideoDl) {
@@ -403,20 +411,8 @@
           vidLink.style.marginBottom = "10px";
           vidLink.href = processVideoDl;
           vidLink.setAttribute("download", "");
-          vidLink.textContent = mp4DlUrl
-            ? "🎬 Tải Video quá trình chụp (MP4)"
-            : "🎬 Tải Video quá trình chụp (GIF)";
+          vidLink.textContent = "🎬 Tải video quá trình chụp";
           content.appendChild(vidLink);
-        }
-
-        if (psDlUrl) {
-          const psLink = document.createElement("a");
-          psLink.className = "btn-gif";
-          psLink.style.marginBottom = "10px";
-          psLink.href = psDlUrl;
-          psLink.setAttribute("download", "");
-          psLink.textContent = "🖨️ Tải bản in ghép đôi 2 dải (1200×1800)";
-          content.appendChild(psLink);
         }
 
         if (mp4DlUrl && gifDlUrl) {
@@ -424,7 +420,7 @@
           gifLink.className = "btn-gif";
           gifLink.href = gifDlUrl;
           gifLink.setAttribute("download", "");
-          gifLink.textContent = "🎞️ Tải thêm Boomerang GIF";
+          gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
           content.appendChild(gifLink);
         }
 
@@ -433,7 +429,7 @@
           let printPkgs = [];
           let printPricingOn = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
           try {
-            const ppRes = await fetch("/api/print-packages");
+            const ppRes = await fetch("/api/print-packages", { cache: "no-store" });
             if (ppRes.ok) {
               const ppData = await ppRes.json();
               printPkgs = ppData.print_packages || [];
@@ -447,7 +443,7 @@
           pCard.className = "print-card";
 
           const pTitle = document.createElement("h3");
-          pTitle.textContent = "🖨️ Print / In ảnh cứng 300 DPI";
+          pTitle.textContent = "🖨️ In ảnh giấy lấy liền";
           pCard.appendChild(pTitle);
 
           const pBody = document.createElement("div");
@@ -469,8 +465,8 @@
             const stText =
               job.status === "printed"
                 ? "Đã in xong — mời bạn nhận ảnh tại quầy!"
-                : "Đã vào Hàng chờ in theo đợt — báo mã này cho nhân viên quầy nhé!";
-            done.textContent = `✅ Đã xác nhận in! Mã đơn in: #${job.print_code} (${job.copies} bản) • ${stText}`;
+                : "Đã vào hàng chờ in";
+            done.textContent = `✅ Đã thanh toán ${job.copies} bản in • ${stText} • Mã đơn #${job.print_code}`;
             pBody.appendChild(done);
           }
 
@@ -544,7 +540,7 @@
             stopPrintPoll();
             pollTimer = setInterval(async () => {
               try {
-                const sr = await fetch(`/api/print-jobs/${encodeURIComponent(job.id)}/status`);
+                const sr = await fetch(`/api/print-jobs/${encodeURIComponent(job.id)}/status`, { cache: "no-store" });
                 if (!sr.ok) return;
                 const sd = await sr.json();
                 if (sd.unlocked && sd.print_job) {
@@ -595,13 +591,13 @@
             } else {
               // Customer chose "Không in" upfront -> clean Pay-to-Print trigger + quick package picker
               const intro = document.createElement("p");
-              intro.textContent = "Bạn muốn in ảnh giấy 300 DPI lấy ngay? Chọn gói in bên dưới và thanh toán VietQR.";
+              intro.textContent = "Bạn muốn in ảnh giấy siêu nét lấy ngay tại quầy? Chọn gói in bên dưới nhé.";
               pBody.appendChild(intro);
 
               const openPickerBtn = document.createElement("button");
               openPickerBtn.type = "button";
               openPickerBtn.className = "btn-print-req";
-              openPickerBtn.textContent = "🖨️ Print / In ảnh";
+              openPickerBtn.textContent = "🖨️ Mua thêm bản in";
               pBody.appendChild(openPickerBtn);
 
               const pickerWrap = document.createElement("div");

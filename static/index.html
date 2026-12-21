@@ -3,30 +3,28 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Photobooth Studio — Chụp Ảnh, Ghép Khung &amp; Boomerang</title>
+  <title>SMC Photobooth Studio — CLB Truyền Thông ĐH Đồng Nai</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222b" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222c" />
 </head>
-<body>
+<body class="kiosk-body">
 
   <!-- MANDATORY LOGIN / REGISTER GATE (NO GUEST MODE) -->
   <section class="login-gate" id="loginGate">
     <div class="login-card">
-      <div class="login-logo">📸</div>
-      <h1 id="loginStudioTitle">PHOTOBOOTH STUDIO</h1>
+      <img class="login-brand-logo" src="/static/img/smc-logo.png" alt="SMC Logo" />
+      <h1 id="loginStudioTitle">SMC PHOTOBOOTH STUDIO</h1>
       <p>
-        Đăng nhập hoặc tạo tài khoản sinh viên để chụp ảnh Live Camera, ghép khung 300 DPI, tạo Boomerang GIF và lưu vào Album cá nhân.
+        Đăng nhập hoặc tạo tài khoản sinh viên để chụp ảnh lấy liền, tải ảnh gốc siêu nét &amp; video kỷ niệm qua mã QR.
       </p>
 
-      <!-- 2 Clear Auth Tabs -->
       <div class="auth-tabs" id="authTabs">
         <button class="auth-tab active" data-auth-tab="login" type="button">Đăng nhập</button>
         <button class="auth-tab" data-auth-tab="register" type="button">Tạo tài khoản mới</button>
       </div>
 
-      <!-- TAB 1: LOCAL LOGIN -->
       <form class="auth-form" id="formLogin" autocomplete="on">
         <div class="auth-field">
           <label for="loginIdentifier">Email hoặc Mã số sinh viên (MSSV)</label>
@@ -41,7 +39,6 @@
         </button>
       </form>
 
-      <!-- TAB 2: REGISTER NEW STUDENT ACCOUNT -->
       <form class="auth-form hidden" id="formRegister" autocomplete="on">
         <div class="auth-field">
           <label for="regFullName">Họ và tên</label>
@@ -65,7 +62,6 @@
       </form>
 
       <div class="login-alert hidden" id="loginAlert"></div>
-
       <div class="auth-divider">hoặc tiếp tục với</div>
 
       <a class="btn-google" id="btnGoogleLogin" href="/auth/login">
@@ -80,24 +76,41 @@
     </div>
   </section>
 
-  <!-- AUTHENTICATED APP SHELL -->
-  <div id="appShell" class="hidden">
-    <header class="topbar">
-      <div class="topbar-inner">
+  <!-- AUTHENTICATED 8-SCREEN FULL-SCREEN KIOSK SHELL (100dvh) -->
+  <div id="appShell" class="kiosk-shell hidden">
+    <header class="topbar kiosk-topbar">
+      <div class="topbar-inner kiosk-topbar-inner">
         <div class="brand">
-          <div class="brand-icon">📸</div>
+          <img class="brand-logo-img" src="/static/img/smc-logo.png" alt="SMC Logo" />
           <div>
-            <h1 id="studioTitle">PHOTOBOOTH STUDIO</h1>
+            <h1 id="studioTitle">SMC PHOTOBOOTH</h1>
             <div class="brand-sub">
               <span class="live-dot"></span>
-              <span>Life4Cuts Studio • 300 DPI • Boomerang</span>
+              <span>CLB Truyền Thông • ĐH Đồng Nai</span>
             </div>
           </div>
         </div>
 
+        <!-- Compact 8-Step Wizard Progress + Back Button -->
+        <div class="kiosk-progress-wrap" id="kioskProgressWrap">
+          <button class="btn btn-sm btn-ghost hidden" id="btnWizardBack" type="button">← Quay lại</button>
+          <div class="kiosk-dots" id="kioskDots" aria-label="Tiến trình 8 bước">
+            <span class="kdot active" data-kstep="1"></span>
+            <span class="kdot" data-kstep="2"></span>
+            <span class="kdot" data-kstep="3"></span>
+            <span class="kdot" data-kstep="4"></span>
+            <span class="kdot" data-kstep="5"></span>
+            <span class="kdot" data-kstep="6"></span>
+            <span class="kdot" data-kstep="7"></span>
+            <span class="kdot" data-kstep="8"></span>
+          </div>
+          <span class="pill kiosk-step-pill" id="kioskStepLabel">Bước 1 / 8 • Chào mừng</span>
+          <span class="pill hidden" id="boothSessionBadge">Phiên mới</span>
+        </div>
+
         <div class="topbar-actions">
-          <button class="btn btn-accent" id="btnOpenAlbum" type="button">
-            📁 Album của tôi (<span id="albumCountBadge">0</span>)
+          <button class="btn btn-accent btn-sm" id="btnOpenAlbum" type="button">
+            📁 Album (<span id="albumCountBadge">0</span>)
           </button>
           <div class="user-chip" id="userChip" title="">
             <img class="user-avatar hidden" id="userAvatarImg" src="" alt="" referrerpolicy="no-referrer" />
@@ -109,114 +122,179 @@
       </div>
     </header>
 
-    <main class="container">
-      <!-- 5-STEP MALL PHOTOBOOTH PROGRESS BAR -->
-      <nav class="booth-stepper" id="boothStepper" aria-label="Tiến trình chụp Photobooth">
-        <div class="stepper-track">
-          <div class="stepper-item active" data-step="1"><span class="stepper-num">1</span><span class="stepper-label">Chọn gói</span></div>
-          <div class="stepper-item" data-step="2"><span class="stepper-num">2</span><span class="stepper-label">Thanh toán</span></div>
-          <div class="stepper-item" data-step="3"><span class="stepper-num">3</span><span class="stepper-label">Chụp ảnh</span></div>
-          <div class="stepper-item" data-step="4"><span class="stepper-num">4</span><span class="stepper-label">Chọn khung</span></div>
-          <div class="stepper-item" data-step="5"><span class="stepper-num">5</span><span class="stepper-label">Nhận QR</span></div>
-        </div>
-        <span class="pill" id="boothSessionBadge">Phiên chụp mới</span>
-      </nav>
+    <main class="kiosk-viewport" id="kioskViewport">
 
-      <!-- CAPTURE LOCKED BANNER (STEP 4 — NO BACK TO SHOOT) -->
-      <div class="capture-locked-banner hidden" id="captureLockedBanner">
-        <div>
-          <strong>🔒 Đã kết thúc phiên chụp — Chuyển sang chọn khung &amp; Filter</strong>
-          <div style="font-size:13px; color:var(--text-muted); margin-top:2px;">
-            Camera đã tắt. Hãy chọn mẫu khung, bộ lọc màu Hàn Quốc và bấm <strong>Ghép ảnh &amp; Tạo mã QR</strong>!
-          </div>
-        </div>
-        <span class="pill frame-timer-pill" id="frameSelectTimerPill">⏱️ Nhắc chọn khung: 01:30</span>
-      </div>
-
-      <!-- STEP 0: SHOOT PACKAGE + OPTIONAL PRINT PACKAGE PICKER -->
-      <section class="section-card" id="stepPackages" style="margin-bottom:20px;">
-        <div class="section-header">
-          <h2 class="step-title">
-            <span class="step-badge">1</span>
-            Thông tin nhóm &amp; Chọn Gói Chụp
-          </h2>
-          <span class="pill" id="activePackagePill">Đang tải gói chụp...</span>
-        </div>
-
-        <!-- Required Customer Name & Class Inputs (used for Print Queue & Google Drive folder) -->
-        <div class="customer-info-grid" id="customerInfoBox">
-          <div class="customer-field">
-            <label for="customerNameInput">👤 Tên nhóm / Họ tên đại diện <span class="req-star">*</span></label>
-            <input class="caption-input" id="customerNameInput" type="text" maxlength="100" required placeholder="VD: Minh Quang hoặc Nhóm 3 Bạn Thân" />
-          </div>
-          <div class="customer-field">
-            <label for="customerClassInput">🏫 Lớp / CLB <span class="req-star">*</span></label>
-            <input class="caption-input" id="customerClassInput" type="text" maxlength="60" required placeholder="VD: DH15SNV1" />
-          </div>
-        </div>
-
-        <div class="pkg-sub-heading">Phần 1 — Chọn Gói Chụp (File mềm + Video QR) <span class="req-star">*</span></div>
-        <div class="package-grid" id="packageGrid"></div>
-
-        <!-- Optional Hardcopy Print Package Add-On -->
-        <div class="print-addon-section" id="printAddonSection">
-          <div class="print-addon-header">
-            <div style="font-weight:800; font-size:15px;">Phần 2 — Tùy chọn In ảnh cứng 300 DPI</div>
-            <span class="pill" id="activePrintPackagePill">Không in (0đ)</span>
-          </div>
-          <div class="print-package-grid" id="printPackageGrid"></div>
-        </div>
-
-        <!-- Live Order Summary & Proceed CTA -->
-        <div class="package-checkout-bar" id="packageCheckoutBar">
-          <div class="checkout-summary-text">
-            <div class="checkout-breakdown" id="packageCheckoutBreakdown">Gói Chuẩn (4 ảnh): 15.000đ</div>
-            <div class="checkout-total" id="packageCheckoutTotal">Tổng cộng: 15.000đ</div>
-          </div>
-          <button class="btn btn-primary" id="btnConfirmPackageAndPay" type="button">
-            💳 Thanh toán &amp; Bắt đầu chụp →
+      <!-- ==================== SCREEN 1: WELCOME ==================== -->
+      <section class="kiosk-screen active" id="screen-1" data-screen="1">
+        <div class="kiosk-center-card welcome-hero-card">
+          <img class="welcome-logo" src="/static/img/smc-logo.png" alt="SMC Dong Nai University" />
+          <div class="welcome-eyebrow">CLB TRUYỀN THÔNG • ĐẠI HỌC ĐỒNG NAI</div>
+          <h2 class="welcome-title">SMC Photobooth Studio</h2>
+          <p class="welcome-sub">
+            Chụp ảnh phong cách Hàn Quốc lấy liền • Tải ảnh gốc siêu nét &amp; video kỷ niệm ngay qua mã QR
+          </p>
+          <button class="btn btn-primary welcome-cta-btn" id="btnStartKiosk" type="button">
+            📸 BẮT ĐẦU CHỤP
           </button>
         </div>
       </section>
 
-      <!-- STEP 1: PHOTO INTAKE (LIVE CAMERA OR UPLOAD) -->
-      <section class="section-card" id="stepIntake">
-        <div class="section-header">
-          <h2 class="step-title">
-            <span class="step-badge">1</span>
-            Chụp ảnh trực tiếp hoặc Tải ảnh lên
-          </h2>
-          <span class="pill" id="trayStatusPill">Khay ảnh: 0 ảnh</span>
-        </div>
-
-        <!-- Mode Switcher -->
-        <div class="mode-tabs">
-          <button class="mode-tab active" data-mode="camera" type="button">📷 Chụp ảnh trực tiếp (Live Camera)</button>
-          <button class="mode-tab" data-mode="upload" type="button">📤 Tải ảnh từ điện thoại / máy tính</button>
-        </div>
-
-        <!-- MODE B: LIVE CAMERA PHOTOBOOTH -->
-        <div id="paneCamera">
-          <!-- Synced Package Countdown Timer Bar -->
-          <div class="pkg-timer-bar" id="packageSessionTimerBar">
-            <div class="pkg-timer-info">
-              <strong id="pkgTimerName">Gói Chuẩn (4 ảnh)</strong>
-              <span class="pkg-timer-meta" id="pkgShotsProgress">Đã chụp: 0 / 4 tấm</span>
-              <span class="pill" id="pkgPerShotPill">⏳ 7s / tấm</span>
-            </div>
-            <div class="pkg-timer-right">
-              <div class="pkg-clock-box">
-                <span class="pkg-clock-label">Thời gian lượt chụp</span>
-                <span class="pkg-clock-val" id="pkgDurationClock">01:30</span>
-              </div>
-              <button class="btn btn-sm btn-primary" id="btnStartPkgTimer" type="button">▶ Bắt đầu</button>
-              <button class="btn btn-sm" id="btnResetPkgTimer" type="button">↺ Đặt lại</button>
+      <!-- ==================== SCREEN 2: CUSTOMER NAME & CLASS ==================== -->
+      <section class="kiosk-screen hidden" id="screen-2" data-screen="2">
+        <div class="kiosk-center-card form-step-card">
+          <div class="kiosk-screen-head">
+            <span class="step-badge">2</span>
+            <div>
+              <h2>Nhập thông tin nhóm chụp</h2>
+              <p>Thông tin dùng để gắn tên đơn in ảnh tại quầy và lưu thư mục ảnh kỷ niệm riêng cho bạn.</p>
             </div>
           </div>
 
-          <div class="camera-grid">
-            <!-- Viewfinder -->
-            <div class="camera-stage" id="cameraStage">
+          <div class="kiosk-form-stack">
+            <div class="customer-field">
+              <label for="customerNameInput">👤 Tên nhóm / Họ tên đại diện <span class="req-star">*</span></label>
+              <input class="caption-input kiosk-big-input" id="customerNameInput" type="text" maxlength="100" required placeholder="VD: Minh Quang hoặc Nhóm 3 Bạn Thân" />
+            </div>
+            <div class="customer-field">
+              <label for="customerClassInput">🏫 Lớp / CLB <span class="req-star">*</span></label>
+              <input class="caption-input kiosk-big-input" id="customerClassInput" type="text" maxlength="60" required placeholder="VD: DH15SNV1" />
+            </div>
+          </div>
+
+          <div class="kiosk-footer-bar">
+            <button class="btn btn-ghost" id="btnScreen2Back" type="button">← Quay lại</button>
+            <button class="btn btn-primary kiosk-next-btn" id="btnScreen2Next" type="button">Tiếp tục chọn số ảnh →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCREEN 3: CHOOSE SHOOT PACKAGE ==================== -->
+      <section class="kiosk-screen hidden" id="screen-3" data-screen="3">
+        <div class="kiosk-wide-card">
+          <div class="section-header" style="margin-bottom:12px;">
+            <h2 class="step-title">
+              <span class="step-badge">3</span>
+              Chọn Gói Chụp (File mềm siêu nét + Video QR)
+            </h2>
+            <span class="pill" id="activePackagePill">Đang tải gói chụp...</span>
+          </div>
+
+          <div class="kiosk-scroll-body">
+            <div class="package-grid" id="packageGrid"></div>
+          </div>
+
+          <div class="kiosk-footer-bar">
+            <button class="btn btn-ghost" id="btnScreen3Back" type="button">← Quay lại</button>
+            <button class="btn btn-primary kiosk-next-btn" id="btnScreen3Next" type="button">Tiếp tục chọn gói in →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCREEN 4: CHOOSE PRINT PACKAGE ==================== -->
+      <section class="kiosk-screen hidden" id="screen-4" data-screen="4">
+        <div class="kiosk-wide-card">
+          <div class="section-header" style="margin-bottom:12px;">
+            <h2 class="step-title">
+              <span class="step-badge">4</span>
+              Chọn Gói In Ảnh Cứng (Tùy chọn)
+            </h2>
+            <span class="pill" id="activePrintPackagePill">Không in (0đ)</span>
+          </div>
+
+          <div class="kiosk-scroll-body">
+            <div class="print-package-grid kiosk-print-grid-4" id="printPackageGrid"></div>
+          </div>
+
+          <div class="package-checkout-bar kiosk-checkout-footer" id="packageCheckoutBar">
+            <div class="checkout-summary-text">
+              <div class="checkout-breakdown" id="packageCheckoutBreakdown">Gói Chuẩn (4 ảnh): 15.000đ</div>
+              <div class="checkout-total" id="packageCheckoutTotal">Tổng cộng: 15.000đ</div>
+            </div>
+            <div style="display:flex; gap:10px; align-items:center;">
+              <button class="btn btn-ghost" id="btnScreen4Back" type="button">← Quay lại</button>
+              <button class="btn btn-primary kiosk-next-btn" id="btnConfirmPackageAndPay" type="button">
+                💳 Thanh toán &amp; Bắt đầu chụp →
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCREEN 5: VIETQR PAYMENT FULL-SCREEN ==================== -->
+      <section class="kiosk-screen hidden" id="screen-5" data-screen="5">
+        <div class="kiosk-wide-card" style="max-width:860px;">
+          <div class="section-header" style="margin-bottom:14px;">
+            <h2 class="step-title">
+              <span class="step-badge">5</span>
+              Thanh toán VietQR để mở khóa Camera
+            </h2>
+            <span class="pill" id="screen5StatusPill">⏳ Đang chờ thanh toán tự động...</span>
+          </div>
+
+          <div class="vietqr-card-body">
+            <div class="vietqr-img-box">
+              <img id="screen5QrImg" src="" alt="Mã VietQR thanh toán" />
+            </div>
+            <div class="vietqr-info-list">
+              <div class="vietqr-info-row">
+                <span style="color:var(--text-muted);">Gói đã chọn:</span>
+                <strong id="screen5ItemLabel">-</strong>
+              </div>
+              <div class="vietqr-info-row">
+                <span style="color:var(--text-muted);">Tổng tiền thanh toán:</span>
+                <strong id="screen5Amount" class="vietqr-amount-val">0đ</strong>
+              </div>
+              <div class="vietqr-info-row">
+                <span style="color:var(--text-muted);">Ngân hàng / STK:</span>
+                <strong id="screen5BankInfo">-</strong>
+              </div>
+              <div class="vietqr-info-row">
+                <span style="color:var(--text-muted);">Chủ tài khoản:</span>
+                <strong id="screen5AccountName">-</strong>
+              </div>
+              <div class="vietqr-info-row highlight">
+                <span>Nội dung CK (giữ nguyên):</span>
+                <strong id="screen5OrderCode" class="vietqr-code-val">PB000000</strong>
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+                <button class="btn btn-primary btn-sm" id="btnScreen5CopyCode" type="button" style="flex:1;">📋 Copy nội dung CK</button>
+                <a class="btn btn-accent btn-sm hidden" id="btnScreen5Payos" href="#" target="_blank" rel="noopener">🔗 Mở cổng PayOS</a>
+              </div>
+              <div style="font-size:12.5px; color:var(--text-muted); line-height:1.5;">
+                💡 Hệ thống tự kiểm tra mỗi 3 giây và tự chuyển vào màn hình chụp ngay khi nhận tiền. Nếu trả tiền mặt tại quầy, báo nhân viên bấm <strong>Xác nhận đã thu tiền</strong> nhé!
+              </div>
+            </div>
+          </div>
+
+          <div class="kiosk-footer-bar" style="margin-top:16px;">
+            <button class="btn btn-ghost" id="btnScreen5Back" type="button">← Quay lại chọn gói</button>
+            <span style="font-size:13px; color:var(--text-muted);">Tự động mở khóa Camera sau khi thanh toán</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCREEN 6: LIVE CAMERA FULL-SCREEN ==================== -->
+      <section class="kiosk-screen hidden" id="screen-6" data-screen="6">
+        <div class="kiosk-camera-shell">
+          <!-- Left: Huge Live Viewfinder + Package Countdown Bar -->
+          <div class="kiosk-cam-left">
+            <div class="pkg-timer-bar" id="packageSessionTimerBar" style="margin-bottom:10px;">
+              <div class="pkg-timer-info">
+                <strong id="pkgTimerName">Gói Chuẩn (4 ảnh)</strong>
+                <span class="pkg-timer-meta" id="pkgShotsProgress">Đã chụp: 0 / 4 tấm</span>
+                <span class="pill" id="pkgPerShotPill">⏳ 7s / tấm</span>
+              </div>
+              <div class="pkg-timer-right">
+                <div class="pkg-clock-box">
+                  <span class="pkg-clock-label">Thời gian chụp</span>
+                  <span class="pkg-clock-val" id="pkgDurationClock">01:30</span>
+                </div>
+                <button class="btn btn-sm btn-primary" id="btnStartPkgTimer" type="button">▶ Bắt đầu</button>
+                <button class="btn btn-sm" id="btnResetPkgTimer" type="button">↺ Đặt lại</button>
+              </div>
+            </div>
+
+            <div class="camera-stage kiosk-cam-stage" id="cameraStage">
               <video id="cameraVideo" class="mirrored" autoplay playsinline muted></video>
               <div class="camera-filter-badge" id="camFilterBadge">✨ Gốc</div>
               <div class="camera-countdown hidden" id="cameraCountdown">3</div>
@@ -229,282 +307,330 @@
                 <div style="font-size:48px;">🎥</div>
                 <strong style="font-size:17px;">Sẵn sàng chụp ảnh Photobooth</strong>
                 <span style="font-size:13.5px; color:var(--text-muted); max-width:300px;">
-                  Bấm nút bên dưới để bật Camera trước (điện thoại) hoặc Webcam (laptop) với bộ lọc màu thời gian thực.
+                  Bấm nút bên dưới để bật Camera và bắt đầu tạo dáng ngay!
                 </span>
                 <button class="btn btn-primary" id="btnStartCamera" type="button">📷 Bật Camera ngay</button>
               </div>
             </div>
+            <canvas id="captureCanvas" class="hidden"></canvas>
+          </div>
 
-            <!-- Live Camera Controls -->
-            <div class="camera-controls-panel">
+          <!-- Right: Compact Controls + Filmstrip Tray + Lock & Go to Frame CTA -->
+          <div class="kiosk-cam-right">
+            <div class="mode-tabs" style="margin-bottom:10px;">
+              <button class="mode-tab active" data-mode="camera" type="button">📷 Chụp trực tiếp</button>
+              <button class="mode-tab" data-mode="upload" type="button">📤 Tải ảnh lên</button>
+            </div>
+
+            <div id="paneCamera" class="kiosk-cam-controls-scroll">
               <div class="control-block">
-                <span class="control-label">⚙️ Tùy chọn Camera</span>
+                <span class="control-label">⚙️ Camera</span>
                 <div class="chip-row">
                   <button class="chip-btn active" id="btnToggleMirror" type="button">🪞 Lật gương Live: BẬT</button>
-                  <button class="chip-btn" id="btnSwitchCam" type="button">🔄 Đổi Camera</button>
+                  <button class="chip-btn" id="btnSwitchCam" type="button">🔄 Đổi Cam</button>
                   <button class="chip-btn hidden" id="btnStopCamera" type="button">⏹ Tắt Cam</button>
                 </div>
-                <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">
-                  Live View lật gương dễ tạo dáng • Ảnh xuất 300 DPI tự giữ đúng chiều thật (không ngược chữ).
-                </div>
               </div>
 
               <div class="control-block">
-                <span class="control-label">⏱️ Hẹn giờ chụp mỗi tấm</span>
+                <span class="control-label">⏱️ Hẹn giờ mỗi tấm</span>
                 <div class="chip-row" id="timerRow">
                   <button class="chip-btn active" id="btnPkgTimerChip" data-timer="7" type="button">📦 Theo gói (7s)</button>
-                  <button class="chip-btn" data-timer="0" type="button">⚡ Chụp ngay</button>
-                  <button class="chip-btn" data-timer="3" type="button">⏱️ 3 giây</button>
-                  <button class="chip-btn" data-timer="5" type="button">⏱️ 5 giây</button>
+                  <button class="chip-btn" data-timer="0" type="button">⚡ Ngay</button>
+                  <button class="chip-btn" data-timer="3" type="button">⏱️ 3s</button>
+                  <button class="chip-btn" data-timer="5" type="button">⏱️ 5s</button>
                 </div>
               </div>
 
               <div class="control-block">
-                <span class="control-label">🎨 Filter màu Hàn Quốc (Live View)</span>
+                <span class="control-label">🎨 Filter màu Hàn Quốc</span>
                 <div class="chip-row" id="liveFilterRow">
                   <button class="chip-btn active" data-cam-filter="original" type="button">✨ Gốc</button>
-                  <button class="chip-btn" data-cam-filter="bw_korean" type="button">🖤 B&amp;W Hàn Quốc</button>
+                  <button class="chip-btn" data-cam-filter="bw_korean" type="button">🖤 B&amp;W HQ</button>
                   <button class="chip-btn" data-cam-filter="peach_soft" type="button">🍑 Peach Soft</button>
-                  <button class="chip-btn" data-cam-filter="vintage_film" type="button">🎞️ Vintage Film</button>
+                  <button class="chip-btn" data-cam-filter="vintage_film" type="button">🎞️ Vintage</button>
                   <button class="chip-btn" data-cam-filter="cool_tone" type="button">❄️ Cool Tone</button>
                 </div>
               </div>
 
               <div class="shutter-action-group">
-                <button class="shutter-btn" id="btnCapture" type="button" disabled>
-                  📸 CHỤP 1 TẤM
-                </button>
-                <button class="btn btn-accent" id="btnAutoShoot" type="button" disabled style="width:100%; min-height:46px;">
+                <button class="shutter-btn" id="btnCapture" type="button" disabled>📸 CHỤP 1 TẤM</button>
+                <button class="btn btn-accent btn-sm" id="btnAutoShoot" type="button" disabled style="width:100%; min-height:42px;">
                   🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)
                 </button>
               </div>
             </div>
-          </div>
-          <canvas id="captureCanvas" class="hidden"></canvas>
-        </div>
 
-        <!-- MODE A: UPLOAD MULTIPLE PHOTOS -->
-        <div id="paneUpload" class="hidden">
-          <div class="upload-zone" id="uploadDropzone">
-            <div class="uz-icon">📤</div>
-            <strong>Bấm để chọn nhiều ảnh từ điện thoại / máy tính (hoặc kéo thả vào đây)</strong>
-            <span>Hỗ trợ chọn cùng lúc nhiều file JPG, PNG, WEBP — có thể chọn luôn 4 ảnh trở lên</span>
-            <input type="file" id="uploadPhotosInput" accept="image/*" multiple style="display:none" />
-          </div>
-        </div>
+            <div id="paneUpload" class="hidden" style="margin-bottom:10px;">
+              <div class="upload-zone" id="uploadDropzone" style="padding:20px 14px;">
+                <div class="uz-icon" style="font-size:28px;">📤</div>
+                <strong style="font-size:13.5px;">Chọn nhiều ảnh từ máy tính / điện thoại</strong>
+                <span style="font-size:12px;">Hỗ trợ JPG, PNG, WEBP</span>
+                <input type="file" id="uploadPhotosInput" accept="image/*" multiple style="display:none" />
+              </div>
+              <div class="sessions-mini-bar" id="sessionsMiniBar" style="margin-top:8px;"></div>
+            </div>
 
-        <!-- Sessions Switcher (quick access to current camera/upload session or sample sessions) -->
-        <div class="sessions-mini-bar" id="sessionsMiniBar"></div>
+            <!-- Compact Captured Photo Tray -->
+            <div class="kiosk-tray-box">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px;">
+                <strong style="font-size:13px;" id="pickPhotosHeading">Khay ảnh đã chụp</strong>
+                <span class="pill" id="trayStatusPill" style="font-size:11.5px; padding:3px 9px;">0 ảnh</span>
+              </div>
+              <div class="photo-grid kiosk-filmstrip-grid" id="photoGrid"></div>
+            </div>
 
-        <!-- PHOTO TRAY -->
-        <div style="margin-top:16px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
-          <div style="font-weight:800; font-size:15.5px;" id="pickPhotosHeading">
-            Khay ảnh phiên chụp (chọn 4 ảnh để ghép khung)
+            <!-- Lock Camera & Proceed to Screen 7 -->
+            <div class="kiosk-cam-bottom-cta">
+              <div id="readyToFrameBanner" class="hidden" style="font-size:12px; font-weight:700; color:var(--success); text-align:center; margin-bottom:6px;">
+                <span id="readyBannerTitle">🎉 Đã đủ ảnh đẹp rồi!</span>
+              </div>
+              <button class="btn btn-primary btn-xl" id="btnGoToFrame" type="button" style="width:100%;">
+                ✨ Chọn khung (Khóa Camera) →
+              </button>
+            </div>
           </div>
-          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <span class="pill" id="selectedCountPill">Đã chọn 0 / 4</span>
-            <button class="btn btn-sm" id="btnAutoPick" type="button">✨ Chọn nhanh</button>
-            <button class="btn btn-sm btn-ghost" id="btnClearPick" type="button">✕ Bỏ chọn</button>
-          </div>
-        </div>
-
-        <div class="photo-grid" id="photoGrid">
-          <div class="empty-state" style="grid-column:1/-1;">
-            <strong>Chưa có ảnh nào trong phiên này</strong>
-            Hãy bật Camera chụp ngay hoặc tải ảnh từ máy lên!
-          </div>
-        </div>
-
-        <!-- Ready CTA Banner when enough photos are in the tray -->
-        <div class="ready-banner hidden" id="readyToFrameBanner">
-          <div>
-            <strong style="font-size:15px;" id="readyBannerTitle">🎉 Đã đủ ảnh đẹp rồi!</strong>
-            <div class="ready-banner-sub">Nhấn Chọn khung sẽ kết thúc phiên chụp, tắt Camera và khóa nhận thêm ảnh.</div>
-          </div>
-          <button class="btn btn-primary" id="btnGoToFrame" type="button">✨ Chọn khung (Kết thúc chụp) →</button>
         </div>
       </section>
 
-      <!-- STEP 2: 2-COLUMN EDITORIAL STUDIO (LEFT: LARGE PREVIEW, RIGHT: FRAMES & TOOLS & CTA) -->
-      <div class="workspace-grid" id="stepStudio">
-        <!-- LEFT COLUMN (Desktop): Sticky Sharp Preview Canvas & Crop Controls -->
-        <aside class="section-card preview-panel">
-          <div class="section-header" style="margin-bottom:0;">
-            <h2 class="step-title">
-              <span class="step-badge">2</span>
-              Xem trước trực tiếp
-            </h2>
-            <span class="pill">300 DPI</span>
-          </div>
-
-          <div class="canvas-stage">
-            <canvas id="previewCanvas" width="600" height="900"></canvas>
-            <div class="preview-hint" id="previewHint">
-              💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp
+      <!-- ==================== SCREEN 7: FRAME & FILTER STUDIO ==================== -->
+      <section class="kiosk-screen hidden" id="screen-7" data-screen="7">
+        <div class="kiosk-studio-shell" id="stepStudio">
+          <!-- Left: Live Preview Canvas + 90s Timer + Quick Photo Picker -->
+          <div class="kiosk-studio-left">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; margin-bottom:8px;">
+              <strong style="font-size:15px;">🖼️ Xem trước ảnh ghép</strong>
+              <span class="pill frame-timer-pill" id="frameSelectTimerPill">⏱️ Nhắc chọn khung: 01:30</span>
             </div>
-            <!-- Interactive Per-Slot Zoom & Crop Bar -->
-            <div class="slot-crop-bar hidden" id="slotCropBar">
-              <div class="slot-crop-row" style="justify-content:space-between;">
-                <strong id="slotCropTitle">✂️ Căn chỉnh ảnh Ô #1</strong>
-                <div style="display:flex; gap:6px;">
-                  <button class="btn btn-sm" id="btnTogglePanMode" type="button">✋ Kéo ảnh: TẮT</button>
-                  <button class="btn btn-sm btn-ghost" id="btnResetSlotCrop" type="button">↺ Đặt lại</button>
+
+            <div class="canvas-stage kiosk-canvas-stage">
+              <canvas id="previewCanvas" width="600" height="900"></canvas>
+              <div class="preview-hint" id="previewHint">
+                💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp
+              </div>
+              <div class="slot-crop-bar hidden" id="slotCropBar">
+                <div class="slot-crop-row" style="justify-content:space-between;">
+                  <strong id="slotCropTitle">✂️ Căn chỉnh ảnh Ô #1</strong>
+                  <div style="display:flex; gap:6px;">
+                    <button class="btn btn-sm" id="btnTogglePanMode" type="button">✋ Kéo ảnh: TẮT</button>
+                    <button class="btn btn-sm btn-ghost" id="btnResetSlotCrop" type="button">↺ Đặt lại</button>
+                  </div>
+                </div>
+                <div class="slot-crop-row">
+                  <span>🔍 Zoom:</span>
+                  <input type="range" id="slotZoomRange" min="100" max="260" value="100" style="flex:1; min-width:100px;" />
+                  <span id="slotZoomVal" style="font-weight:700; min-width:36px;">1.0×</span>
+                  <button class="btn btn-sm btn-ghost" data-nudge="left" type="button">←</button>
+                  <button class="btn btn-sm btn-ghost" data-nudge="up" type="button">↑</button>
+                  <button class="btn btn-sm btn-ghost" data-nudge="down" type="button">↓</button>
+                  <button class="btn btn-sm btn-ghost" data-nudge="right" type="button">→</button>
                 </div>
               </div>
-              <div class="slot-crop-row">
-                <span>🔍 Zoom:</span>
-                <input type="range" id="slotZoomRange" min="100" max="260" value="100" style="flex:1; min-width:110px;" />
-                <span id="slotZoomVal" style="font-weight:700; min-width:38px;">1.0×</span>
-                <button class="btn btn-sm btn-ghost" data-nudge="left" type="button" title="Sang trái">←</button>
-                <button class="btn btn-sm btn-ghost" data-nudge="up" type="button" title="Lên trên">↑</button>
-                <button class="btn btn-sm btn-ghost" data-nudge="down" type="button" title="Xuống dưới">↓</button>
-                <button class="btn btn-sm btn-ghost" data-nudge="right" type="button" title="Sang phải">→</button>
+            </div>
+
+            <!-- Compact Photo Selector Strip for Screen 7 -->
+            <div class="s7-photo-picker-bar">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+                <span class="pill" id="selectedCountPill">Đã chọn 0 / 4</span>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btnAutoPick" type="button">✨ Chọn nhanh</button>
+                  <button class="btn btn-sm btn-ghost" id="btnClearPick" type="button">✕ Bỏ chọn</button>
+                </div>
               </div>
+              <div class="s7-photo-strip" id="screen7PhotoStrip"></div>
             </div>
           </div>
-        </aside>
 
-        <!-- RIGHT COLUMN (Desktop): Frame Picker, Filters, Caption, Stickers & Sticky Export CTA -->
-        <div class="right-controls-stack">
-          <!-- Frame Picker -->
-          <section class="section-card">
-            <div class="section-header">
-              <h2 class="step-title">
-                <span class="step-badge">3</span>
-                Chọn mẫu khung Photobooth
-              </h2>
-              <span class="pill" id="frameCountPill">0 mẫu khung</span>
-            </div>
-            <!-- Korean Minimalist Frame Category Filter Pills -->
-            <div class="frame-cat-tabs" id="frameCategoryTabs" role="tablist" aria-label="Lọc khung theo chủ đề">
-              <button class="frame-cat-tab active" data-cat="all" type="button">Tất cả</button>
-              <button class="frame-cat-tab" data-cat="daily" type="button">Ngày thường</button>
-              <button class="frame-cat-tab" data-cat="christmas" type="button">Giáng sinh</button>
-              <button class="frame-cat-tab" data-cat="tet" type="button">Tết</button>
-              <button class="frame-cat-tab" data-cat="mid_autumn" type="button">Trung thu</button>
-            </div>
-            <div class="frame-grid" id="frameGrid">
-              <div class="empty-state" style="grid-column:1/-1;">
-                <strong>Đang tải kho khung...</strong>
+          <!-- Right: Scrollable Frame Picker, Filters, Caption & Stickers + Sticky Finish CTA -->
+          <div class="kiosk-studio-right">
+            <div class="kiosk-studio-right-scroll">
+              <div class="studio-sub-block">
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+                  <strong style="font-size:15px;">1. Chọn mẫu khung</strong>
+                  <span class="pill" id="frameCountPill">0 mẫu khung</span>
+                </div>
+                <div class="frame-cat-tabs" id="frameCategoryTabs" role="tablist">
+                  <button class="frame-cat-tab active" data-cat="all" type="button">Tất cả</button>
+                  <button class="frame-cat-tab" data-cat="daily" type="button">Ngày thường</button>
+                  <button class="frame-cat-tab" data-cat="christmas" type="button">Giáng sinh</button>
+                  <button class="frame-cat-tab" data-cat="tet" type="button">Tết</button>
+                  <button class="frame-cat-tab" data-cat="mid_autumn" type="button">Trung thu</button>
+                </div>
+                <div class="frame-grid kiosk-frame-grid" id="frameGrid"></div>
               </div>
-            </div>
-          </section>
 
-          <!-- Preview Filter Re-Editor -->
-          <section class="section-card">
-            <div class="section-header" style="margin-bottom:10px;">
-              <h2 class="step-title">
-                <span class="step-badge">🎨</span>
-                Filter màu ảnh ghép
-              </h2>
-            </div>
-            <div class="filter-row" id="previewFilterRow">
-              <button class="filter-btn active" data-filter="original" type="button">✨ Gốc</button>
-              <button class="filter-btn" data-filter="bw_korean" type="button">🖤 B&amp;W Hàn Quốc</button>
-              <button class="filter-btn" data-filter="peach_soft" type="button">🍑 Peach Soft</button>
-              <button class="filter-btn" data-filter="vintage_film" type="button">🎞️ Vintage Film</button>
-              <button class="filter-btn" data-filter="cool_tone" type="button">❄️ Cool Tone</button>
-            </div>
-          </section>
+              <div class="studio-sub-block">
+                <strong style="font-size:15px; display:block; margin-bottom:8px;">2. Bộ lọc màu Hàn Quốc</strong>
+                <div class="filter-row" id="previewFilterRow">
+                  <button class="filter-btn active" data-filter="original" type="button">✨ Gốc</button>
+                  <button class="filter-btn" data-filter="bw_korean" type="button">🖤 B&amp;W Hàn Quốc</button>
+                  <button class="filter-btn" data-filter="peach_soft" type="button">🍑 Peach Soft</button>
+                  <button class="filter-btn" data-filter="vintage_film" type="button">🎞️ Vintage Film</button>
+                  <button class="filter-btn" data-filter="cool_tone" type="button">❄️ Cool Tone</button>
+                </div>
+              </div>
 
-          <!-- Footer Caption & Stickers -->
-          <section class="section-card">
-            <div class="section-header" style="margin-bottom:12px;">
-              <h2 class="step-title">
-                <span class="step-badge">🎀</span>
-                Chữ chân khung &amp; Sticker
-              </h2>
-            </div>
-
-            <div style="margin-bottom:16px;">
-              <label style="display:block; font-size:13px; font-weight:600; color:var(--text-muted); margin-bottom:6px;" for="footerCaptionInput">
-                Dòng chữ ngắn ở chân khung (tên, lớp, ngày chụp...)
-              </label>
-              <input class="caption-input" id="footerCaptionInput" type="text" maxlength="55" placeholder="VD: Minh Anh • K65 • 21/12/2026" />
-              <div class="chip-row" id="footerColorRow" style="margin-top:8px;">
-                <button class="chip-btn active" data-fcolor="auto" type="button">✨ Tự động</button>
-                <button class="chip-btn" data-fcolor="dark" type="button">⚫ Chữ tối</button>
-                <button class="chip-btn" data-fcolor="light" type="button">⚪ Chữ sáng</button>
-                <button class="chip-btn" data-fcolor="pink" type="button">💗 Chữ hồng</button>
+              <div class="studio-sub-block">
+                <strong style="font-size:15px; display:block; margin-bottom:8px;">3. Chữ chân khung &amp; Sticker</strong>
+                <input class="caption-input" id="footerCaptionInput" type="text" maxlength="55" placeholder="VD: Minh Anh • DH15SNV1 • 22/12/2026" />
+                <div class="chip-row" id="footerColorRow" style="margin-top:8px; margin-bottom:10px;">
+                  <button class="chip-btn active" data-fcolor="auto" type="button">✨ Tự động</button>
+                  <button class="chip-btn" data-fcolor="dark" type="button">⚫ Chữ tối</button>
+                  <button class="chip-btn" data-fcolor="light" type="button">⚪ Chữ sáng</button>
+                  <button class="chip-btn" data-fcolor="pink" type="button">💗 Chữ hồng</button>
+                </div>
+                <div class="sticker-palette" id="stickerPalette">
+                  <button class="sticker-btn" data-sticker="heart" type="button">❤️ Tim</button>
+                  <button class="sticker-btn" data-sticker="star" type="button">⭐ Sao</button>
+                  <button class="sticker-btn" data-sticker="bow" type="button">🎀 Nơ</button>
+                  <button class="sticker-btn" data-sticker="sparkle" type="button">✨ Lấp lánh</button>
+                  <button class="sticker-btn" data-sticker="flower" type="button">🌸 Hoa</button>
+                  <button class="sticker-btn" data-sticker="crown" type="button">👑 Vương miện</button>
+                </div>
+                <div class="sticker-controls hidden" id="stickerControls">
+                  <span style="font-weight:700;">Cỡ sticker:</span>
+                  <input type="range" id="stickerSizeRange" min="5" max="24" value="11" style="flex:1; min-width:90px;" />
+                  <button class="btn btn-sm btn-danger" id="btnRemoveSelectedSticker" type="button">🗑️ Xóa</button>
+                  <button class="btn btn-sm btn-ghost" id="btnClearAllStickers" type="button">Xóa hết</button>
+                </div>
               </div>
             </div>
 
-            <div>
-              <label style="display:block; font-size:13px; font-weight:600; color:var(--text-muted); margin-bottom:8px;">
-                Bấm chọn Sticker để dán lên khung (kéo thả trực tiếp trên ảnh xem trước)
-              </label>
-              <div class="sticker-palette" id="stickerPalette">
-                <button class="sticker-btn" data-sticker="heart" type="button">❤️ Tim</button>
-                <button class="sticker-btn" data-sticker="star" type="button">⭐ Sao</button>
-                <button class="sticker-btn" data-sticker="bow" type="button">🎀 Nơ</button>
-                <button class="sticker-btn" data-sticker="sparkle" type="button">✨ Lấp lánh</button>
-                <button class="sticker-btn" data-sticker="flower" type="button">🌸 Hoa</button>
-                <button class="sticker-btn" data-sticker="crown" type="button">👑 Vương miện</button>
-              </div>
-
-              <div class="sticker-controls hidden" id="stickerControls">
-                <span style="font-weight:700;">Cỡ sticker:</span>
-                <input type="range" id="stickerSizeRange" min="5" max="24" value="11" style="flex:1; min-width:100px;" />
-                <button class="btn btn-sm btn-danger" id="btnRemoveSelectedSticker" type="button">🗑️ Xóa cái này</button>
-                <button class="btn btn-sm btn-ghost" id="btnClearAllStickers" type="button">Xóa hết</button>
-              </div>
+            <div class="kiosk-studio-cta">
+              <button class="btn btn-primary btn-xl" id="btnExport" type="button" disabled style="width:100%;">
+                ✨ Hoàn tất &amp; Nhận QR →
+              </button>
             </div>
-          </section>
-
-          <!-- Sticky Primary CTA Bar (Desktop sticky in right column / Mobile pinned to bottom) -->
-          <div class="sticky-cta-bar">
-            <button class="btn btn-primary btn-xl" id="btnExport" type="button" disabled>
-              ✨ GHÉP ẢNH &amp; TẠO MÃ QR
-            </button>
           </div>
         </div>
-      </div>
+      </section>
+
+      <!-- ==================== SCREEN 8: QR RESULT & PRINT STATUS ==================== -->
+      <section class="kiosk-screen hidden" id="screen-8" data-screen="8">
+        <div class="kiosk-wide-card" style="max-width:980px;">
+          <div class="export-result-grid s8-result-grid">
+            <div class="s8-preview-col">
+              <div class="export-media-tabs">
+                <button class="chip-btn active" id="tabS8Photo" type="button">🖼️ Ảnh gốc siêu nét</button>
+                <button class="chip-btn" id="tabS8Gif" type="button">🎬 Video kỷ niệm</button>
+              </div>
+              <div class="export-photo-box s8-photo-box">
+                <img id="s8ResultImg" src="" alt="Ảnh Photobooth siêu nét" />
+                <img id="s8GifImg" class="hidden" src="" alt="Video kỷ niệm" />
+              </div>
+            </div>
+
+            <div class="qr-panel s8-qr-col">
+              <span class="pill expiry-pill">⏳ Mã QR có hiệu lực trong 24 giờ</span>
+              <h2 style="margin:2px 0 0; font-family:var(--font-serif); font-size:24px;">Quét mã QR để tải ảnh &amp; video</h2>
+              <p style="margin:0; font-size:13.5px; color:var(--text-muted);">
+                Mở camera điện thoại quét mã bên dưới để tải ảnh gốc siêu nét và video quá trình chụp về máy.
+              </p>
+
+              <div class="qr-box">
+                <img id="s8QrImg" src="" alt="Mã QR tải ảnh" />
+              </div>
+              <div class="qr-url" id="s8QrUrl"></div>
+
+              <!-- Smart Print Status Box (Prepaid Badge OR Buy More Prints Button) -->
+              <div class="s8-print-box" id="s8PrintBox">
+                <div class="s8-prepaid-badge hidden" id="s8PrepaidBadge">
+                  ✅ Đã thanh toán bản in • Đã vào hàng chờ in
+                </div>
+                <button class="btn btn-success hidden" id="btnS8BuyMorePrint" type="button" style="width:100%;">
+                  🖨️ Mua thêm bản in ảnh giấy
+                </button>
+              </div>
+
+              <div class="qr-actions" style="flex-direction:row; flex-wrap:wrap; justify-content:center;">
+                <a class="btn btn-primary btn-sm" id="btnS8DirectDownload" href="#" download>⬇️ Tải ảnh gốc siêu nét</a>
+                <a class="btn btn-accent btn-sm hidden" id="btnS8VideoDownload" href="#" download>🎬 Tải video quá trình chụp</a>
+              </div>
+
+              <div class="s8-finish-bar">
+                <button class="btn btn-primary btn-xl" id="btnS8FinishHome" type="button" style="width:100%;">
+                  🏠 Hoàn tất / Về màn hình chính
+                </button>
+                <div class="s8-auto-reset-note" id="s8AutoResetNote">Tự động về màn hình chính sau 60 giây</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
     </main>
   </div>
 
-  <!-- EXPORT RESULT & QR MODAL -->
+  <!-- SCREEN 8 POPUP: BUY MORE PRINT PACKAGES (PAY-TO-PRINT) -->
+  <div class="modal-backdrop hidden" id="buyMorePrintModal">
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-head">
+        <h2>🖨️ Mua thêm bản in ảnh giấy</h2>
+        <button class="modal-close" id="btnCloseBuyMorePrint" type="button" aria-label="Đóng">✕</button>
+      </div>
+      <div id="buyMorePrintStepSelect">
+        <p style="margin:0 0 12px; font-size:13.5px; color:var(--text-muted);">
+          Chọn gói in bên dưới (giá cập nhật trực tiếp theo thời gian thực):
+        </p>
+        <div class="buy-print-options" id="buyMorePrintOptions"></div>
+        <button class="btn btn-primary btn-xl" id="btnConfirmBuyMorePrint" type="button" style="width:100%; margin-top:14px;">
+          💳 Tiếp tục thanh toán
+        </button>
+      </div>
+      <div id="buyMorePrintStepQr" class="hidden" style="text-align:center;">
+        <span class="pill" id="buyMoreQrStatusPill" style="margin-bottom:10px;">⏳ Đang chờ thanh toán (kiểm tra mỗi 3s)...</span>
+        <div class="vietqr-img-box" style="max-width:260px; margin:0 auto 12px;">
+          <img id="buyMoreQrImg" src="" alt="VietQR mua bản in" />
+        </div>
+        <div class="vietqr-info-row" style="margin-bottom:6px;">
+          <span>Số tiền:</span>
+          <strong id="buyMoreQrAmount">0đ</strong>
+        </div>
+        <div class="vietqr-info-row highlight" style="margin-bottom:10px;">
+          <span>Nội dung CK:</span>
+          <strong id="buyMoreQrOrderCode">-</strong>
+        </div>
+        <button class="btn btn-primary btn-sm" id="btnCopyBuyMoreCode" type="button" style="width:100%;">📋 Copy nội dung CK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- EXPORT PREVIEW MODAL (FOR MY ALBUM VIEWING) -->
   <div class="modal-backdrop hidden" id="exportModal">
     <div class="modal-card">
       <div class="modal-head">
-        <h2 id="exportModalTitle">🎉 Bộ ảnh &amp; Boomerang đã sẵn sàng!</h2>
+        <h2 id="exportModalTitle">🎉 Ảnh &amp; Video kỷ niệm</h2>
         <button class="modal-close" id="btnCloseExportModal" type="button" aria-label="Đóng">✕</button>
       </div>
       <div class="export-result-grid">
         <div>
-          <div class="export-media-tabs" id="exportMediaTabs">
-            <button class="chip-btn active" id="tabExportPhoto" type="button">🖼️ Ảnh 300 DPI</button>
-            <button class="chip-btn" id="tabExportGif" type="button">🎞️ Boomerang GIF</button>
+          <div class="export-media-tabs">
+            <button class="chip-btn active" id="tabExportPhoto" type="button">🖼️ Ảnh siêu nét</button>
+            <button class="chip-btn" id="tabExportGif" type="button">🎬 Video kỷ niệm</button>
           </div>
           <div class="export-photo-box" id="printArea">
-            <img id="exportResultImg" src="" alt="Ảnh Photobooth 300 DPI" />
-            <img id="exportGifImg" class="hidden" src="" alt="Boomerang GIF" />
+            <img id="exportResultImg" src="" alt="Ảnh Photobooth siêu nét" />
+            <img id="exportGifImg" class="hidden" src="" alt="Video kỷ niệm" />
           </div>
         </div>
         <div class="qr-panel">
-          <span class="pill ready" id="exportSizePill">✓ 1200×1800px (300 DPI) + Video quá trình chụp</span>
-          <span class="pill expiry-pill" id="exportExpiryBadge">⏳ Link có hiệu lực 24 giờ</span>
-          <h3 style="margin:4px 0 0; font-size:19px;">Quét mã QR để tải ảnh, video &amp; yêu cầu in ảnh</h3>
-          <p style="margin:0; font-size:13px; color:var(--text-muted);">
-            Mở camera điện thoại quét mã bên dưới để tải file nét cao hoặc gửi <strong>Yêu cầu in ảnh</strong> về quầy!
-          </p>
+          <span class="pill ready" id="exportSizePill">✓ Ảnh gốc siêu nét &amp; Video kỷ niệm</span>
+          <span class="pill expiry-pill" id="exportExpiryBadge">⏳ Mã QR có hiệu lực 24 giờ</span>
           <div class="qr-box">
             <img id="exportQrImg" src="" alt="Mã QR tải ảnh" />
           </div>
           <div class="qr-url" id="exportQrUrl"></div>
           <div class="qr-actions">
-            <a class="btn btn-primary" id="btnDirectDownload" href="#" download>⬇️ Tải Ảnh nét cao (300 DPI)</a>
-            <a class="btn hidden" id="btnPrintSheetDownload" href="#" download>🖨️ Tải bản in ghép đôi 2 dải (1200×1800)</a>
-            <a class="btn btn-success hidden" id="btnMp4Download" href="#" download>🎬 Tải Video MP4 (Edit CapCut)</a>
-            <a class="btn btn-accent" id="btnGifDownload" href="#" download>🎞️ Tải Boomerang GIF (Story/TikTok)</a>
-            <button class="btn" id="btnPrintPhoto" type="button">🖨️ In ảnh ngay</button>
-            <button class="btn btn-ghost" id="btnNewTurn" type="button">📸 Chụp / Ghép lượt mới</button>
+            <a class="btn btn-primary" id="btnDirectDownload" href="#" download>⬇️ Tải ảnh gốc siêu nét</a>
+            <a class="btn btn-success hidden" id="btnMp4Download" href="#" download>🎬 Tải video quá trình chụp</a>
+            <a class="btn btn-accent hidden" id="btnGifDownload" href="#" download>🎞️ Tải video động (GIF)</a>
           </div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- VIETQR PAYMENT MODAL (ONLINE SELF-SERVICE MODE) -->
+  <!-- VIETQR FRAME MODAL (LEGACY FALLBACK) -->
   <div class="modal-backdrop hidden" id="vietqrModal">
     <div class="modal-card" style="max-width:720px;">
       <div class="modal-head">
@@ -517,32 +643,14 @@
         </div>
         <div class="vietqr-info-list">
           <span class="pill" id="vietqrStatusPill">⏳ Đang chờ thanh toán tự động...</span>
-          <div class="vietqr-info-row">
-            <span style="color:var(--text-muted);">Gói khung:</span>
-            <strong id="vietqrFrameName">-</strong>
-          </div>
-          <div class="vietqr-info-row">
-            <span style="color:var(--text-muted);">Số tiền:</span>
-            <strong id="vietqrAmount" class="vietqr-amount-val">0đ</strong>
-          </div>
-          <div class="vietqr-info-row">
-            <span style="color:var(--text-muted);">Ngân hàng / STK:</span>
-            <strong id="vietqrBankInfo">-</strong>
-          </div>
-          <div class="vietqr-info-row">
-            <span style="color:var(--text-muted);">Chủ tài khoản:</span>
-            <strong id="vietqrAccountName">-</strong>
-          </div>
-          <div class="vietqr-info-row highlight">
-            <span>Nội dung CK (bắt buộc):</span>
-            <strong id="vietqrOrderCode" class="vietqr-code-val">PB000000</strong>
-          </div>
+          <div class="vietqr-info-row"><span>Gói khung:</span><strong id="vietqrFrameName">-</strong></div>
+          <div class="vietqr-info-row"><span>Số tiền:</span><strong id="vietqrAmount" class="vietqr-amount-val">0đ</strong></div>
+          <div class="vietqr-info-row"><span>Ngân hàng / STK:</span><strong id="vietqrBankInfo">-</strong></div>
+          <div class="vietqr-info-row"><span>Chủ tài khoản:</span><strong id="vietqrAccountName">-</strong></div>
+          <div class="vietqr-info-row highlight"><span>Nội dung CK:</span><strong id="vietqrOrderCode" class="vietqr-code-val">PB000000</strong></div>
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
             <button class="btn btn-primary btn-sm" id="btnCopyOrderCode" type="button" style="flex:1;">📋 Copy nội dung CK</button>
             <a class="btn btn-accent btn-sm hidden" id="btnPayosCheckout" href="#" target="_blank" rel="noopener">🔗 Mở cổng PayOS</a>
-          </div>
-          <div style="font-size:12.5px; color:var(--text-muted); line-height:1.5;">
-            💡 Giữ nguyên <strong>số tiền</strong> và <strong>nội dung chuyển khoản</strong>. Hệ thống tự động kiểm tra mỗi 2.5 giây và mở khóa khung ngay khi nhận tiền!
           </div>
         </div>
       </div>
@@ -556,17 +664,12 @@
         <h2>📁 Album của tôi</h2>
         <button class="modal-close" id="btnCloseAlbumModal" type="button" aria-label="Đóng">✕</button>
       </div>
-      <div class="album-grid" id="albumGrid">
-        <div class="empty-state" style="grid-column:1/-1;">
-          <strong>Chưa có bộ ảnh nào trong Album</strong>
-          Hãy chụp ảnh hoặc tải ảnh lên rồi bấm "Xuất ảnh &amp; Tạo QR" nhé!
-        </div>
-      </div>
+      <div class="album-grid" id="albumGrid"></div>
     </div>
   </div>
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222b"></script>
+  <script src="/static/js/client.js?v=20261222c"></script>
 </body>
 </html>

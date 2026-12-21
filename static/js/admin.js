@@ -133,6 +133,7 @@
   const btnCreateBoothSessionTop = document.getElementById("btnCreateBoothSessionTop");
   const btnCreateBoothSessionPanel = document.getElementById("btnCreateBoothSessionPanel");
   const btnRefreshBoothSessions = document.getElementById("btnRefreshBoothSessions");
+  const waitingPaySessionsBadge = document.getElementById("waitingPaySessionsBadge");
   const adminBoothSessionsList = document.getElementById("adminBoothSessionsList");
   const newBoothSessionBanner = document.getElementById("newBoothSessionBanner");
   const newBoothSessionTitle = document.getElementById("newBoothSessionTitle");
@@ -2040,11 +2041,16 @@
   async function fetchBoothSessions() {
     if (!adminBoothSessionsList) return;
     try {
-      const res = await fetch("/api/admin/sessions");
+      const res = await fetch("/api/admin/sessions", { cache: "no-store" });
       if (handleAdminAuthError(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
       state.boothSessions = data.sessions || [];
+      const waitingPayCount = state.boothSessions.filter((s) => s.status === "package_selected").length;
+      if (waitingPaySessionsBadge) {
+        waitingPaySessionsBadge.textContent = String(waitingPayCount);
+        waitingPaySessionsBadge.classList.toggle("hidden", waitingPayCount <= 0);
+      }
       renderBoothSessions();
     } catch (e) {
       console.error(e);
@@ -2180,7 +2186,7 @@
   async function fetchPrintQueue() {
     if (!printQueueList) return;
     try {
-      const res = await fetch(`/api/admin/print-queue?status=${encodeURIComponent(state.printQueueFilter)}`);
+      const res = await fetch(`/api/admin/print-queue?status=${encodeURIComponent(state.printQueueFilter)}`, { cache: "no-store" });
       if (handleAdminAuthError(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();

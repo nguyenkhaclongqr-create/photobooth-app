@@ -108,12 +108,17 @@
     pendingOrder: null, // {order_code, frame_id}
     exporting: false,
 
-    // Live camera & Mall Booth session state
+    // Live camera & Mall Booth Kiosk Wizard state (8 Screens)
+    currentScreen: 1,
     boothToken: null,
     boothSession: null,
     captureEnded: false,
     autoShooting: false,
     frameSelectTimeLeftSec: 90,
+    s8ResetLeftSec: 60,
+    s8CompletedData: null,
+    buyMoreSelectedPrintId: "",
+    buyMoreJobId: null,
     mediaStream: null,
     facingMode: "user",
     mirror: true,
@@ -149,13 +154,34 @@
   const btnOpenAlbum = document.getElementById("btnOpenAlbum");
   const albumCountBadge = document.getElementById("albumCountBadge");
 
-  // DOM: 5-Step Mall Booth Stepper & Shoot Packages
-  const boothStepper = document.getElementById("boothStepper");
+  // DOM: 8-Screen Kiosk Wizard Controls & Shoot/Print Packages
+  const kioskProgressWrap = document.getElementById("kioskProgressWrap");
+  const btnWizardBack = document.getElementById("btnWizardBack");
+  const kioskDots = document.getElementById("kioskDots");
+  const kioskStepLabel = document.getElementById("kioskStepLabel");
+  const kioskViewport = document.getElementById("kioskViewport");
   const boothSessionBadge = document.getElementById("boothSessionBadge");
-  const captureLockedBanner = document.getElementById("captureLockedBanner");
   const frameSelectTimerPill = document.getElementById("frameSelectTimerPill");
-  const stepPackages = document.getElementById("stepPackages");
-  const stepIntake = document.getElementById("stepIntake");
+
+  const btnStartKiosk = document.getElementById("btnStartKiosk");
+  const btnScreen2Back = document.getElementById("btnScreen2Back");
+  const btnScreen2Next = document.getElementById("btnScreen2Next");
+  const btnScreen3Back = document.getElementById("btnScreen3Back");
+  const btnScreen3Next = document.getElementById("btnScreen3Next");
+  const btnScreen4Back = document.getElementById("btnScreen4Back");
+
+  // Screen 5: Full-Screen VietQR
+  const screen5StatusPill = document.getElementById("screen5StatusPill");
+  const screen5QrImg = document.getElementById("screen5QrImg");
+  const screen5ItemLabel = document.getElementById("screen5ItemLabel");
+  const screen5Amount = document.getElementById("screen5Amount");
+  const screen5BankInfo = document.getElementById("screen5BankInfo");
+  const screen5AccountName = document.getElementById("screen5AccountName");
+  const screen5OrderCode = document.getElementById("screen5OrderCode");
+  const btnScreen5CopyCode = document.getElementById("btnScreen5CopyCode");
+  const btnScreen5Payos = document.getElementById("btnScreen5Payos");
+  const btnScreen5Back = document.getElementById("btnScreen5Back");
+
   const activePackagePill = document.getElementById("activePackagePill");
   const packageGrid = document.getElementById("packageGrid");
   const customerNameInput = document.getElementById("customerNameInput");
@@ -205,6 +231,7 @@
   const btnAutoPick = document.getElementById("btnAutoPick");
   const btnClearPick = document.getElementById("btnClearPick");
   const photoGrid = document.getElementById("photoGrid");
+  const screen7PhotoStrip = document.getElementById("screen7PhotoStrip");
   const readyToFrameBanner = document.getElementById("readyToFrameBanner");
   const readyBannerTitle = document.getElementById("readyBannerTitle");
   const btnGoToFrame = document.getElementById("btnGoToFrame");
@@ -245,12 +272,38 @@
   const btnCopyOrderCode = document.getElementById("btnCopyOrderCode");
   const btnPayosCheckout = document.getElementById("btnPayosCheckout");
 
-  // DOM: Modals
+  // DOM: Screen 8 (QR Result & Buy More Print Modal)
+  const tabS8Photo = document.getElementById("tabS8Photo");
+  const tabS8Gif = document.getElementById("tabS8Gif");
+  const s8ResultImg = document.getElementById("s8ResultImg");
+  const s8GifImg = document.getElementById("s8GifImg");
+  const s8QrImg = document.getElementById("s8QrImg");
+  const s8QrUrl = document.getElementById("s8QrUrl");
+  const s8PrintBox = document.getElementById("s8PrintBox");
+  const s8PrepaidBadge = document.getElementById("s8PrepaidBadge");
+  const btnS8BuyMorePrint = document.getElementById("btnS8BuyMorePrint");
+  const btnS8DirectDownload = document.getElementById("btnS8DirectDownload");
+  const btnS8VideoDownload = document.getElementById("btnS8VideoDownload");
+  const btnS8FinishHome = document.getElementById("btnS8FinishHome");
+  const s8AutoResetNote = document.getElementById("s8AutoResetNote");
+
+  const buyMorePrintModal = document.getElementById("buyMorePrintModal");
+  const btnCloseBuyMorePrint = document.getElementById("btnCloseBuyMorePrint");
+  const buyMorePrintStepSelect = document.getElementById("buyMorePrintStepSelect");
+  const buyMorePrintOptions = document.getElementById("buyMorePrintOptions");
+  const btnConfirmBuyMorePrint = document.getElementById("btnConfirmBuyMorePrint");
+  const buyMorePrintStepQr = document.getElementById("buyMorePrintStepQr");
+  const buyMoreQrStatusPill = document.getElementById("buyMoreQrStatusPill");
+  const buyMoreQrImg = document.getElementById("buyMoreQrImg");
+  const buyMoreQrAmount = document.getElementById("buyMoreQrAmount");
+  const buyMoreQrOrderCode = document.getElementById("buyMoreQrOrderCode");
+  const btnCopyBuyMoreCode = document.getElementById("btnCopyBuyMoreCode");
+
+  // DOM: Modals (Album & Legacy Preview)
   const exportModal = document.getElementById("exportModal");
   const exportModalTitle = document.getElementById("exportModalTitle");
   const exportSizePill = document.getElementById("exportSizePill");
   const exportExpiryBadge = document.getElementById("exportExpiryBadge");
-  const btnPrintSheetDownload = document.getElementById("btnPrintSheetDownload");
   const btnCloseExportModal = document.getElementById("btnCloseExportModal");
   const tabExportPhoto = document.getElementById("tabExportPhoto");
   const tabExportGif = document.getElementById("tabExportGif");
@@ -261,8 +314,6 @@
   const btnDirectDownload = document.getElementById("btnDirectDownload");
   const btnMp4Download = document.getElementById("btnMp4Download");
   const btnGifDownload = document.getElementById("btnGifDownload");
-  const btnPrintPhoto = document.getElementById("btnPrintPhoto");
-  const btnNewTurn = document.getElementById("btnNewTurn");
 
   const albumModal = document.getElementById("albumModal");
   const btnCloseAlbumModal = document.getElementById("btnCloseAlbumModal");
@@ -464,13 +515,143 @@
     }
   }
 
-  // ---------- 5-Step Mall Photobooth Session State Machine ----------
+  // ---------- 8-Screen Full-Screen Kiosk Wizard Controller ----------
+  const SCREEN_TITLES = {
+    1: "Chào mừng",
+    2: "Nhập Tên & Lớp",
+    3: "Chọn Gói Chụp",
+    4: "Chọn Gói In",
+    5: "Thanh toán VietQR",
+    6: "Chụp ảnh",
+    7: "Chọn Khung & Filter",
+    8: "Nhận mã QR",
+  };
+
   let frameSelectTimerInterval = null;
+  let screen5PollTimer = null;
+  let s8ResetTimer = null;
+  let s8ResetPaused = false;
+  let buyMorePollTimer = null;
 
   function stopFrameSelectTimer() {
     if (frameSelectTimerInterval) {
       clearInterval(frameSelectTimerInterval);
       frameSelectTimerInterval = null;
+    }
+  }
+
+  function stopScreen5Polling() {
+    if (screen5PollTimer) {
+      clearInterval(screen5PollTimer);
+      screen5PollTimer = null;
+    }
+  }
+
+  function stopS8AutoResetTimer() {
+    if (s8ResetTimer) {
+      clearInterval(s8ResetTimer);
+      s8ResetTimer = null;
+    }
+  }
+
+  function stopBuyMorePolling() {
+    if (buyMorePollTimer) {
+      clearInterval(buyMorePollTimer);
+      buyMorePollTimer = null;
+    }
+  }
+
+  function startS8AutoResetTimer(resetSec = 60) {
+    stopS8AutoResetTimer();
+    state.s8ResetLeftSec = resetSec;
+    s8ResetPaused = false;
+    const renderS8Tick = () => {
+      if (s8AutoResetNote) {
+        s8AutoResetNote.textContent = s8ResetPaused
+          ? "Đang tạm dừng đếm ngược để bạn thanh toán bản in..."
+          : `Tự động về màn hình chính sau ${state.s8ResetLeftSec} giây`;
+      }
+    };
+    renderS8Tick();
+    s8ResetTimer = setInterval(() => {
+      if (state.currentScreen !== 8) {
+        stopS8AutoResetTimer();
+        return;
+      }
+      if (s8ResetPaused) {
+        renderS8Tick();
+        return;
+      }
+      if (state.s8ResetLeftSec <= 1) {
+        state.s8ResetLeftSec = 0;
+        renderS8Tick();
+        stopS8AutoResetTimer();
+        resetKioskToWelcome();
+        return;
+      }
+      state.s8ResetLeftSec -= 1;
+      renderS8Tick();
+    }, 1000);
+  }
+
+  function goToScreen(n) {
+    const target = Math.max(1, Math.min(8, Number(n) || 1));
+    const prev = state.currentScreen;
+
+    if (prev === 5 && target !== 5) {
+      stopScreen5Polling();
+    }
+    if (prev === 8 && target !== 8) {
+      stopS8AutoResetTimer();
+      closeBuyMorePrintModal();
+    }
+
+    state.currentScreen = target;
+
+    for (let i = 1; i <= 8; i++) {
+      const el = document.getElementById(`screen-${i}`);
+      if (!el) continue;
+      const isTarget = i === target;
+      el.classList.toggle("hidden", !isTarget);
+      el.classList.toggle("active", isTarget);
+    }
+
+    if (kioskDots) {
+      kioskDots.querySelectorAll(".kdot").forEach((dot) => {
+        const s = Number(dot.getAttribute("data-kstep") || 1);
+        dot.classList.toggle("done", s < target);
+        dot.classList.toggle("active", s === target);
+      });
+    }
+
+    if (kioskStepLabel) {
+      kioskStepLabel.textContent = `Bước ${target} / 8 • ${SCREEN_TITLES[target] || ""}`;
+    }
+
+    if (btnWizardBack) {
+      const canGoBack = target >= 2 && target <= 5 && !state.captureEnded;
+      btnWizardBack.classList.toggle("hidden", !canGoBack);
+    }
+
+    if (target === 2 && customerNameInput) {
+      setTimeout(() => customerNameInput.focus(), 60);
+    } else if (target === 3) {
+      fetchModes();
+      fetchPackages();
+    } else if (target === 4) {
+      fetchModes();
+      fetchPrintPackages();
+      updatePackageCheckoutBar();
+    } else if (target === 6) {
+      updatePackageTimerUI();
+      renderPhotos();
+    } else if (target === 7) {
+      renderFrames();
+      renderPhotos();
+      renderPreview();
+      updateExportButton();
+    } else if (target === 8) {
+      startS8AutoResetTimer(60);
     }
   }
 
@@ -488,7 +669,7 @@
         state.frameSelectTimeLeftSec = 0;
         renderTick();
         stopFrameSelectTimer();
-        showToast("⏰ Hết 90 giây nhắc chọn khung — bạn hãy bấm Ghép ảnh & Tạo mã QR nhé!");
+        showToast("⏰ Hết 90 giây nhắc chọn khung — bạn hãy bấm Hoàn tất & Nhận QR nhé!");
         return;
       }
       state.frameSelectTimeLeftSec -= 1;
@@ -496,39 +677,146 @@
     }, 1000);
   }
 
-  function getActiveBoothStepNumber() {
-    const st = (state.boothSession && state.boothSession.status) || "created";
-    if (st === "completed") return 5;
-    if (st === "capture_ended" || state.captureEnded) return 4;
-    if (st === "paid" || st === "capturing") return 3;
-    if (st === "package_selected") return 2;
-    return 1;
+  function syncBoothStepperUI() {
+    if (boothSessionBadge) {
+      if (state.boothToken) {
+        boothSessionBadge.textContent = `Phiên #${state.boothToken.slice(0, 6).toUpperCase()}`;
+        boothSessionBadge.classList.remove("hidden");
+      } else {
+        boothSessionBadge.classList.add("hidden");
+      }
+    }
+
+    const locked = Boolean(
+      state.captureEnded ||
+        (state.boothSession && ["capture_ended", "completed"].includes(state.boothSession.status))
+    );
+    state.captureEnded = locked;
+    if (btnWizardBack) {
+      const canGoBack = state.currentScreen >= 2 && state.currentScreen <= 5 && !locked;
+      btnWizardBack.classList.toggle("hidden", !canGoBack);
+    }
   }
 
-  function syncBoothStepperUI() {
-    const activeStep = getActiveBoothStepNumber();
-    if (boothStepper) {
-      boothStepper.querySelectorAll(".stepper-item").forEach((el) => {
-        const step = Number(el.getAttribute("data-step") || 1);
-        el.classList.toggle("done", step < activeStep);
-        el.classList.toggle("active", step === activeStep);
+  async function resetKioskToWelcome() {
+    stopScreen5Polling();
+    stopFrameSelectTimer();
+    stopPackageSessionTimer();
+    stopS8AutoResetTimer();
+    closeBuyMorePrintModal();
+    stopCamera();
+
+    state.selectedPhotos = [];
+    state.cameraSessionId = null;
+    state.stickers = [];
+    state.selectedStickerId = null;
+    state.slotCrops = [];
+    state.activeCropSlotIdx = -1;
+    state.swapSlotIndex = null;
+    state.pkgShotsTaken = 0;
+    state.captureEnded = false;
+    state.pendingOrder = null;
+    state.s8CompletedData = null;
+    state.selectedPrintPackageId = "";
+    state.previewFilter = "original";
+    state.footerText = "";
+    if (footerCaptionInput) footerCaptionInput.value = "";
+    if (customerClassInput) customerClassInput.value = "";
+    if (customerNameInput && state.user && state.user.name) {
+      customerNameInput.value = state.user.name;
+    } else if (customerNameInput) {
+      customerNameInput.value = "";
+    }
+    if (previewFilterRow) {
+      previewFilterRow.querySelectorAll(".filter-btn").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-filter") === "original");
       });
     }
-    if (boothSessionBadge) {
-      boothSessionBadge.textContent = state.boothToken
-        ? `Phiên #${state.boothToken.slice(0, 6).toUpperCase()}`
-        : "Phiên chụp mới";
-    }
+    updateStickerControlsUI();
+    updateSlotCropBarUI();
+    await initBoothSession(true);
+    goToScreen(1);
+  }
 
-    const locked = Boolean(state.captureEnded || (state.boothSession && ["capture_ended", "completed"].includes(state.boothSession.status)));
-    state.captureEnded = locked;
-    if (stepPackages) stepPackages.classList.toggle("hidden", locked);
-    if (stepIntake) stepIntake.classList.toggle("hidden", locked);
-    if (captureLockedBanner) captureLockedBanner.classList.toggle("hidden", !locked);
+  // Wizard Navigation Listeners (Screens 1 <-> 2 <-> 3 <-> 4 <-> 5)
+  if (btnWizardBack) {
+    btnWizardBack.addEventListener("click", () => {
+      if (state.captureEnded) return;
+      if (state.currentScreen === 5) {
+        stopScreen5Polling();
+        state.pendingOrder = null;
+        goToScreen(4);
+      } else if (state.currentScreen > 1 && state.currentScreen <= 4) {
+        goToScreen(state.currentScreen - 1);
+      }
+    });
+  }
+
+  if (btnStartKiosk) {
+    btnStartKiosk.addEventListener("click", async () => {
+      if (!state.boothToken || state.captureEnded) {
+        await initBoothSession(true);
+      }
+      goToScreen(2);
+    });
+  }
+
+  if (btnScreen2Back) btnScreen2Back.addEventListener("click", () => goToScreen(1));
+  if (btnScreen2Next) {
+    btnScreen2Next.addEventListener("click", () => {
+      const custName = customerNameInput ? customerNameInput.value.trim() : "";
+      const custClass = customerClassInput ? customerClassInput.value.trim() : "";
+      if (!custName) {
+        showToast("⚠️ Vui lòng nhập Tên nhóm / Họ tên đại diện!");
+        if (customerNameInput) customerNameInput.focus();
+        return;
+      }
+      if (!custClass) {
+        showToast("⚠️ Vui lòng nhập Lớp / CLB (VD: DH15SNV1)!");
+        if (customerClassInput) customerClassInput.focus();
+        return;
+      }
+      goToScreen(3);
+    });
+  }
+
+  if (btnScreen3Back) btnScreen3Back.addEventListener("click", () => goToScreen(2));
+  if (btnScreen3Next) {
+    btnScreen3Next.addEventListener("click", () => {
+      const pkg = getSelectedPackage();
+      if (!pkg) {
+        showToast("⚠️ Vui lòng chọn một gói chụp trước!");
+        return;
+      }
+      goToScreen(4);
+    });
+  }
+
+  if (btnScreen4Back) btnScreen4Back.addEventListener("click", () => goToScreen(3));
+  if (btnScreen5Back) {
+    btnScreen5Back.addEventListener("click", () => {
+      stopScreen5Polling();
+      state.pendingOrder = null;
+      goToScreen(4);
+    });
+  }
+
+  if (btnScreen5CopyCode) {
+    btnScreen5CopyCode.addEventListener("click", async () => {
+      const code = screen5OrderCode ? screen5OrderCode.textContent.trim() : "";
+      if (!code) return;
+      try {
+        await navigator.clipboard.writeText(code);
+        showToast(`📋 Đã copy nội dung chuyển khoản: ${code}`);
+      } catch (_) {
+        showToast(`Nội dung CK: ${code}`);
+      }
+    });
   }
 
   async function initBoothSession(forceNew = false) {
     stopFrameSelectTimer();
+    stopScreen5Polling();
     state.captureEnded = false;
     state.autoShooting = false;
 
@@ -537,7 +825,7 @@
 
     try {
       if (urlBooth) {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(urlBooth)}`);
+        const res = await fetch(`/api/sessions/${encodeURIComponent(urlBooth)}`, { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
           state.boothSession = data.session;
@@ -546,16 +834,57 @@
           if (data.session.photo_folder_id) {
             state.selectedSessionId = data.session.photo_folder_id;
           }
+          if (data.session.customer_name && customerNameInput) {
+            customerNameInput.value = data.session.customer_name;
+          }
+          if (data.session.customer_class && customerClassInput) {
+            customerClassInput.value = data.session.customer_class;
+          }
           if (data.package) {
             applySelectedPackage(data.package, false);
           }
-          if (["capture_ended", "completed"].includes(data.session.status)) {
-            state.captureEnded = true;
-            stopCamera();
-            if (data.session.status === "capture_ended") startFrameSelectTimer();
+          if (data.print_package) {
+            state.selectedPrintPackageId = data.print_package.id;
+            renderPrintPackages();
+            updatePackageCheckoutBar();
           }
           await fetchSessions(false);
-          syncBoothStepperUI();
+          const st = data.session.status || "created";
+          if (st === "completed") {
+            state.captureEnded = true;
+            stopCamera();
+            syncBoothStepperUI();
+            try {
+              const exRes = await fetch(`/api/exports/${encodeURIComponent(state.boothToken)}`, { cache: "no-store" });
+              if (exRes.ok) {
+                const exData = await exRes.json();
+                showScreen8WithData(exData);
+                goToScreen(8);
+              } else {
+                goToScreen(1);
+              }
+            } catch (_) {
+              goToScreen(1);
+            }
+          } else if (st === "capture_ended") {
+            state.captureEnded = true;
+            stopCamera();
+            syncBoothStepperUI();
+            startFrameSelectTimer();
+            goToScreen(7);
+          } else if (st === "paid" || st === "capturing") {
+            syncBoothStepperUI();
+            goToScreen(6);
+          } else if (st === "package_selected" && data.order && data.payment && data.package) {
+            syncBoothStepperUI();
+            const label = data.print_package
+              ? `${data.package.name} + ${data.print_package.name}`
+              : data.package.name;
+            openScreen5Vietqr(data.package, data.order, data.payment, label);
+          } else {
+            syncBoothStepperUI();
+            goToScreen(1);
+          }
           showToast(`🎫 Đã kết nối phiên chụp #${state.boothToken.slice(0, 6).toUpperCase()}!`);
           return;
         }
@@ -572,16 +901,18 @@
           window.history.replaceState({}, "", "/");
         }
         syncBoothStepperUI();
+        goToScreen(1);
       }
     } catch (e) {
       console.error(e);
       syncBoothStepperUI();
+      goToScreen(1);
     }
   }
 
   async function fetchModes() {
     try {
-      const res = await fetch("/api/modes");
+      const res = await fetch("/api/modes", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       state.pricingEnabled = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
@@ -769,7 +1100,7 @@
 
   async function fetchPackages() {
     try {
-      const res = await fetch("/api/packages");
+      const res = await fetch("/api/packages", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       state.packages = data.packages || [];
@@ -806,7 +1137,7 @@
 
   async function fetchPrintPackages() {
     try {
-      const res = await fetch("/api/print-packages");
+      const res = await fetch("/api/print-packages", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       state.printPackages = data.print_packages || [];
@@ -845,7 +1176,7 @@
     noneTop.append(noneTitle, noneBadge);
     const noneDesc = document.createElement("div");
     noneDesc.className = "package-card-desc";
-    noneDesc.textContent = "Tải ảnh 300 DPI + Video QR, có thể đặt in sau";
+    noneDesc.textContent = "Tải ảnh gốc siêu nét + Video kỷ niệm qua QR (có thể mua thêm bản in sau)";
     noneCard.append(noneTop, noneDesc);
     noneCard.addEventListener("click", () => {
       if (state.captureEnded) return;
@@ -879,7 +1210,7 @@
 
       const desc = document.createElement("div");
       desc.className = "package-card-desc";
-      desc.textContent = pp.description || `In ${pp.copies} bản ảnh 300 DPI`;
+      desc.textContent = pp.description || `In ${pp.copies} bản ảnh giấy siêu nét lấy tại quầy`;
 
       card.append(topRow, desc);
       card.addEventListener("click", () => {
@@ -1022,42 +1353,46 @@
         state.unlockedPackageIds.add(pkg.id);
         applySelectedPackage(pkg, true);
         syncBoothStepperUI();
-        if (stepIntake) stepIntake.scrollIntoView({ behavior: "smooth", block: "start" });
+        goToScreen(6);
         return;
       }
 
       syncBoothStepperUI();
-      openVietqrModalForSessionPackage(pkg, data.order, data.payment, data.item_label || pkg.name);
+      openScreen5Vietqr(pkg, data.order, data.payment, data.item_label || pkg.name);
     } catch (err) {
       showToast("❌ " + err.message);
     }
   }
 
-  function openVietqrModalForSessionPackage(pkg, ord, pay, itemLabel = "") {
+  function openScreen5Vietqr(pkg, ord, pay, itemLabel = "") {
     state.pendingOrder = { order_code: ord.order_code, package_id: pkg.id, booth_token: state.boothToken };
 
-    vietqrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
-    vietqrFrameName.textContent = itemLabel || pkg.name;
-    vietqrAmount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
-    vietqrBankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
-    vietqrAccountName.textContent = pay.account_name || "-";
-    vietqrOrderCode.textContent = ord.order_code;
-    vietqrStatusPill.textContent = "⏳ Đang chờ thanh toán (QR hoặc tiền mặt tại quầy)...";
-    vietqrStatusPill.classList.remove("ready");
-
-    if (pay.checkout_url) {
-      btnPayosCheckout.href = safeUrl(pay.checkout_url);
-      btnPayosCheckout.classList.remove("hidden");
-    } else {
-      btnPayosCheckout.classList.add("hidden");
+    if (screen5QrImg) screen5QrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
+    if (screen5ItemLabel) screen5ItemLabel.textContent = itemLabel || pkg.name;
+    if (screen5Amount) screen5Amount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
+    if (screen5BankInfo) screen5BankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
+    if (screen5AccountName) screen5AccountName.textContent = pay.account_name || "-";
+    if (screen5OrderCode) screen5OrderCode.textContent = ord.order_code;
+    if (screen5StatusPill) {
+      screen5StatusPill.textContent = "⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...";
+      screen5StatusPill.classList.remove("ready");
     }
 
-    vietqrModal.classList.remove("hidden");
-    stopVietqrPolling();
-    vietqrPollTimer = setInterval(async () => {
-      if (!state.pendingOrder) return;
+    if (btnScreen5Payos) {
+      if (pay.checkout_url) {
+        btnScreen5Payos.href = safeUrl(pay.checkout_url);
+        btnScreen5Payos.classList.remove("hidden");
+      } else {
+        btnScreen5Payos.classList.add("hidden");
+      }
+    }
+
+    goToScreen(5);
+    stopScreen5Polling();
+    screen5PollTimer = setInterval(async () => {
+      if (!state.pendingOrder || state.currentScreen !== 5) return;
       await checkPendingSessionPayment(pkg);
-    }, 2500);
+    }, 3000);
   }
 
   async function checkPendingSessionPayment(pkg) {
@@ -1065,7 +1400,7 @@
     try {
       let paidNow = false;
       if (state.pendingOrder.booth_token) {
-        const sRes = await fetch(`/api/sessions/${encodeURIComponent(state.pendingOrder.booth_token)}`);
+        const sRes = await fetch(`/api/sessions/${encodeURIComponent(state.pendingOrder.booth_token)}`, { cache: "no-store" });
         if (sRes.ok) {
           const sData = await sRes.json();
           if (sData.session) {
@@ -1077,14 +1412,14 @@
         }
       }
       if (!paidNow && state.pendingOrder.order_code) {
-        const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`);
+        const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`, { cache: "no-store" });
         if (stRes.ok) {
           const stData = await stRes.json();
           if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
             paidNow = true;
           } else if (stData.order && stData.order.status === "expired") {
-            vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
-            stopVietqrPolling();
+            if (screen5StatusPill) screen5StatusPill.textContent = "⚠️ Mã QR đã hết hạn — bấm Quay lại để tạo mã mới.";
+            stopScreen5Polling();
             return;
           }
         }
@@ -1095,15 +1430,17 @@
         if (state.boothSession && state.boothSession.status === "package_selected") {
           state.boothSession.status = "paid";
         }
-        vietqrStatusPill.textContent = "✅ Đã nhận thanh toán! Mời bạn vào chụp ảnh...";
-        vietqrStatusPill.classList.add("ready");
-        stopVietqrPolling();
+        if (screen5StatusPill) {
+          screen5StatusPill.textContent = "✅ Đã nhận thanh toán! Đang mở khóa Camera...";
+          screen5StatusPill.classList.add("ready");
+        }
+        stopScreen5Polling();
+        state.pendingOrder = null;
         setTimeout(() => {
-          closeVietqrModal();
           const matched = state.packages.find((p) => p.id === paidPkgId) || pkg;
           applySelectedPackage(matched, true);
           syncBoothStepperUI();
-          if (stepIntake) stepIntake.scrollIntoView({ behavior: "smooth", block: "start" });
+          goToScreen(6);
           showToast(`🎉 Thanh toán thành công ${matched.name}! Bật Camera và chụp ngay.`);
         }, 650);
       }
@@ -1935,11 +2272,12 @@
     }
 
     photoGrid.replaceChildren();
+    if (screen7PhotoStrip) screen7PhotoStrip.replaceChildren();
     if (!session || !session.photos.length) {
       photoGrid.appendChild(
         createEmptyState(
           "Chưa có ảnh nào trong phiên chụp này",
-          'Bật Camera để chụp trực tiếp hoặc chuyển sang tab "Tải ảnh từ điện thoại / máy tính".'
+          'Bật Camera để chụp trực tiếp hoặc chuyển sang tab "Tải ảnh lên".'
         )
       );
       updateExportButton();
@@ -1998,6 +2336,25 @@
       });
 
       photoGrid.appendChild(tile);
+
+      // Mirror compact selector tile into Screen 7 photo strip
+      if (screen7PhotoStrip) {
+        const s7Tile = document.createElement("div");
+        s7Tile.className = "photo-tile" + (isSelected ? " selected" : "");
+        const s7Img = document.createElement("img");
+        s7Img.src = safeUrl(p.thumb_url);
+        s7Img.alt = p.filename || "";
+        s7Img.loading = "lazy";
+        s7Tile.appendChild(s7Img);
+        if (isSelected) {
+          const ord2 = document.createElement("div");
+          ord2.className = "photo-order";
+          ord2.textContent = String(orderIdx + 1);
+          s7Tile.appendChild(ord2);
+        }
+        s7Tile.addEventListener("click", () => togglePhotoSelection(p.filename));
+        screen7PhotoStrip.appendChild(s7Tile);
+      }
     });
 
     updateExportButton();
@@ -2038,7 +2395,13 @@
   });
 
   btnGoToFrame.addEventListener("click", async () => {
-    // Mall Photobooth Step 4: Clicking "Chọn khung" permanently ends capture, turns off camera & starts 90s reminder
+    const curSession = getSelectedSession();
+    if (!curSession || !curSession.photos || !curSession.photos.length) {
+      showToast("⚠️ Bạn chưa chụp hoặc tải tấm ảnh nào! Hãy chụp ảnh trước khi chọn khung.");
+      return;
+    }
+
+    // Screen 6 -> Screen 7: Permanently lock capture, turn off camera & start 90s reminder
     state.autoShooting = false;
     stopPackageSessionTimer();
     stopCamera();
@@ -2059,15 +2422,12 @@
     syncBoothStepperUI();
     startFrameSelectTimer();
 
-    const session = getSelectedSession();
     const needed = getRequiredSlotCount();
-    if (session && state.selectedPhotos.length < needed) {
-      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
-      renderPhotos();
-      renderPreview();
+    if (state.selectedPhotos.length < needed) {
+      state.selectedPhotos = curSession.photos.slice(0, needed).map((p) => p.filename);
     }
-    showToast("🔒 Đã kết thúc chụp & tắt Camera! Chọn khung, Filter màu rồi bấm Ghép ảnh nhé.");
-    stepStudio.scrollIntoView({ behavior: "smooth", block: "start" });
+    goToScreen(7);
+    showToast("🔒 Đã kết thúc chụp & khóa Camera! Hãy chọn khung và màu ảnh yêu thích nhé.");
   });
 
   // ---------- Frame Category Filter & Render Frames ----------
@@ -2828,7 +3188,7 @@
     }
   });
 
-  // ---------- Export Button & Modal ----------
+  // ---------- Export Button, Screen 8 QR Result & Album Modal ----------
   function updateExportButton() {
     const needed = getRequiredSlotCount();
     const count = state.selectedPhotos.length;
@@ -2837,7 +3197,7 @@
 
     if (state.exporting) {
       btnExport.disabled = true;
-      btnExport.textContent = "⏳ Đang ghép ảnh 300 DPI + tạo Boomerang GIF...";
+      btnExport.textContent = "⏳ Đang ghép ảnh siêu nét & tạo video kỷ niệm...";
       return;
     }
     if (!frame || !session) {
@@ -2856,35 +3216,261 @@
       return;
     }
     btnExport.disabled = false;
-    btnExport.textContent = "✨ GHÉP ẢNH & TẠO MÃ QR";
+    btnExport.textContent = "✨ Hoàn tất & Nhận QR →";
   }
 
-  function showExportModalWithData(data, titleText = "🎉 Ảnh & Video quá trình chụp đã sẵn sàng!") {
+  function updateS8PrintBox(job) {
+    if (!s8PrepaidBadge || !btnS8BuyMorePrint) return;
+    if (job && job.status !== "cancelled" && ["paid", "free_mode"].includes(job.payment_status)) {
+      const code = job.print_code ? `#${job.print_code}` : "";
+      const copies = Number(job.copies || 1);
+      s8PrepaidBadge.textContent =
+        job.payment_status === "free_mode"
+          ? `✅ Đã đăng ký ${copies} bản in (FREE) • Đã vào hàng chờ in • Mã đơn ${code}`
+          : `✅ Đã thanh toán ${copies} bản in • Đã vào hàng chờ in • Mã đơn ${code}`;
+      s8PrepaidBadge.classList.remove("hidden");
+      btnS8BuyMorePrint.classList.add("hidden");
+    } else {
+      s8PrepaidBadge.classList.add("hidden");
+      btnS8BuyMorePrint.classList.remove("hidden");
+    }
+  }
+
+  function showScreen8WithData(data) {
+    state.s8CompletedData = data;
+    if (s8ResultImg) s8ResultImg.src = safeUrl(data.image_url) || data.image_url || "";
+    if (s8QrImg) s8QrImg.src = data.qr_data_uri || "";
+    if (s8QrUrl) s8QrUrl.textContent = data.qr_url || "";
+    if (btnS8DirectDownload) btnS8DirectDownload.href = safeUrl(data.download_url) || "#";
+
+    const vidDl = safeUrl(data.process_video_download_url || data.mp4_download_url || data.gif_download_url);
+    if (btnS8VideoDownload) {
+      if (vidDl) {
+        btnS8VideoDownload.href = vidDl;
+        btnS8VideoDownload.classList.remove("hidden");
+      } else {
+        btnS8VideoDownload.classList.add("hidden");
+      }
+    }
+
+    // Default to photo tab on Screen 8
+    if (tabS8Photo) tabS8Photo.classList.add("active");
+    if (tabS8Gif) tabS8Gif.classList.remove("active");
+    if (s8ResultImg) s8ResultImg.classList.remove("hidden");
+    if (s8GifImg) s8GifImg.classList.add("hidden");
+
+    if (data.gif_url && s8GifImg && tabS8Gif) {
+      s8GifImg.src = safeUrl(data.gif_url) || data.gif_url;
+      tabS8Gif.classList.remove("hidden");
+    } else if (tabS8Gif) {
+      tabS8Gif.classList.add("hidden");
+    }
+
+    updateS8PrintBox(data.print_job || null);
+  }
+
+  if (tabS8Photo) {
+    tabS8Photo.addEventListener("click", () => {
+      tabS8Photo.classList.add("active");
+      if (tabS8Gif) tabS8Gif.classList.remove("active");
+      if (s8ResultImg) s8ResultImg.classList.remove("hidden");
+      if (s8GifImg) s8GifImg.classList.add("hidden");
+    });
+  }
+  if (tabS8Gif) {
+    tabS8Gif.addEventListener("click", () => {
+      tabS8Gif.classList.add("active");
+      if (tabS8Photo) tabS8Photo.classList.remove("active");
+      if (s8GifImg) s8GifImg.classList.remove("hidden");
+      if (s8ResultImg) s8ResultImg.classList.add("hidden");
+    });
+  }
+
+  if (btnS8FinishHome) {
+    btnS8FinishHome.addEventListener("click", () => {
+      resetKioskToWelcome();
+    });
+  }
+
+  // ---------- Screen 8: Buy More Print Packages (Pay-to-Print Popup) ----------
+  function closeBuyMorePrintModal() {
+    stopBuyMorePolling();
+    state.buyMoreJobId = null;
+    s8ResetPaused = false;
+    if (buyMorePrintModal) buyMorePrintModal.classList.add("hidden");
+    if (buyMorePrintStepSelect) buyMorePrintStepSelect.classList.remove("hidden");
+    if (buyMorePrintStepQr) buyMorePrintStepQr.classList.add("hidden");
+  }
+
+  function renderBuyMorePrintOptions() {
+    if (!buyMorePrintOptions) return;
+    buyMorePrintOptions.replaceChildren();
+    const list = state.printPackages.length ? state.printPackages : [];
+    if (!list.length) {
+      buyMorePrintOptions.appendChild(createEmptyState("Chưa có gói in nào khả dụng", ""));
+      return;
+    }
+    if (!state.buyMoreSelectedPrintId || !list.some((p) => p.id === state.buyMoreSelectedPrintId)) {
+      state.buyMoreSelectedPrintId = list[0].id;
+    }
+    list.forEach((pp) => {
+      const isSelected = pp.id === state.buyMoreSelectedPrintId;
+      const eff = getPrintPackageEffectivePrice(pp);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "buy-print-opt-btn" + (isSelected ? " active" : "");
+
+      const left = document.createElement("div");
+      const nameDiv = document.createElement("div");
+      nameDiv.style.fontWeight = "800";
+      nameDiv.textContent = `🖨️ ${pp.name} (${pp.copies} bản)`;
+      const descDiv = document.createElement("div");
+      descDiv.style.fontSize = "12px";
+      descDiv.style.opacity = "0.78";
+      descDiv.textContent = pp.description || "In ảnh giấy siêu nét lấy tại quầy";
+      left.append(nameDiv, descDiv);
+
+      const priceEl = document.createElement("strong");
+      priceEl.textContent = !state.pricingEnabled || eff <= 0 ? "FREE" : `${eff.toLocaleString("vi-VN")}đ`;
+
+      btn.append(left, priceEl);
+      btn.addEventListener("click", () => {
+        state.buyMoreSelectedPrintId = pp.id;
+        renderBuyMorePrintOptions();
+      });
+      buyMorePrintOptions.appendChild(btn);
+    });
+
+    if (btnConfirmBuyMorePrint) {
+      const sel = list.find((p) => p.id === state.buyMoreSelectedPrintId) || list[0];
+      const eff = getPrintPackageEffectivePrice(sel);
+      btnConfirmBuyMorePrint.textContent =
+        !state.pricingEnabled || eff <= 0
+          ? `🖨️ Gửi lệnh in ngay (${sel.copies} bản • FREE)`
+          : `💳 Thanh toán ${eff.toLocaleString("vi-VN")}đ (${sel.copies} bản)`;
+    }
+  }
+
+  async function checkBuyMorePrintStatus() {
+    if (!state.buyMoreJobId) return;
+    try {
+      const res = await fetch(`/api/print-jobs/${encodeURIComponent(state.buyMoreJobId)}/status`, { cache: "no-store" });
+      if (!res.ok) return;
+      const d = await res.json();
+      if (d.unlocked && d.print_job) {
+        stopBuyMorePolling();
+        if (buyMoreQrStatusPill) {
+          buyMoreQrStatusPill.textContent = `✅ Đã nhận thanh toán! Mã đơn in #${d.print_job.print_code}`;
+          buyMoreQrStatusPill.classList.add("ready");
+        }
+        setTimeout(() => {
+          closeBuyMorePrintModal();
+          updateS8PrintBox(d.print_job);
+          showToast(`🎉 Đã thanh toán in ảnh! Mã đơn in của bạn là #${d.print_job.print_code}`);
+        }, 650);
+      }
+    } catch (_) {}
+  }
+
+  if (btnS8BuyMorePrint) {
+    btnS8BuyMorePrint.addEventListener("click", async () => {
+      s8ResetPaused = true;
+      await Promise.all([fetchModes(), fetchPrintPackages()]);
+      renderBuyMorePrintOptions();
+      if (buyMorePrintStepSelect) buyMorePrintStepSelect.classList.remove("hidden");
+      if (buyMorePrintStepQr) buyMorePrintStepQr.classList.add("hidden");
+      if (buyMorePrintModal) buyMorePrintModal.classList.remove("hidden");
+    });
+  }
+
+  if (btnCloseBuyMorePrint) btnCloseBuyMorePrint.addEventListener("click", closeBuyMorePrintModal);
+  if (buyMorePrintModal) {
+    buyMorePrintModal.addEventListener("click", (e) => {
+      if (e.target === buyMorePrintModal) closeBuyMorePrintModal();
+    });
+  }
+
+  if (btnCopyBuyMoreCode) {
+    btnCopyBuyMoreCode.addEventListener("click", async () => {
+      const code = buyMoreQrOrderCode ? buyMoreQrOrderCode.textContent.trim() : "";
+      if (!code) return;
+      try {
+        await navigator.clipboard.writeText(code);
+        showToast(`📋 Đã copy nội dung CK: ${code}`);
+      } catch (_) {
+        showToast(`Nội dung CK: ${code}`);
+      }
+    });
+  }
+
+  if (btnConfirmBuyMorePrint) {
+    btnConfirmBuyMorePrint.addEventListener("click", async () => {
+      const token = (state.s8CompletedData && state.s8CompletedData.session_token) || state.boothToken;
+      if (!token) {
+        showToast("❌ Không tìm thấy phiên chụp để gửi lệnh in.");
+        return;
+      }
+      const sel = state.printPackages.find((p) => p.id === state.buyMoreSelectedPrintId) || state.printPackages[0];
+      if (!sel) {
+        showToast("⚠️ Vui lòng chọn một gói in.");
+        return;
+      }
+
+      btnConfirmBuyMorePrint.disabled = true;
+      btnConfirmBuyMorePrint.textContent = "⏳ Đang tạo yêu cầu in...";
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(token)}/request-print`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ print_package_id: sel.id, copies: sel.copies }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể gửi yêu cầu in.");
+
+        if (data.requires_payment && data.order && data.payment && data.print_job) {
+          state.buyMoreJobId = data.print_job.id;
+          if (buyMoreQrImg) buyMoreQrImg.src = safeUrl(data.payment.qr_image_url) || data.payment.qr_image_url;
+          if (buyMoreQrAmount) buyMoreQrAmount.textContent = `${Number(data.order.amount || 0).toLocaleString("vi-VN")}đ`;
+          if (buyMoreQrOrderCode) buyMoreQrOrderCode.textContent = data.order.order_code || "";
+          if (buyMoreQrStatusPill) {
+            buyMoreQrStatusPill.textContent = "⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...";
+            buyMoreQrStatusPill.classList.remove("ready");
+          }
+          if (buyMorePrintStepSelect) buyMorePrintStepSelect.classList.add("hidden");
+          if (buyMorePrintStepQr) buyMorePrintStepQr.classList.remove("hidden");
+          stopBuyMorePolling();
+          buyMorePollTimer = setInterval(checkBuyMorePrintStatus, 3000);
+        } else {
+          closeBuyMorePrintModal();
+          updateS8PrintBox(data.print_job);
+          showToast(`🖨️ Đã đẩy vào Hàng chờ in • Mã đơn #${data.print_code || (data.print_job && data.print_job.print_code) || ""}!`);
+        }
+      } catch (err) {
+        showToast("❌ " + err.message);
+      } finally {
+        btnConfirmBuyMorePrint.disabled = false;
+        renderBuyMorePrintOptions();
+      }
+    });
+  }
+
+  function showExportModalWithData(data, titleText = "🎉 Ảnh & Video kỷ niệm đã sẵn sàng!") {
     exportModalTitle.textContent = titleText;
     exportResultImg.src = data.image_url;
     exportQrImg.src = data.qr_data_uri;
     exportQrUrl.textContent = data.qr_url;
     btnDirectDownload.href = data.download_url;
 
-    // Default to 300 DPI photo tab
     tabExportPhoto.classList.add("active");
     tabExportGif.classList.remove("active");
     exportResultImg.classList.remove("hidden");
     exportGifImg.classList.add("hidden");
 
-    const wOut = Number(data.width || 1200);
-    const hOut = Number(data.height || 1800);
-    const fmtLabel = wOut <= 700 ? "2×6 Strip" : "4×6 Sheet";
-    exportSizePill.textContent = `✓ ${wOut}×${hOut}px (${fmtLabel} • 300 DPI)`;
+    if (exportSizePill) {
+      exportSizePill.textContent = "✓ Ảnh gốc siêu nét & Video kỷ niệm";
+    }
     if (exportExpiryBadge) {
       exportExpiryBadge.textContent = "⏳ Link có hiệu lực 24 giờ";
-    }
-
-    if (data.print_sheet_download_url) {
-      btnPrintSheetDownload.href = safeUrl(data.print_sheet_download_url);
-      btnPrintSheetDownload.classList.remove("hidden");
-    } else {
-      btnPrintSheetDownload.classList.add("hidden");
     }
 
     if (data.mp4_download_url) {
@@ -2977,7 +3563,8 @@
       }
       stopFrameSelectTimer();
       syncBoothStepperUI();
-      showExportModalWithData(data);
+      showScreen8WithData(data);
+      goToScreen(8);
       fetchAlbum();
     } catch (err) {
       showToast("❌ Lỗi: " + err.message);
@@ -2991,21 +3578,6 @@
   exportModal.addEventListener("click", (e) => {
     if (e.target === exportModal) exportModal.classList.add("hidden");
   });
-  btnPrintPhoto.addEventListener("click", () => window.print());
-  btnNewTurn.addEventListener("click", async () => {
-    exportModal.classList.add("hidden");
-    state.selectedPhotos = [];
-    state.cameraSessionId = null;
-    state.stickers = [];
-    state.selectedStickerId = null;
-    state.pkgShotsTaken = 0;
-    state.captureEnded = false;
-    updateStickerControlsUI();
-    await initBoothSession(true);
-    renderPhotos();
-    renderPreview();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  });
 
   // ---------- My Album Modal ----------
   function renderAlbumGrid() {
@@ -3014,7 +3586,7 @@
       albumGrid.appendChild(
         createEmptyState(
           "Album của bạn chưa có ảnh nào",
-          'Sau khi bấm "Xuất ảnh & Tạo QR", toàn bộ ảnh 300 DPI và Boomerang GIF sẽ tự động lưu tại đây!'
+          'Sau khi bấm "Hoàn tất & Nhận QR", toàn bộ ảnh gốc siêu nét và video kỷ niệm sẽ tự động lưu tại đây!'
         )
       );
       return;
@@ -3104,21 +3676,31 @@
           imageCache.clear();
           fetchFrames();
         } else if (msg.type === "packages_updated" || msg.type === "print_packages_updated") {
-          fetchPackages();
-          fetchPrintPackages();
+          Promise.all([fetchPackages(), fetchPrintPackages()]).then(() => {
+            if (buyMorePrintModal && !buyMorePrintModal.classList.contains("hidden")) {
+              renderBuyMorePrintOptions();
+            }
+          });
         } else if (msg.type === "settings_updated" || msg.type === "order_paid") {
           fetchModes();
           fetchPackages();
-          fetchPrintPackages();
+          fetchPrintPackages().then(() => {
+            if (buyMorePrintModal && !buyMorePrintModal.classList.contains("hidden")) {
+              renderBuyMorePrintOptions();
+            }
+          });
           if (state.pendingOrder && state.pendingOrder.booth_token) {
             const matchedPkg = state.packages.find((p) => p.id === state.pendingOrder.package_id);
             if (matchedPkg) checkPendingSessionPayment(matchedPkg);
           }
+          if (state.buyMoreJobId) checkBuyMorePrintStatus();
         } else if (msg.type === "booth_sessions_updated") {
           if (state.pendingOrder && state.pendingOrder.booth_token) {
             const matchedPkg = state.packages.find((p) => p.id === state.pendingOrder.package_id);
             if (matchedPkg) checkPendingSessionPayment(matchedPkg);
           }
+        } else if (msg.type === "print_queue_updated") {
+          if (state.buyMoreJobId) checkBuyMorePrintStatus();
         }
       } catch (_) {}
     };

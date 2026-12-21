@@ -1912,6 +1912,539 @@ code {
   }
 }
 
+/* ---------- 8-Screen Full-Screen Kiosk Wizard (100dvh, Zero Outer Scroll on Desktop/Tablet) ---------- */
+.login-brand-logo {
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  object-fit: contain;
+  margin: 0 auto 14px;
+  display: block;
+}
+
+.brand-logo-img {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.kiosk-body {
+  background: var(--bg);
+}
+
+.kiosk-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.kiosk-topbar {
+  flex-shrink: 0;
+}
+
+.kiosk-topbar-inner {
+  padding: 10px 20px;
+  min-height: 62px;
+}
+
+.kiosk-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.kiosk-dots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.kdot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  transition: all 0.2s var(--ease);
+}
+
+.kdot.done {
+  background: var(--success);
+}
+
+.kdot.active {
+  width: 22px;
+  border-radius: 9999px;
+  background: var(--primary);
+}
+
+.kiosk-step-pill {
+  font-size: 12px;
+  padding: 4px 11px;
+}
+
+.kiosk-viewport {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 16px 20px;
+}
+
+.kiosk-screen {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kiosk-center-card {
+  width: 100%;
+  max-width: 600px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 36px 32px;
+  box-shadow: var(--shadow-md);
+}
+
+.welcome-hero-card {
+  text-align: center;
+  max-width: 560px;
+  padding: 44px 36px;
+}
+
+.welcome-logo {
+  width: 148px;
+  height: 148px;
+  border-radius: 50%;
+  object-fit: contain;
+  margin: 0 auto 18px;
+  display: block;
+  box-shadow: var(--shadow-sm);
+}
+
+.welcome-eyebrow {
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
+.welcome-title {
+  margin: 0 0 10px;
+  font-family: var(--font-serif);
+  font-size: 34px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.welcome-sub {
+  margin: 0 auto 28px;
+  max-width: 400px;
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.welcome-cta-btn {
+  min-height: 60px;
+  padding: 0 46px;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+
+.kiosk-screen-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 22px;
+}
+
+.kiosk-screen-head h2 {
+  margin: 0 0 4px;
+  font-family: var(--font-serif);
+  font-size: 24px;
+}
+
+.kiosk-screen-head p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.kiosk-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-bottom: 26px;
+}
+
+.kiosk-big-input {
+  min-height: 52px;
+  font-size: 16px;
+  padding: 12px 16px;
+}
+
+.kiosk-wide-card {
+  width: 100%;
+  max-width: 1120px;
+  max-height: 100%;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 22px 24px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.kiosk-scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.kiosk-footer-bar {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.kiosk-next-btn {
+  min-height: 48px;
+  padding: 0 26px;
+  font-size: 15px;
+}
+
+.kiosk-print-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.kiosk-print-grid-4 .print-pkg-card {
+  padding: 18px 16px;
+  min-height: 128px;
+  justify-content: space-between;
+}
+
+.kiosk-checkout-footer {
+  margin-top: 16px;
+  flex-shrink: 0;
+}
+
+/* Screen 6: Full-Screen Camera Split */
+.kiosk-camera-shell {
+  width: 100%;
+  max-width: 1240px;
+  height: 100%;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr);
+  gap: 16px;
+}
+
+.kiosk-cam-left {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 14px;
+}
+
+.kiosk-cam-stage {
+  flex: 1;
+  min-height: 0;
+  aspect-ratio: auto;
+  width: 100%;
+  height: 100%;
+}
+
+.kiosk-cam-right {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 14px;
+  gap: 10px;
+}
+
+.kiosk-cam-controls-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+
+.kiosk-tray-box {
+  flex-shrink: 0;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.kiosk-filmstrip-grid {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  grid-template-columns: none;
+}
+
+.kiosk-filmstrip-grid .photo-tile {
+  flex: 0 0 66px;
+  height: 66px;
+  aspect-ratio: 1 / 1;
+}
+
+.kiosk-cam-bottom-cta {
+  flex-shrink: 0;
+}
+
+/* Screen 7: Full-Screen Frame & Filter Studio */
+.kiosk-studio-shell {
+  width: 100%;
+  max-width: 1240px;
+  height: 100%;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(320px, 0.92fr) minmax(0, 1.15fr);
+  gap: 16px;
+}
+
+.kiosk-studio-left {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 14px 16px;
+}
+
+.kiosk-canvas-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.kiosk-canvas-stage #previewCanvas {
+  max-height: calc(100dvh - 285px);
+  width: auto !important;
+  max-width: 100%;
+}
+
+.s7-photo-picker-bar {
+  width: 100%;
+  margin-top: 10px;
+  flex-shrink: 0;
+}
+
+.s7-photo-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.s7-photo-strip .photo-tile {
+  flex: 0 0 58px;
+  height: 58px;
+  aspect-ratio: 1 / 1;
+}
+
+.kiosk-studio-right {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 16px;
+}
+
+.kiosk-studio-right-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.studio-sub-block {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.studio-sub-block:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.kiosk-frame-grid {
+  max-height: 290px;
+}
+
+.kiosk-studio-cta {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+/* Screen 8: QR Result & Print Status */
+.s8-result-grid {
+  height: 100%;
+  align-items: center;
+}
+
+.s8-photo-box img {
+  max-height: calc(100dvh - 220px);
+}
+
+.s8-print-box {
+  width: 100%;
+  margin: 4px 0;
+}
+
+.s8-prepaid-badge {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  color: var(--success);
+  font-size: 13.5px;
+  font-weight: 800;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.s8-finish-bar {
+  width: 100%;
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.s8-auto-reset-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.buy-print-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.buy-print-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 700;
+  font-size: 14px;
+  cursor: pointer;
+  min-height: 48px;
+}
+
+.buy-print-opt.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #FFFFFF;
+}
+
+@media (max-width: 1023px) {
+  .kiosk-print-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kiosk-camera-shell,
+  .kiosk-studio-shell {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .kiosk-cam-stage {
+    min-height: 320px;
+  }
+}
+
+@media (max-width: 767px) {
+  .kiosk-shell {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+  .kiosk-viewport {
+    overflow: visible;
+    padding: 12px;
+  }
+  .kiosk-screen {
+    height: auto;
+  }
+  .kiosk-dots {
+    display: none;
+  }
+  .kiosk-center-card,
+  .kiosk-wide-card {
+    padding: 18px 16px;
+    border-radius: var(--radius-lg);
+  }
+  .welcome-logo {
+    width: 112px;
+    height: 112px;
+  }
+  .welcome-title {
+    font-size: 26px;
+  }
+  .kiosk-print-grid-4 {
+    grid-template-columns: 1fr;
+  }
+  .kiosk-canvas-stage #previewCanvas {
+    max-height: 440px;
+  }
+  .s8-photo-box img {
+    max-height: 360px;
+  }
+}
+
 /* ---------- Toast Notification ---------- */
 .toast {
   position: fixed;

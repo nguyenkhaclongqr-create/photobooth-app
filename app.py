@@ -19,7 +19,7 @@ import httpx
 from authlib.integrations.starlette_client import OAuth
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict
@@ -770,14 +770,17 @@ async def api_modes(request: Request):
     unlocked = list_user_unlocked_frame_ids(user["id"]) if user else []
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
     pricing_on = get_pricing_enabled()
-    return {
-        "camera_tether_mode": get_camera_tether_mode(),
-        "pricing_enabled": pricing_on,
-        "online_mode": pricing_on,
-        "free_watermark_enabled": get_free_watermark_enabled(),
-        "unlocked_frame_ids": unlocked,
-        "unlocked_package_ids": unlocked_pkgs,
-    }
+    return JSONResponse(
+        {
+            "camera_tether_mode": get_camera_tether_mode(),
+            "pricing_enabled": pricing_on,
+            "online_mode": pricing_on,
+            "free_watermark_enabled": get_free_watermark_enabled(),
+            "unlocked_frame_ids": unlocked,
+            "unlocked_package_ids": unlocked_pkgs,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 class OnlineModePayload(BaseModel):
@@ -1960,17 +1963,21 @@ def _decorate_packages(raw_packages: List[Dict[str, Any]], pricing_on: bool) -> 
 
 @app.get("/api/packages")
 async def api_list_packages(request: Request):
-    """Public/customer endpoint: always returns active (`is_active=True`) shoot packages from DB."""
+    """Public/customer endpoint: always returns fresh active (`is_active=True`) shoot packages from DB (no cache)."""
+    from fastapi.responses import JSONResponse
     pricing_on = get_pricing_enabled()
     user = _get_session_user(request)
     raw = list_db_packages(include_inactive=False)
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
-    return {
-        "ok": True,
-        "packages": _decorate_packages(raw, pricing_on),
-        "pricing_enabled": pricing_on,
-        "unlocked_package_ids": unlocked_pkgs,
-    }
+    return JSONResponse(
+        content={
+            "ok": True,
+            "packages": _decorate_packages(raw, pricing_on),
+            "pricing_enabled": pricing_on,
+            "unlocked_package_ids": unlocked_pkgs,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/admin/packages")
@@ -2074,14 +2081,18 @@ async def api_admin_reset_packages(
 
 @app.get("/api/print-packages")
 async def api_list_print_packages():
-    """Public endpoint for customer page & `/d/{token}`: returns active print packages from DB."""
+    """Public endpoint for customer page & `/d/{token}`: always returns fresh active print packages from DB (no cache)."""
+    from fastapi.responses import JSONResponse
     pricing_on = get_pricing_enabled()
     raw = list_db_print_packages(include_inactive=False)
-    return {
-        "ok": True,
-        "print_packages": _decorate_packages(raw, pricing_on),
-        "pricing_enabled": pricing_on,
-    }
+    return JSONResponse(
+        content={
+            "ok": True,
+            "print_packages": _decorate_packages(raw, pricing_on),
+            "pricing_enabled": pricing_on,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/admin/print-packages")
@@ -2881,15 +2892,30 @@ async def api_get_booth_session_detail(token: str, request: Request):
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     pkg = get_db_package(bs["package_id"]) if bs.get("package_id") else None
+    print_pkg = get_db_print_package(bs["print_package_id"]) if bs.get("print_package_id") else None
     photos = _list_folder_photos_for_booth(bs.get("photo_folder_id") or "")
     pricing_on = get_pricing_enabled()
-    return {
-        "ok": True,
-        "session": _enrich_booth_session(bs, base_url),
-        "package": _decorate_packages([pkg], pricing_on)[0] if pkg else None,
-        "photos": photos,
-        "pricing_enabled": pricing_on,
-    }
+    ready_pj = get_pending_print_job_for_session(token, ready_only=True)
+    ord_obj = get_order_by_code(bs["order_code"]) if bs.get("order_code") else None
+    pay_obj = (
+        build_vietqr_payment_info(ord_obj["order_code"], ord_obj["amount"], base_url=base_url)
+        if (ord_obj and bs.get("status") == "package_selected")
+        else None
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "session": _enrich_booth_session(bs, base_url),
+            "package": _decorate_packages([pkg], pricing_on)[0] if pkg else None,
+            "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
+            "print_job": _enrich_print_job(ready_pj) if ready_pj else None,
+            "order": ord_obj,
+            "payment": pay_obj,
+            "photos": photos,
+            "pricing_enabled": pricing_on,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.post("/api/sessions/{token}/select-package")
@@ -3335,8 +3361,8 @@ async def api_complete_booth_session(
     )
 
     # Auto-enqueue into Admin Print Queue immediately if customer pre-selected & paid for a Print Package upfront!
-    auto_print_job = None
-    if has_upfront_print and not get_pending_print_job_for_session(token, ready_only=True):
+    auto_print_job = get_pending_print_job_for_session(token, ready_only=True)
+    if has_upfront_print and not auto_print_job:
         upfront_pp = get_db_print_package(completed_bs["print_package_id"])
         copies_up = max(1, min(20, int((upfront_pp or {}).get("copies") or 1)))
         auto_print_job = create_print_job(

@@ -7,14 +7,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222b" />
-  <link rel="stylesheet" href="/static/css/admin.css?v=20261222b" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222c" />
+  <link rel="stylesheet" href="/static/css/admin.css?v=20261222c" />
 </head>
 <body>
   <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
   <section class="login-gate" id="adminLoginGate">
     <div class="login-card">
-      <div class="login-logo">🛡️</div>
+      <img class="login-brand-logo" src="/static/img/smc-logo.png" alt="SMC Logo" />
       <h1>ĐĂNG NHẬP QUẢN TRỊ</h1>
       <p>
         Khu vực dành riêng cho Quản trị viên (Admin) quản lý khung ảnh PNG, cấu hình Studio và lưu trữ đám mây.
@@ -47,7 +47,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <div class="brand-icon">🛠️</div>
+        <img class="brand-logo-img" src="/static/img/smc-logo.png" alt="SMC Logo" />
         <div>
           <h1>Admin Studio</h1>
           <div class="brand-sub">
@@ -137,7 +137,10 @@
         🖨️ Hàng chờ in
         <span class="tab-red-badge hidden" id="printQueuePendingBadge">0</span>
       </button>
-      <button class="tab-btn" data-tab="sessions" type="button">🎫 Phiên Chụp &amp; Hot Folder</button>
+      <button class="tab-btn" data-tab="sessions" type="button">
+        🎫 Phiên Chụp &amp; Hot Folder
+        <span class="tab-red-badge hidden" id="waitingPaySessionsBadge" title="Phiên đang chờ xác nhận thanh toán">0</span>
+      </button>
       <button class="tab-btn" data-tab="packages" type="button">💰 Gói Chụp &amp; Gói In (Chỉnh Giá)</button>
       <button class="tab-btn" data-tab="tether" type="button">📷 Máy Ảnh (Tether Mode)</button>
       <button class="tab-btn" data-tab="settings" type="button">⚙️ Cài Đặt Studio &amp; Mã QR</button>
@@ -706,6 +709,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/admin.js?v=20261222b"></script>
+  <script src="/static/js/admin.js?v=20261222c"></script>
 </body>
 </html>
