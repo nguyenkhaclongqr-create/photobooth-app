@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Photobooth Studio — Chọn Ảnh & Khung</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">📸</div>
+      <div>
+        <h1 id="studioTitle">PHOTOBOOTH STUDIO</h1>
+        <div class="brand-sub">
+          <span class="live-dot" id="liveDot"></span>
+          <span id="liveStatus">Đang theo dõi thư mục ảnh (hot_folder) • Tự động cập nhật</span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-primary" id="btnUploadPhotos" type="button">📤 Tải ảnh từ máy lên</button>
+      <input type="file" id="uploadPhotosInput" accept="image/*" multiple style="display:none" />
+      <button class="btn" id="btnRefresh" type="button">🔄 Làm mới</button>
+      <a class="btn btn-ghost" href="/admin">⚙️ Quản Trị</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Sessions Bar -->
+    <section class="section-card">
+      <div class="section-header">
+        <h2 class="step-title">
+          <span class="step-badge">1</span>
+          Chọn lượt chụp mới nhất
+        </h2>
+        <span class="pill" id="sessionCountPill">0 lượt chụp</span>
+      </div>
+      <div class="sessions-strip" id="sessionsStrip">
+        <div class="empty-state" style="width:100%">
+          <strong>Đang tải danh sách lượt chụp...</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Split Workspace -->
+    <div class="workspace-grid">
+      <!-- Left: Photo Picker + Frame Picker + Filter -->
+      <div class="left-stack">
+        <!-- Photo Selection -->
+        <section class="section-card">
+          <div class="section-header">
+            <h2 class="step-title">
+              <span class="step-badge">2</span>
+              <span id="pickPhotosHeading">Chọn 4 tấm ảnh ưng nhất</span>
+            </h2>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <span class="pill" id="selectedCountPill">Đã chọn 0 / 4</span>
+              <button class="btn btn-sm" id="btnAutoPick" type="button">✨ Chọn nhanh</button>
+              <button class="btn btn-sm btn-ghost" id="btnClearPick" type="button">✕ Bỏ chọn</button>
+            </div>
+          </div>
+          <div class="photo-grid" id="photoGrid">
+            <div class="empty-state" style="grid-column: 1 / -1;">
+              <strong>Chưa có ảnh trong lượt chụp này</strong>
+              Hãy chụp ảnh mới hoặc vào Trang Quản Trị để bấm "Chụp giả lập / Tạo ảnh test".
+            </div>
+          </div>
+        </section>
+
+        <!-- Frame Selection -->
+        <section class="section-card">
+          <div class="section-header">
+            <h2 class="step-title">
+              <span class="step-badge">3</span>
+              Chọn mẫu khung yêu thích
+            </h2>
+            <span class="pill" id="frameCountPill">0 mẫu khung</span>
+          </div>
+          <div class="frame-grid" id="frameGrid">
+            <div class="empty-state" style="grid-column: 1 / -1;">
+              <strong>Chưa có mẫu khung nào</strong>
+              Vào Trang Quản Trị để tải lên khung PNG mới.
+            </div>
+          </div>
+        </section>
+
+        <!-- Quick Color Filter -->
+        <section class="section-card">
+          <div class="section-header" style="margin-bottom:10px;">
+            <h2 class="step-title">
+              <span class="step-badge">🎨</span>
+              Tông màu ảnh (tùy chọn)
+            </h2>
+          </div>
+          <div class="filter-row" id="filterRow">
+            <button class="filter-btn active" data-filter="none" type="button">✨ Ảnh gốc</button>
+            <button class="filter-btn" data-filter="bright" type="button">☀️ Sáng mịn</button>
+            <button class="filter-btn" data-filter="bw" type="button">🎞️ Trắng đen</button>
+            <button class="filter-btn" data-filter="vintage" type="button">🌅 Vintage</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right: Live HTML5 Canvas Preview & Export CTA -->
+      <aside class="section-card preview-panel">
+        <div class="section-header" style="margin-bottom:0;">
+          <h2 class="step-title">
+            <span class="step-badge">4</span>
+            Xem trước trực tiếp
+          </h2>
+          <span class="pill">1200×1800 • 300 DPI</span>
+        </div>
+
+        <div class="canvas-stage">
+          <canvas id="previewCanvas" width="600" height="900"></canvas>
+          <div class="preview-hint" id="previewHint">
+            💡 Mẹo: Bấm vào 2 ô ảnh trên khung để đổi vị trí cho nhau
+          </div>
+        </div>
+
+        <button class="btn btn-primary btn-xl" id="btnExport" type="button" disabled>
+          ✨ XUẤT ẢNH &amp; LẤY MÃ QR
+        </button>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Export & QR Modal -->
+  <div class="modal-backdrop hidden" id="exportModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>🎉 Ảnh của bạn đã sẵn sàng!</h2>
+        <button class="modal-close" id="btnCloseModal" type="button" aria-label="Đóng">✕</button>
+      </div>
+      <div class="export-result-grid">
+        <div class="export-photo-box" id="printArea">
+          <img id="exportResultImg" src="" alt="Ảnh Photobooth đã ghép" />
+        </div>
+        <div class="qr-panel">
+          <span class="pill ready">✓ Chất lượng cao 1200×1800px • 300 DPI</span>
+          <h3 style="margin:4px 0 0; font-size:20px;">Quét mã QR để tải ảnh về điện thoại</h3>
+          <p id="qrInstructionText" style="margin:0; font-size:13.5px; color:var(--text-muted);">
+            Mở camera điện thoại và quét mã bên dưới để lưu ảnh chất lượng cao:
+          </p>
+          <div class="qr-box">
+            <img id="exportQrImg" src="" alt="Mã QR tải ảnh" />
+          </div>
+          <div class="qr-url" id="exportQrUrl"></div>
+          <div class="qr-actions">
+            <a class="btn btn-primary" id="btnDirectDownload" href="#" download>⬇️ Tải ảnh về máy tính</a>
+            <button class="btn" id="btnPrintPhoto" type="button">🖨️ In ảnh ngay</button>
+            <button class="btn btn-ghost" id="btnNewTurn" type="button">📸 Chọn tiếp lượt khác</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/js/client.js"></script>
+</body>
+</html>

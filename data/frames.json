@@ -1,0 +1,134 @@
+[
+  {
+    "id": "starter_vintage_film",
+    "name": "Film 35mm 4 Ô Dọc",
+    "filename": "starter_vintage_film.png",
+    "bg_color": "#18181b",
+    "output_width": 1200,
+    "output_height": 1800,
+    "slots": [
+      {
+        "index": 1,
+        "x": 0.116667,
+        "y": 0.044444,
+        "w": 0.766667,
+        "h": 0.197222,
+        "border_radius": 0
+      },
+      {
+        "index": 2,
+        "x": 0.116667,
+        "y": 0.258333,
+        "w": 0.766667,
+        "h": 0.197222,
+        "border_radius": 0
+      },
+      {
+        "index": 3,
+        "x": 0.116667,
+        "y": 0.472222,
+        "w": 0.766667,
+        "h": 0.197222,
+        "border_radius": 0
+      },
+      {
+        "index": 4,
+        "x": 0.116667,
+        "y": 0.686111,
+        "w": 0.766667,
+        "h": 0.197222,
+        "border_radius": 0
+      }
+    ],
+    "created_at": "2026-12-21T12:46:17",
+    "updated_at": "2026-12-21T12:46:17"
+  },
+  {
+    "id": "starter_neon_party",
+    "name": "Neon Party 4 Ô",
+    "filename": "starter_neon_party.png",
+    "bg_color": "#0f172a",
+    "output_width": 1200,
+    "output_height": 1800,
+    "slots": [
+      {
+        "index": 1,
+        "x": 0.058333,
+        "y": 0.05,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      },
+      {
+        "index": 2,
+        "x": 0.520833,
+        "y": 0.05,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      },
+      {
+        "index": 3,
+        "x": 0.058333,
+        "y": 0.452778,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      },
+      {
+        "index": 4,
+        "x": 0.520833,
+        "y": 0.452778,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      }
+    ],
+    "created_at": "2026-12-21T12:46:17",
+    "updated_at": "2026-12-21T12:46:17"
+  },
+  {
+    "id": "starter_classic_white",
+    "name": "Classic White 4 Ô",
+    "filename": "starter_classic_white.png",
+    "bg_color": "#ffffff",
+    "output_width": 1200,
+    "output_height": 1800,
+    "slots": [
+      {
+        "index": 1,
+        "x": 0.058333,
+        "y": 0.05,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      },
+      {
+        "index": 2,
+        "x": 0.520833,
+        "y": 0.05,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      },
+      {
+        "index": 3,
+        "x": 0.058333,
+        "y": 0.452778,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      },
+      {
+        "index": 4,
+        "x": 0.520833,
+        "y": 0.452778,
+        "w": 0.420833,
+        "h": 0.375,
+        "border_radius": 0
+      }
+    ],
+    "created_at": "2026-12-21T12:46:17",
+    "updated_at": "2026-12-21T12:46:17"
+  }
+]

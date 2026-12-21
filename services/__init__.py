@@ -1,0 +1,1 @@
+# Photobooth services package

@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quản Trị Photobooth — Visual Frame Editor</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <link rel="stylesheet" href="/static/css/admin.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">🛠️</div>
+      <div>
+        <h1>TRANG QUẢN TRỊ PHOTOBOOTH</h1>
+        <div class="brand-sub">
+          <span class="live-dot"></span>
+          <span>Trình tạo khung kéo thả trực quan — 100% thao tác bằng chuột, không cần sửa code/JSON</span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-mock" id="btnMockShootTop" type="button">📷 Chụp giả lập / Tạo ảnh test</button>
+      <a class="btn btn-primary" href="/">👀 Mở Trang Khách Hàng (/)</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Tabs -->
+    <div class="admin-tabs">
+      <button class="tab-btn active" data-tab="editor" type="button">🖼️ Trình Tạo &amp; Quản Lý Khung</button>
+      <button class="tab-btn" data-tab="sessions" type="button">📸 Chụp Giả Lập &amp; Thư Mục Ảnh</button>
+      <button class="tab-btn" data-tab="settings" type="button">⚙️ Cài Đặt Studio &amp; Mã QR</button>
+    </div>
+
+    <!-- TAB 1: VISUAL FRAME EDITOR & SAVED FRAMES -->
+    <section class="tab-panel" id="tab-editor">
+      <div class="section-card">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">🎨</span>
+            <span id="editorModeTitle">Tạo mẫu khung ảnh mới</span>
+          </h2>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnNewFrame" type="button">✨ Tạo khung mới</button>
+          </div>
+        </div>
+
+        <div class="admin-layout">
+          <!-- Left: Interactive PNG + Slot Canvas -->
+          <div class="editor-stage-wrap">
+            <div class="editor-toolbar">
+              <label class="toggle-label">
+                <input type="checkbox" id="chkSamplePhotos" checked />
+                Hiện ảnh mẫu dưới khung
+              </label>
+              <label class="toggle-label">
+                <input type="checkbox" id="chkSnapGrid" checked />
+                Hít lưới (10px)
+              </label>
+              <span class="pill" style="font-size:12px;">Khổ chuẩn 1200×1800px</span>
+            </div>
+
+            <div class="editor-stage" id="editorStage">
+              <div class="stage-bg-layer" id="stageBgLayer"></div>
+              <div class="stage-sample-layer" id="stageSampleLayer"></div>
+              <div class="stage-empty-hint" id="stageEmptyHint">
+                <div style="font-size:40px; margin-bottom:8px;">🖼️</div>
+                <strong>Tải lên file khung PNG trong suốt</strong>
+                <span style="font-size:13px; margin-top:4px;">Sau đó bấm "+ Thêm ô ảnh" để kéo thả &amp; co giãn ô bằng chuột</span>
+              </div>
+              <img class="stage-frame-img" id="stageFrameImg" src="" alt="Khung PNG" />
+              <div class="stage-slots-layer" id="stageSlotsLayer"></div>
+            </div>
+
+            <div style="font-size:12.5px; color:var(--text-muted); text-align:center;">
+              💡 Kéo giữa ô để <strong>di chuyển</strong> • Kéo 8 chấm tròn quanh ô để <strong>chỉnh kích thước</strong> • Phím mũi tên để tinh chỉnh từng pixel
+            </div>
+          </div>
+
+          <!-- Right: Controls & Slot Inspector -->
+          <div>
+            <div class="form-group">
+              <label class="form-label" for="frameNameInput">1. Tên mẫu khung</label>
+              <input class="form-input" id="frameNameInput" type="text" placeholder="Ví dụ: Khung Tiệc Sinh Nhật 4 Ô..." />
+            </div>
+
+            <div class="form-group">
+              <label class="form-label">2. Tải lên ảnh khung PNG trong suốt (tỷ lệ chuẩn 2:3 — 1200×1800px)</label>
+              <div class="dropzone" id="pngDropzone">
+                <strong>📁 Bấm để chọn file PNG hoặc kéo thả vào đây</strong>
+                <small id="uploadFileName">Chấp nhận file .PNG nền trong suốt ở các ô ảnh</small>
+                <input type="file" id="pngFileInput" accept="image/png,image/*" style="display:none" />
+              </div>
+            </div>
+
+            <div class="form-group" style="display:flex; align-items:center; gap:14px;">
+              <label class="form-label" for="frameBgColor" style="margin:0;">Màu nền phía sau ảnh:</label>
+              <input id="frameBgColor" type="color" value="#ffffff" style="width:48px; height:36px; border:none; border-radius:8px; cursor:pointer; background:transparent;" />
+              <span id="frameBgColorText" style="font-size:13px; color:var(--text-muted);">#ffffff</span>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label">3. Vẽ &amp; chỉnh ô ảnh trực tiếp trên khung</label>
+              <div class="btn-row">
+                <button class="btn btn-primary" id="btnAddSlot" type="button">➕ Thêm ô ảnh</button>
+                <button class="btn" id="btnDuplicateSlot" type="button">📋 Nhân đôi ô đang chọn</button>
+                <button class="btn" id="btnPreset4Slots" type="button">⚡ Tạo nhanh 4 ô chuẩn</button>
+                <button class="btn btn-danger" id="btnDeleteSlot" type="button">🗑️ Xóa ô chọn</button>
+              </div>
+            </div>
+
+            <!-- Selected Slot Inspector -->
+            <div class="form-group" id="slotInspector" style="background:rgba(15,23,42,0.65); border:1px solid var(--border); border-radius:14px; padding:14px;">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong id="inspectorTitle">Chưa chọn ô ảnh nào</strong>
+                <span style="font-size:12px; color:var(--text-muted);">Đơn vị: pixel (1200×1800)</span>
+              </div>
+              <div class="coord-grid">
+                <div class="coord-box">
+                  <label>Trái (X)</label>
+                  <input type="number" id="inpX" min="0" max="1200" step="1" disabled />
+                </div>
+                <div class="coord-box">
+                  <label>Trên (Y)</label>
+                  <input type="number" id="inpY" min="0" max="1800" step="1" disabled />
+                </div>
+                <div class="coord-box">
+                  <label>Rộng (W)</label>
+                  <input type="number" id="inpW" min="20" max="1200" step="1" disabled />
+                </div>
+                <div class="coord-box">
+                  <label>Cao (H)</label>
+                  <input type="number" id="inpH" min="20" max="1800" step="1" disabled />
+                </div>
+                <div class="coord-box">
+                  <label>Bo góc</label>
+                  <input type="number" id="inpRadius" min="0" max="100" step="2" disabled />
+                </div>
+              </div>
+            </div>
+
+            <!-- Slot List -->
+            <div class="form-group">
+              <label class="form-label">Danh sách các ô ảnh trên khung (<span id="slotTotalCount">0</span> ô)</label>
+              <div class="slot-list" id="slotList"></div>
+            </div>
+
+            <!-- Save CTA -->
+            <button class="btn btn-success btn-xl" id="btnSaveFrame" type="button">
+              💾 LƯU KHUNG ẢNH
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Existing Frames Library -->
+      <div class="section-card" style="margin-top:22px;">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">📚</span>
+            Danh sách mẫu khung đã lưu
+          </h2>
+          <span class="pill" id="savedFramesCount">0 khung</span>
+        </div>
+        <div class="saved-frames-grid" id="savedFramesGrid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MOCK CAMERA & HOT FOLDER SESSIONS -->
+    <section class="tab-panel hidden" id="tab-sessions">
+      <div class="section-card">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">📷</span>
+            Chụp giả lập &amp; Quản lý Hot Folder
+          </h2>
+          <div class="btn-row">
+            <button class="btn btn-mock" id="btnMockShootPanel" type="button">📷 Chụp giả lập / Tạo ảnh test (6 ảnh)</button>
+            <button class="btn" id="btnRefreshSessionsAdmin" type="button">🔄 Quét lại thư mục</button>
+          </div>
+        </div>
+
+        <div class="info-box" style="margin-bottom:18px;">
+          <strong>📂 Đường dẫn thư mục Hot Folder đang được theo dõi tự động (Watchdog):</strong><br />
+          <code id="hotFolderPathText">Đang tải...</code><br />
+          <span style="font-size:12.5px; color:#bae6fd;">
+            Khi cắm máy ảnh thật (digiCamControl, EOS Utility, Lightroom Tether...), chỉ cần cài đặt lưu ảnh vào thư mục này (hoặc tạo thư mục con cho từng lượt chụp). Trang Khách Hàng sẽ tự động hiện ảnh ngay lập tức!
+          </span>
+        </div>
+
+        <div class="session-manage-list" id="adminSessionList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SETTINGS -->
+    <section class="tab-panel hidden" id="tab-settings">
+      <div class="section-card" style="max-width:740px;">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">⚙️</span>
+            Cài đặt Studio &amp; Địa chỉ mã QR
+          </h2>
+        </div>
+
+        <div class="info-box" style="margin-bottom:18px;">
+          <strong>🌐 Địa chỉ tự động phát hiện cho mã QR:</strong>
+          <code id="lanAutoUrl">http://...</code><br />
+          <span style="font-size:12.5px; color:#bae6fd;">
+            Khi chạy online (Render), hệ thống tự nhận diện link HTTPS công khai. Khi chạy máy Windows tại chỗ, hệ thống tự dùng IP mạng LAN để điện thoại cùng Wi-Fi quét QR tải ảnh trực tiếp.
+          </span>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="settingStudioName">Tên Studio hiển thị trên Trang Khách Hàng</label>
+          <input class="form-input" id="settingStudioName" type="text" placeholder="PHOTOBOOTH STUDIO" />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="settingPublicUrl">Địa chỉ URL tùy chỉnh cho mã QR (để trống = tự động dùng IP LAN ở trên)</label>
+          <input class="form-input" id="settingPublicUrl" type="text" placeholder="Ví dụ: https://booth.tenmiencuaban.com hoặc để trống" />
+        </div>
+
+        <button class="btn btn-primary" id="btnSaveSettings" type="button">💾 Lưu cài đặt</button>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/js/admin.js"></script>
+</body>
+</html>

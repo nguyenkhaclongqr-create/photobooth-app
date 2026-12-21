@@ -1,0 +1,811 @@
+(() => {
+  const OUT_W = 1200;
+  const OUT_H = 1800;
+
+  const SAMPLE_COLORS = [
+    "linear-gradient(135deg, #f43f5e, #fb923c)",
+    "linear-gradient(135deg, #3b82f6, #8b5cf6)",
+    "linear-gradient(135deg, #10b981, #06b6d4)",
+    "linear-gradient(135deg, #ec4899, #a855f7)",
+    "linear-gradient(135deg, #f59e0b, #ef4444)",
+    "linear-gradient(135deg, #6366f1, #0ea5e9)",
+  ];
+
+  const state = {
+    editingFrameId: null, // null = creating new frame
+    uploadedFile: null, // File object when uploading new/replacement PNG
+    previewImageUrl: null, // objectURL or server /frames/... url
+    bgColor: "#ffffff",
+    slots: [], // [{x, y, w, h, border_radius}] in normalized 0..1 coords
+    selectedSlotIdx: -1,
+    frames: [],
+    sessions: [],
+    showSamples: true,
+    snapGrid: true,
+  };
+
+  // DOM
+  const editorModeTitle = document.getElementById("editorModeTitle");
+  const editorStage = document.getElementById("editorStage");
+  const stageBgLayer = document.getElementById("stageBgLayer");
+  const stageSampleLayer = document.getElementById("stageSampleLayer");
+  const stageFrameImg = document.getElementById("stageFrameImg");
+  const stageEmptyHint = document.getElementById("stageEmptyHint");
+  const stageSlotsLayer = document.getElementById("stageSlotsLayer");
+
+  const chkSamplePhotos = document.getElementById("chkSamplePhotos");
+  const chkSnapGrid = document.getElementById("chkSnapGrid");
+  const frameNameInput = document.getElementById("frameNameInput");
+  const pngDropzone = document.getElementById("pngDropzone");
+  const pngFileInput = document.getElementById("pngFileInput");
+  const uploadFileName = document.getElementById("uploadFileName");
+  const frameBgColor = document.getElementById("frameBgColor");
+  const frameBgColorText = document.getElementById("frameBgColorText");
+
+  const btnNewFrame = document.getElementById("btnNewFrame");
+  const btnAddSlot = document.getElementById("btnAddSlot");
+  const btnDuplicateSlot = document.getElementById("btnDuplicateSlot");
+  const btnPreset4Slots = document.getElementById("btnPreset4Slots");
+  const btnDeleteSlot = document.getElementById("btnDeleteSlot");
+  const btnSaveFrame = document.getElementById("btnSaveFrame");
+
+  const inspectorTitle = document.getElementById("inspectorTitle");
+  const inpX = document.getElementById("inpX");
+  const inpY = document.getElementById("inpY");
+  const inpW = document.getElementById("inpW");
+  const inpH = document.getElementById("inpH");
+  const inpRadius = document.getElementById("inpRadius");
+  const slotTotalCount = document.getElementById("slotTotalCount");
+  const slotList = document.getElementById("slotList");
+
+  const savedFramesGrid = document.getElementById("savedFramesGrid");
+  const savedFramesCount = document.getElementById("savedFramesCount");
+
+  const btnMockShootTop = document.getElementById("btnMockShootTop");
+  const btnMockShootPanel = document.getElementById("btnMockShootPanel");
+  const btnRefreshSessionsAdmin = document.getElementById("btnRefreshSessionsAdmin");
+  const hotFolderPathText = document.getElementById("hotFolderPathText");
+  const adminSessionList = document.getElementById("adminSessionList");
+
+  const lanAutoUrl = document.getElementById("lanAutoUrl");
+  const settingStudioName = document.getElementById("settingStudioName");
+  const settingPublicUrl = document.getElementById("settingPublicUrl");
+  const btnSaveSettings = document.getElementById("btnSaveSettings");
+
+  const toastEl = document.getElementById("toast");
+  let toastTimer = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2800);
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // ---------- Tabs ----------
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-tab");
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
+      document.getElementById(`tab-${target}`).classList.remove("hidden");
+    });
+  });
+
+  // ---------- Snap & Clamp Helpers ----------
+  function snapPx(val, enabled) {
+    return enabled ? Math.round(val / 10) * 10 : Math.round(val);
+  }
+
+  function clampSlot(s) {
+    s.w = Math.max(40 / OUT_W, Math.min(1, s.w));
+    s.h = Math.max(40 / OUT_H, Math.min(1, s.h));
+    s.x = Math.max(0, Math.min(1 - s.w, s.x));
+    s.y = Math.max(0, Math.min(1 - s.h, s.y));
+    return s;
+  }
+
+  // ---------- Render Editor Stage ----------
+  function renderStage() {
+    stageBgLayer.style.backgroundColor = state.showSamples ? state.bgColor : "transparent";
+
+    if (state.previewImageUrl) {
+      stageFrameImg.src = state.previewImageUrl;
+      stageFrameImg.classList.add("visible");
+      stageEmptyHint.classList.add("hidden");
+    } else {
+      stageFrameImg.src = "";
+      stageFrameImg.classList.remove("visible");
+      stageEmptyHint.classList.remove("hidden");
+    }
+
+    // Sample photos underneath PNG frame
+    if (state.showSamples) {
+      stageSampleLayer.innerHTML = state.slots
+        .map((s, idx) => {
+          const bg = SAMPLE_COLORS[idx % SAMPLE_COLORS.length];
+          const rad = Math.round((s.border_radius || 0) * (editorStage.clientWidth / OUT_W));
+          return `
+            <div class="sample-slot-fill" style="
+              left:${s.x * 100}%;
+              top:${s.y * 100}%;
+              width:${s.w * 100}%;
+              height:${s.h * 100}%;
+              background:${bg};
+              border-radius:${rad}px;
+            ">📸 ${idx + 1}</div>
+          `;
+        })
+        .join("");
+    } else {
+      stageSampleLayer.innerHTML = "";
+    }
+
+    // Interactive slot boxes above PNG
+    stageSlotsLayer.innerHTML = state.slots
+      .map((s, idx) => {
+        const isSel = idx === state.selectedSlotIdx;
+        const pw = Math.round(s.w * OUT_W);
+        const ph = Math.round(s.h * OUT_H);
+        return `
+          <div class="slot-box ${isSel ? "selected" : ""}" data-idx="${idx}" style="
+            left:${s.x * 100}%;
+            top:${s.y * 100}%;
+            width:${s.w * 100}%;
+            height:${s.h * 100}%;
+          ">
+            <span class="slot-tag">Ô ${idx + 1}</span>
+            <span class="slot-dim">${pw}×${ph}</span>
+            <div class="resize-handle" data-dir="nw"></div>
+            <div class="resize-handle" data-dir="n"></div>
+            <div class="resize-handle" data-dir="ne"></div>
+            <div class="resize-handle" data-dir="e"></div>
+            <div class="resize-handle" data-dir="se"></div>
+            <div class="resize-handle" data-dir="s"></div>
+            <div class="resize-handle" data-dir="sw"></div>
+            <div class="resize-handle" data-dir="w"></div>
+          </div>
+        `;
+      })
+      .join("");
+
+    renderInspector();
+    renderSlotList();
+  }
+
+  function renderInspector() {
+    const idx = state.selectedSlotIdx;
+    const valid = idx >= 0 && idx < state.slots.length;
+    [inpX, inpY, inpW, inpH, inpRadius].forEach((el) => (el.disabled = !valid));
+    btnDuplicateSlot.disabled = !valid;
+    btnDeleteSlot.disabled = !valid;
+
+    if (!valid) {
+      inspectorTitle.textContent = "Chưa chọn ô ảnh nào (bấm vào ô trên khung để chỉnh)";
+      inpX.value = inpY.value = inpW.value = inpH.value = inpRadius.value = "";
+      return;
+    }
+
+    const s = state.slots[idx];
+    inspectorTitle.textContent = `Đang chọn: Ô ảnh #${idx + 1}`;
+    inpX.value = Math.round(s.x * OUT_W);
+    inpY.value = Math.round(s.y * OUT_H);
+    inpW.value = Math.round(s.w * OUT_W);
+    inpH.value = Math.round(s.h * OUT_H);
+    inpRadius.value = s.border_radius || 0;
+  }
+
+  function renderSlotList() {
+    slotTotalCount.textContent = String(state.slots.length);
+    if (!state.slots.length) {
+      slotList.innerHTML = `<div style="color:var(--text-muted); font-size:13px; padding:10px 0;">Chưa có ô ảnh nào. Hãy bấm <strong>"➕ Thêm ô ảnh"</strong>!</div>`;
+      return;
+    }
+
+    slotList.innerHTML = state.slots
+      .map((s, idx) => {
+        const sel = idx === state.selectedSlotIdx;
+        const x = Math.round(s.x * OUT_W);
+        const y = Math.round(s.y * OUT_H);
+        const w = Math.round(s.w * OUT_W);
+        const h = Math.round(s.h * OUT_H);
+        return `
+          <div class="slot-list-item ${sel ? "selected" : ""}" data-idx="${idx}">
+            <div>
+              <strong>Ô #${idx + 1}</strong>
+              <span style="font-size:12px; color:var(--text-muted); margin-left:8px;">X:${x}, Y:${y} • ${w}×${h}px</span>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm btn-ghost" data-move="up" data-idx="${idx}" title="Lên trước" ${idx === 0 ? "disabled" : ""}>▲</button>
+              <button class="btn btn-sm btn-ghost" data-move="down" data-idx="${idx}" title="Xuống sau" ${idx === state.slots.length - 1 ? "disabled" : ""}>▼</button>
+              <button class="btn btn-sm btn-danger" data-del="${idx}" title="Xóa ô">✕</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    slotList.querySelectorAll(".slot-list-item").forEach((row) => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        state.selectedSlotIdx = Number(row.getAttribute("data-idx"));
+        renderStage();
+      });
+    });
+
+    slotList.querySelectorAll("button[data-move]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const i = Number(btn.getAttribute("data-idx"));
+        const dir = btn.getAttribute("data-move");
+        const j = dir === "up" ? i - 1 : i + 1;
+        if (j < 0 || j >= state.slots.length) return;
+        const tmp = state.slots[i];
+        state.slots[i] = state.slots[j];
+        state.slots[j] = tmp;
+        state.selectedSlotIdx = j;
+        renderStage();
+      });
+    });
+
+    slotList.querySelectorAll("button[data-del]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const i = Number(btn.getAttribute("data-del"));
+        state.slots.splice(i, 1);
+        if (state.selectedSlotIdx >= state.slots.length) {
+          state.selectedSlotIdx = state.slots.length - 1;
+        }
+        renderStage();
+      });
+    });
+  }
+
+  // ---------- Pointer Drag & 8-Handle Resize ----------
+  let dragState = null;
+
+  stageSlotsLayer.addEventListener("pointerdown", (e) => {
+    const handleEl = e.target.closest(".resize-handle");
+    const boxEl = e.target.closest(".slot-box");
+    if (!boxEl) {
+      state.selectedSlotIdx = -1;
+      renderStage();
+      return;
+    }
+
+    e.preventDefault();
+    const idx = Number(boxEl.getAttribute("data-idx"));
+    state.selectedSlotIdx = idx;
+    const slot = state.slots[idx];
+    const stageRect = editorStage.getBoundingClientRect();
+
+    dragState = {
+      mode: handleEl ? "resize" : "move",
+      dir: handleEl ? handleEl.getAttribute("data-dir") : null,
+      idx,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      stageW: stageRect.width,
+      stageH: stageRect.height,
+      orig: { x: slot.x, y: slot.y, w: slot.w, h: slot.h },
+    };
+
+    stageSlotsLayer.setPointerCapture(e.pointerId);
+    renderStage();
+  });
+
+  stageSlotsLayer.addEventListener("pointermove", (e) => {
+    if (!dragState) return;
+    e.preventDefault();
+    const dx = (e.clientX - dragState.startClientX) / dragState.stageW;
+    const dy = (e.clientY - dragState.startClientY) / dragState.stageH;
+    const o = dragState.orig;
+    const s = state.slots[dragState.idx];
+    const snap = state.snapGrid && !e.altKey;
+    const minW = 50 / OUT_W;
+    const minH = 50 / OUT_H;
+
+    if (dragState.mode === "move") {
+      let nx = o.x + dx;
+      let ny = o.y + dy;
+      nx = snapPx(nx * OUT_W, snap) / OUT_W;
+      ny = snapPx(ny * OUT_H, snap) / OUT_H;
+      s.x = Math.max(0, Math.min(1 - o.w, nx));
+      s.y = Math.max(0, Math.min(1 - o.h, ny));
+    } else {
+      const dir = dragState.dir;
+      let left = o.x;
+      let top = o.y;
+      let right = o.x + o.w;
+      let bottom = o.y + o.h;
+
+      if (dir.includes("e")) {
+        right = snapPx((o.x + o.w + dx) * OUT_W, snap) / OUT_W;
+        right = Math.max(left + minW, Math.min(1, right));
+      }
+      if (dir.includes("s")) {
+        bottom = snapPx((o.y + o.h + dy) * OUT_H, snap) / OUT_H;
+        bottom = Math.max(top + minH, Math.min(1, bottom));
+      }
+      if (dir.includes("w")) {
+        left = snapPx((o.x + dx) * OUT_W, snap) / OUT_W;
+        left = Math.max(0, Math.min(right - minW, left));
+      }
+      if (dir.includes("n")) {
+        top = snapPx((o.y + dy) * OUT_H, snap) / OUT_H;
+        top = Math.max(0, Math.min(bottom - minH, top));
+      }
+
+      s.x = left;
+      s.y = top;
+      s.w = right - left;
+      s.h = bottom - top;
+    }
+
+    renderStage();
+  });
+
+  function endDrag(e) {
+    if (!dragState) return;
+    try {
+      stageSlotsLayer.releasePointerCapture(e.pointerId);
+    } catch (_) {}
+    dragState = null;
+  }
+
+  stageSlotsLayer.addEventListener("pointerup", endDrag);
+  stageSlotsLayer.addEventListener("pointercancel", endDrag);
+
+  // Keyboard Nudge & Delete
+  document.addEventListener("keydown", (e) => {
+    if (document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
+      return;
+    }
+    if (state.selectedSlotIdx < 0 || state.selectedSlotIdx >= state.slots.length) return;
+    const s = state.slots[state.selectedSlotIdx];
+    const step = e.shiftKey ? 10 : 2;
+    let handled = true;
+
+    if (e.key === "ArrowLeft") s.x -= step / OUT_W;
+    else if (e.key === "ArrowRight") s.x += step / OUT_W;
+    else if (e.key === "ArrowUp") s.y -= step / OUT_H;
+    else if (e.key === "ArrowDown") s.y += step / OUT_H;
+    else if (e.key === "Delete" || e.key === "Backspace") {
+      state.slots.splice(state.selectedSlotIdx, 1);
+      state.selectedSlotIdx = Math.min(state.selectedSlotIdx, state.slots.length - 1);
+      renderStage();
+      e.preventDefault();
+      return;
+    } else {
+      handled = false;
+    }
+
+    if (handled) {
+      e.preventDefault();
+      clampSlot(s);
+      renderStage();
+    }
+  });
+
+  // Inspector Numeric Inputs
+  function syncFromInspector() {
+    if (state.selectedSlotIdx < 0) return;
+    const s = state.slots[state.selectedSlotIdx];
+    s.x = (Number(inpX.value) || 0) / OUT_W;
+    s.y = (Number(inpY.value) || 0) / OUT_H;
+    s.w = (Number(inpW.value) || 100) / OUT_W;
+    s.h = (Number(inpH.value) || 100) / OUT_H;
+    s.border_radius = Math.max(0, Math.min(100, Number(inpRadius.value) || 0));
+    clampSlot(s);
+    renderStage();
+  }
+  [inpX, inpY, inpW, inpH, inpRadius].forEach((inp) => inp.addEventListener("change", syncFromInspector));
+
+  // ---------- Editor Toolbar & File Upload ----------
+  chkSamplePhotos.addEventListener("change", () => {
+    state.showSamples = chkSamplePhotos.checked;
+    renderStage();
+  });
+
+  chkSnapGrid.addEventListener("change", () => {
+    state.snapGrid = chkSnapGrid.checked;
+  });
+
+  frameBgColor.addEventListener("input", () => {
+    state.bgColor = frameBgColor.value;
+    frameBgColorText.textContent = state.bgColor;
+    renderStage();
+  });
+
+  function handleSelectedFile(file) {
+    if (!file) return;
+    state.uploadedFile = file;
+    state.previewImageUrl = URL.createObjectURL(file);
+    uploadFileName.textContent = `Đã chọn: ${file.name}`;
+    if (!frameNameInput.value.trim()) {
+      frameNameInput.value = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ");
+    }
+    renderStage();
+  }
+
+  pngDropzone.addEventListener("click", () => pngFileInput.click());
+  pngFileInput.addEventListener("change", () => {
+    if (pngFileInput.files && pngFileInput.files[0]) {
+      handleSelectedFile(pngFileInput.files[0]);
+    }
+  });
+  pngDropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    pngDropzone.classList.add("dragover");
+  });
+  pngDropzone.addEventListener("dragleave", () => pngDropzone.classList.remove("dragover"));
+  pngDropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    pngDropzone.classList.remove("dragover");
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      handleSelectedFile(e.dataTransfer.files[0]);
+    }
+  });
+
+  // ---------- Slot Actions ----------
+  btnAddSlot.addEventListener("click", () => {
+    const offset = (state.slots.length % 5) * 0.04;
+    const newSlot = clampSlot({
+      x: 0.08 + offset,
+      y: 0.06 + offset,
+      w: 0.42,
+      h: 0.37,
+      border_radius: 0,
+    });
+    state.slots.push(newSlot);
+    state.selectedSlotIdx = state.slots.length - 1;
+    renderStage();
+  });
+
+  btnDuplicateSlot.addEventListener("click", () => {
+    if (state.selectedSlotIdx < 0) return;
+    const src = state.slots[state.selectedSlotIdx];
+    const copy = clampSlot({
+      x: Math.min(1 - src.w, src.x + 0.04),
+      y: Math.min(1 - src.h, src.y + 0.04),
+      w: src.w,
+      h: src.h,
+      border_radius: src.border_radius || 0,
+    });
+    state.slots.push(copy);
+    state.selectedSlotIdx = state.slots.length - 1;
+    renderStage();
+  });
+
+  btnPreset4Slots.addEventListener("click", () => {
+    state.slots = [
+      { x: 70 / OUT_W, y: 90 / OUT_H, w: 505 / OUT_W, h: 675 / OUT_H, border_radius: 0 },
+      { x: 625 / OUT_W, y: 90 / OUT_H, w: 505 / OUT_W, h: 675 / OUT_H, border_radius: 0 },
+      { x: 70 / OUT_W, y: 815 / OUT_H, w: 505 / OUT_W, h: 675 / OUT_H, border_radius: 0 },
+      { x: 625 / OUT_W, y: 815 / OUT_H, w: 505 / OUT_W, h: 675 / OUT_H, border_radius: 0 },
+    ];
+    state.selectedSlotIdx = 0;
+    renderStage();
+    showToast("⚡ Đã tạo nhanh 4 ô chuẩn 2×2 — bạn có thể kéo chỉnh thêm bằng chuột!");
+  });
+
+  btnDeleteSlot.addEventListener("click", () => {
+    if (state.selectedSlotIdx < 0) return;
+    state.slots.splice(state.selectedSlotIdx, 1);
+    state.selectedSlotIdx = Math.min(state.selectedSlotIdx, state.slots.length - 1);
+    renderStage();
+  });
+
+  function resetEditorToNew() {
+    state.editingFrameId = null;
+    state.uploadedFile = null;
+    state.previewImageUrl = null;
+    state.bgColor = "#ffffff";
+    state.slots = [];
+    state.selectedSlotIdx = -1;
+
+    editorModeTitle.textContent = "Tạo mẫu khung ảnh mới";
+    btnSaveFrame.textContent = "💾 LƯU KHUNG ẢNH MỚI";
+    frameNameInput.value = "";
+    frameBgColor.value = "#ffffff";
+    frameBgColorText.textContent = "#ffffff";
+    uploadFileName.textContent = "Chấp nhận file .PNG nền trong suốt ở các ô ảnh";
+    pngFileInput.value = "";
+    renderStage();
+    renderSavedFrames();
+  }
+
+  btnNewFrame.addEventListener("click", resetEditorToNew);
+
+  function loadFrameIntoEditor(fr) {
+    state.editingFrameId = fr.id;
+    state.uploadedFile = null;
+    state.previewImageUrl = fr.image_url;
+    state.bgColor = fr.bg_color || "#ffffff";
+    state.slots = (fr.slots || []).map((s) => ({
+      x: Number(s.x),
+      y: Number(s.y),
+      w: Number(s.w),
+      h: Number(s.h),
+      border_radius: Number(s.border_radius || 0),
+    }));
+    state.selectedSlotIdx = state.slots.length ? 0 : -1;
+
+    editorModeTitle.textContent = `Đang chỉnh sửa khung: ${fr.name}`;
+    btnSaveFrame.textContent = "💾 CẬP NHẬT KHUNG ẢNH";
+    frameNameInput.value = fr.name;
+    frameBgColor.value = state.bgColor;
+    frameBgColorText.textContent = state.bgColor;
+    uploadFileName.textContent = `Đang dùng file hiện tại (${fr.filename}) — bấm nếu muốn đổi PNG khác`;
+    pngFileInput.value = "";
+    renderStage();
+    renderSavedFrames();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // ---------- Save Frame to Backend ----------
+  btnSaveFrame.addEventListener("click", async () => {
+    const name = frameNameInput.value.trim();
+    if (!name) {
+      showToast("⚠️ Vui lòng nhập tên mẫu khung!");
+      frameNameInput.focus();
+      return;
+    }
+    if (!state.editingFrameId && !state.uploadedFile) {
+      showToast("⚠️ Vui lòng tải lên file khung PNG trong suốt!");
+      return;
+    }
+    if (!state.slots.length) {
+      showToast("⚠️ Vui lòng bấm '+ Thêm ô ảnh' để đặt ít nhất 1 ô ảnh trên khung!");
+      return;
+    }
+
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("bg_color", state.bgColor);
+    fd.append("slots", JSON.stringify(state.slots));
+    if (state.uploadedFile) {
+      fd.append("file", state.uploadedFile);
+    }
+
+    const isEdit = Boolean(state.editingFrameId);
+    const url = isEdit ? `/api/frames/${encodeURIComponent(state.editingFrameId)}` : "/api/frames";
+    const method = isEdit ? "PUT" : "POST";
+
+    btnSaveFrame.disabled = true;
+    btnSaveFrame.textContent = "⏳ Đang lưu khung...";
+
+    try {
+      const res = await fetch(url, { method, body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể lưu khung");
+
+      showToast(isEdit ? "✅ Đã cập nhật mẫu khung thành công!" : "✅ Đã lưu mẫu khung mới thành công!");
+      await fetchFrames();
+      if (data.frame) {
+        loadFrameIntoEditor(data.frame);
+      }
+    } catch (err) {
+      showToast("❌ Lỗi: " + err.message);
+    } finally {
+      btnSaveFrame.disabled = false;
+      btnSaveFrame.textContent = state.editingFrameId ? "💾 CẬP NHẬT KHUNG ẢNH" : "💾 LƯU KHUNG ẢNH MỚI";
+    }
+  });
+
+  // ---------- Saved Frames List ----------
+  async function fetchFrames() {
+    try {
+      const res = await fetch("/api/frames");
+      const data = await res.json();
+      state.frames = data.frames || [];
+      renderSavedFrames();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderSavedFrames() {
+    savedFramesCount.textContent = `${state.frames.length} khung`;
+    if (!state.frames.length) {
+      savedFramesGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1"><strong>Chưa có khung nào được lưu</strong></div>`;
+      return;
+    }
+
+    savedFramesGrid.innerHTML = state.frames
+      .map((fr) => {
+        const isEditing = fr.id === state.editingFrameId;
+        return `
+          <div class="saved-frame-card ${isEditing ? "editing" : ""}">
+            <div class="frame-thumb-wrap">
+              <img src="${fr.image_url}" alt="${escapeHtml(fr.name)}" loading="lazy" />
+            </div>
+            <div class="frame-card-title">${escapeHtml(fr.name)}</div>
+            <div class="frame-card-sub">${fr.slots.length} ô ảnh • 1200×1800px</div>
+            <div class="saved-frame-actions">
+              <button class="btn btn-sm" data-edit="${escapeHtml(fr.id)}" type="button">✏️ Sửa</button>
+              <button class="btn btn-sm btn-danger" data-delete="${escapeHtml(fr.id)}" type="button">🗑️ Xóa</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    savedFramesGrid.querySelectorAll("button[data-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-edit");
+        const fr = state.frames.find((x) => x.id === id);
+        if (fr) loadFrameIntoEditor(fr);
+      });
+    });
+
+    savedFramesGrid.querySelectorAll("button[data-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-delete");
+        const fr = state.frames.find((x) => x.id === id);
+        if (!fr) return;
+        if (!confirm(`Bạn có chắc muốn xóa mẫu khung "${fr.name}"?`)) return;
+        try {
+          const res = await fetch(`/api/frames/${encodeURIComponent(id)}`, { method: "DELETE" });
+          if (!res.ok) throw new Error("Xóa thất bại");
+          if (state.editingFrameId === id) resetEditorToNew();
+          showToast("🗑️ Đã xóa mẫu khung!");
+          await fetchFrames();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        }
+      });
+    });
+  }
+
+  // ---------- Mock Camera & Sessions Management ----------
+  async function triggerMockShoot() {
+    btnMockShootTop.disabled = true;
+    btnMockShootPanel.disabled = true;
+    try {
+      const res = await fetch("/api/mock-shoot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ photo_count: 6 }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo ảnh test");
+      showToast(`📸 Đã tạo lượt chụp test "${data.session_id}" (${data.photo_count} ảnh)!`);
+      await fetchSessions();
+    } catch (err) {
+      showToast("❌ " + err.message);
+    } finally {
+      btnMockShootTop.disabled = false;
+      btnMockShootPanel.disabled = false;
+    }
+  }
+
+  btnMockShootTop.addEventListener("click", triggerMockShoot);
+  btnMockShootPanel.addEventListener("click", triggerMockShoot);
+  btnRefreshSessionsAdmin.addEventListener("click", async () => {
+    await fetchSessions();
+    showToast("🔄 Đã quét lại hot_folder!");
+  });
+
+  async function fetchSessions() {
+    try {
+      const res = await fetch("/api/sessions");
+      const data = await res.json();
+      state.sessions = data.sessions || [];
+      if (data.hot_folder) {
+        hotFolderPathText.textContent = data.hot_folder;
+      }
+      renderAdminSessions();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderAdminSessions() {
+    if (!state.sessions.length) {
+      adminSessionList.innerHTML = `
+        <div class="empty-state">
+          <strong>Chưa có lượt chụp nào trong hot_folder</strong>
+          Bấm nút <strong>"📷 Chụp giả lập / Tạo ảnh test"</strong> ở trên để tạo ngay 1 bộ ảnh mẫu!
+        </div>`;
+      return;
+    }
+
+    adminSessionList.innerHTML = state.sessions
+      .map((s) => {
+        const firstThumb = s.photos[0] ? s.photos[0].thumb_url : "";
+        return `
+          <div class="session-manage-row">
+            <div class="session-manage-left">
+              ${firstThumb ? `<img class="session-mini-thumb" src="${firstThumb}" alt="" />` : ""}
+              <div>
+                <div style="font-weight:800; font-size:15px;">${escapeHtml(s.name)}</div>
+                <div style="font-size:12.5px; color:var(--text-muted); margin-top:3px;">
+                  🖼️ ${s.photo_count} ảnh • 🕒 ${escapeHtml(s.updated_label)}
+                </div>
+              </div>
+            </div>
+            <button class="btn btn-sm btn-danger" data-del-session="${escapeHtml(s.id)}" type="button">🗑️ Xóa phiên</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    adminSessionList.querySelectorAll("button[data-del-session]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sid = btn.getAttribute("data-del-session");
+        if (!confirm(`Xóa lượt chụp "${sid}" khỏi hot_folder?`)) return;
+        try {
+          const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+          if (!res.ok) throw new Error("Không thể xóa phiên");
+          showToast("🗑️ Đã xóa lượt chụp!");
+          await fetchSessions();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        }
+      });
+    });
+  }
+
+  // ---------- Settings ----------
+  async function fetchInfoAndSettings() {
+    try {
+      const res = await fetch("/api/info");
+      const data = await res.json();
+      lanAutoUrl.textContent = data.auto_base_url || "http://localhost:8000";
+      hotFolderPathText.textContent = data.hot_folder || "";
+      if (data.settings) {
+        settingStudioName.value = data.settings.studio_name || "PHOTOBOOTH STUDIO";
+        settingPublicUrl.value = data.settings.public_base_url || "";
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  btnSaveSettings.addEventListener("click", async () => {
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          studio_name: settingStudioName.value.trim() || "PHOTOBOOTH STUDIO",
+          public_base_url: settingPublicUrl.value.trim(),
+        }),
+      });
+      if (!res.ok) throw new Error("Không thể lưu cài đặt");
+      showToast("✅ Đã lưu cài đặt Studio & QR!");
+      await fetchInfoAndSettings();
+    } catch (err) {
+      showToast("❌ " + err.message);
+    }
+  });
+
+  // ---------- SSE Live Updates ----------
+  function connectSSE() {
+    const es = new EventSource("/api/events");
+    es.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "sessions_updated") fetchSessions();
+        if (msg.type === "frames_updated") fetchFrames();
+      } catch (_) {}
+    };
+  }
+
+  // Boot
+  (async function init() {
+    await Promise.all([fetchInfoAndSettings(), fetchFrames(), fetchSessions()]);
+    renderStage();
+    connectSSE();
+  })();
+})();
