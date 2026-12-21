@@ -408,7 +408,7 @@ async def auth_logout_get(request: Request):
 
 # ---------- Pages ----------
 
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def page_customer():
     return FileResponse(STATIC_DIR / "index.html")
 
@@ -418,7 +418,7 @@ async def page_admin():
     return FileResponse(STATIC_DIR / "admin.html")
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     return {"status": "ok"}
 
