@@ -76,6 +76,7 @@ class Frame(Base):
     height = Column(Integer, default=1800, nullable=False)
     slots_json = Column(Text, nullable=False)
     is_default = Column(Boolean, default=False, nullable=False)
+    category = Column(String(32), default="daily", index=True, nullable=False)
     price = Column(Integer, default=0, nullable=False)
     slot_count = Column(Integer, default=4, nullable=False)
     is_premium = Column(Boolean, default=False, nullable=False)
@@ -195,6 +196,7 @@ def init_db() -> None:
         ("frames", "slot_count", "ALTER TABLE frames ADD COLUMN slot_count INTEGER NOT NULL DEFAULT 4"),
         ("frames", "is_premium", "ALTER TABLE frames ADD COLUMN is_premium BOOLEAN NOT NULL DEFAULT FALSE"),
         ("frames", "includes_video", "ALTER TABLE frames ADD COLUMN includes_video BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("frames", "category", "ALTER TABLE frames ADD COLUMN category VARCHAR(32) NOT NULL DEFAULT 'daily'"),
         ("tether_sessions", "frame_id", "ALTER TABLE tether_sessions ADD COLUMN frame_id VARCHAR(64)"),
         ("tether_sessions", "video_url", "ALTER TABLE tether_sessions ADD COLUMN video_url VARCHAR(1000)"),
         ("tether_sessions", "video_public_id", "ALTER TABLE tether_sessions ADD COLUMN video_public_id VARCHAR(255)"),
@@ -504,6 +506,20 @@ def _normalize_slots(slots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return normalized
 
 
+FRAME_CATEGORIES: List[Dict[str, str]] = [
+    {"id": "daily", "label": "Ngày thường"},
+    {"id": "christmas", "label": "Giáng sinh"},
+    {"id": "tet", "label": "Tết"},
+    {"id": "mid_autumn", "label": "Trung thu"},
+]
+VALID_FRAME_CATEGORY_IDS = {c["id"] for c in FRAME_CATEGORIES}
+
+
+def normalize_frame_category(category: Optional[str]) -> str:
+    c = (category or "daily").strip().lower()
+    return c if c in VALID_FRAME_CATEGORY_IDS else "daily"
+
+
 def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
     try:
         slots = json.loads(fr.slots_json) if fr.slots_json else []
@@ -521,9 +537,11 @@ def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
 
     price_val = max(0, int(fr.price or 0))
     slot_cnt = int(fr.slot_count or len(slots) or 4)
+    cat_val = normalize_frame_category(getattr(fr, "category", "daily"))
     return {
         "id": fr.id,
         "name": fr.name,
+        "category": cat_val,
         "image_url": display_url,
         "raw_image_url": raw_url,
         "cloudinary_public_id": fr.cloudinary_public_id or "",
@@ -545,12 +563,15 @@ def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
     }
 
 
-def list_db_frames() -> List[Dict[str, Any]]:
-    """Return all frames stored in DB (custom frames first by newest, then default starter frames)."""
+def list_db_frames(category: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return all frames stored in DB (custom frames first by newest, then default starter/seeded frames)."""
+    cat_filter = (category or "").strip().lower()
     with SessionLocal() as db:
+        q = db.query(Frame)
+        if cat_filter and cat_filter != "all" and cat_filter in VALID_FRAME_CATEGORY_IDS:
+            q = q.filter(Frame.category == cat_filter)
         rows = (
-            db.query(Frame)
-            .order_by(Frame.is_default.asc(), Frame.created_at.desc())
+            q.order_by(Frame.is_default.asc(), Frame.created_at.desc(), Frame.name.asc())
             .all()
         )
         valid = []
@@ -582,29 +603,42 @@ def upsert_default_frame(
     price: int = 0,
     is_premium: bool = False,
     includes_video: bool = False,
+    category: str = "daily",
+    image_url: Optional[str] = None,
+    cloudinary_public_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Ensure a built-in default starter frame exists in the database without clobbering edits."""
+    """Ensure a built-in/seeded frame exists in the database idempotently without clobbering edits."""
     norm_slots = _normalize_slots(slots)
+    cat_norm = normalize_frame_category(category)
+    final_url = image_url or f"/frames/{filename}"
     with SessionLocal() as db:
         existing = db.query(Frame).filter(Frame.id == frame_id).first()
         price_int = max(0, int(price or 0))
         if existing:
-            # One-time backfill for pre-existing unedited default starter frames after adding pricing columns
             unedited = (
                 existing.created_at is not None
                 and existing.updated_at is not None
                 and abs((existing.updated_at - existing.created_at).total_seconds()) < 2.0
             )
-            if (
-                existing.is_default
-                and int(existing.price or 0) == 0
-                and price_int > 0
-                and unedited
-            ):
-                existing.price = price_int
-                existing.is_premium = bool(is_premium or price_int > 0)
-                existing.includes_video = bool(includes_video)
-                existing.slot_count = len(norm_slots) or 4
+            changed = False
+            if existing.is_default and unedited:
+                if int(existing.price or 0) == 0 and price_int > 0:
+                    existing.price = price_int
+                    existing.is_premium = bool(is_premium or price_int > 0)
+                    existing.includes_video = bool(includes_video)
+                    changed = True
+                if existing.category != cat_norm:
+                    existing.category = cat_norm
+                    changed = True
+                if not existing.slots_json or len(json.loads(existing.slots_json or "[]")) != len(norm_slots):
+                    existing.slots_json = json.dumps(norm_slots, ensure_ascii=False)
+                    existing.slot_count = len(norm_slots) or 4
+                    changed = True
+                if image_url and existing.image_url != final_url:
+                    existing.image_url = final_url
+                    existing.cloudinary_public_id = cloudinary_public_id
+                    changed = True
+            if changed:
                 db.commit()
                 db.refresh(existing)
             return _frame_to_dict(existing)
@@ -612,8 +646,9 @@ def upsert_default_frame(
         fr = Frame(
             id=frame_id,
             name=name,
-            image_url=f"/frames/{filename}",
-            cloudinary_public_id=None,
+            category=cat_norm,
+            image_url=final_url,
+            cloudinary_public_id=cloudinary_public_id,
             filename=filename,
             bg_color=bg_color,
             width=width,
@@ -645,15 +680,18 @@ def create_db_frame(
     price: int = 0,
     is_premium: Optional[bool] = None,
     includes_video: bool = False,
+    category: str = "daily",
 ) -> Dict[str, Any]:
     norm_slots = _normalize_slots(slots)
     price_int = max(0, int(price or 0))
     prem = bool(is_premium) if is_premium is not None else (price_int > 0)
+    cat_norm = normalize_frame_category(category)
     with SessionLocal() as db:
         fid = frame_id or f"frame_{uuid.uuid4().hex[:10]}"
         fr = Frame(
             id=fid,
             name=(name or "").strip() or "Khung chưa đặt tên",
+            category=cat_norm,
             image_url=image_url,
             cloudinary_public_id=cloudinary_public_id,
             filename=filename,
@@ -686,6 +724,7 @@ def update_db_frame(
     price: Optional[int] = None,
     is_premium: Optional[bool] = None,
     includes_video: Optional[bool] = None,
+    category: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         fr = db.query(Frame).filter(Frame.id == frame_id).first()
@@ -693,6 +732,8 @@ def update_db_frame(
             return None
         if name is not None:
             fr.name = name.strip() or fr.name
+        if category is not None:
+            fr.category = normalize_frame_category(category)
         if slots is not None:
             norm_slots = _normalize_slots(slots)
             fr.slots_json = json.dumps(norm_slots, ensure_ascii=False)

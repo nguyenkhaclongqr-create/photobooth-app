@@ -11,6 +11,13 @@
     "linear-gradient(135deg, #6366f1, #0ea5e9)",
   ];
 
+  const CATEGORY_LABELS = {
+    daily: "Ngày thường",
+    christmas: "Giáng sinh",
+    tet: "Tết",
+    mid_autumn: "Trung thu",
+  };
+
   const state = {
     editingFrameId: null, // null = creating new frame
     uploadedFile: null, // File object when uploading new/replacement PNG
@@ -19,6 +26,7 @@
     slots: [], // [{x, y, w, h, border_radius}] in normalized 0..1 coords
     selectedSlotIdx: -1,
     frames: [],
+    adminCategoryFilter: "all",
     packages: [],
     pricingEnabled: true,
     sessions: [],
@@ -50,6 +58,8 @@
   const chkSamplePhotos = document.getElementById("chkSamplePhotos");
   const chkSnapGrid = document.getElementById("chkSnapGrid");
   const frameNameInput = document.getElementById("frameNameInput");
+  const frameCategorySelect = document.getElementById("frameCategorySelect");
+  const adminFrameCategoryTabs = document.getElementById("adminFrameCategoryTabs");
   const pngDropzone = document.getElementById("pngDropzone");
   const pngFileInput = document.getElementById("pngFileInput");
   const uploadFileName = document.getElementById("uploadFileName");
@@ -671,6 +681,7 @@
     editorModeTitle.textContent = "Tạo mẫu khung ảnh mới";
     btnSaveFrame.textContent = "💾 LƯU KHUNG ẢNH MỚI";
     frameNameInput.value = "";
+    frameCategorySelect.value = "daily";
     frameBgColor.value = "#ffffff";
     frameBgColorText.textContent = "#ffffff";
     framePriceInput.value = "0";
@@ -704,6 +715,7 @@
     editorModeTitle.textContent = `Đang chỉnh sửa khung: ${fr.name}`;
     btnSaveFrame.textContent = "💾 CẬP NHẬT KHUNG ẢNH";
     frameNameInput.value = fr.name;
+    frameCategorySelect.value = fr.category || "daily";
     frameBgColor.value = state.bgColor;
     frameBgColorText.textContent = state.bgColor;
     framePriceInput.value = String(fr.price || 0);
@@ -736,6 +748,7 @@
     const priceNum = Math.max(0, Number(framePriceInput.value) || 0);
     const fd = new FormData();
     fd.append("name", name);
+    fd.append("category", frameCategorySelect.value || "daily");
     fd.append("bg_color", state.bgColor);
     fd.append("slots", JSON.stringify(state.slots));
     fd.append("price", String(priceNum));
@@ -792,23 +805,54 @@
     return "";
   }
 
+  adminFrameCategoryTabs.querySelectorAll(".cat-pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.adminCategoryFilter = btn.getAttribute("data-cat") || "all";
+      adminFrameCategoryTabs.querySelectorAll(".cat-pill-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderSavedFrames();
+    });
+  });
+
   function renderSavedFrames() {
-    savedFramesCount.textContent = `${state.frames.length} khung`;
+    const counts = { all: state.frames.length, daily: 0, christmas: 0, tet: 0, mid_autumn: 0 };
+    state.frames.forEach((f) => {
+      const c = f.category || "daily";
+      if (counts[c] !== undefined) counts[c] += 1;
+    });
+    adminFrameCategoryTabs.querySelectorAll(".cat-pill-btn").forEach((btn) => {
+      const cat = btn.getAttribute("data-cat") || "all";
+      const label = cat === "all" ? "Tất cả" : (CATEGORY_LABELS[cat] || cat);
+      btn.textContent = `${label} (${counts[cat] || 0})`;
+    });
+
+    const filtered =
+      state.adminCategoryFilter === "all"
+        ? state.frames
+        : state.frames.filter((f) => (f.category || "daily") === state.adminCategoryFilter);
+
+    savedFramesCount.textContent =
+      state.adminCategoryFilter === "all"
+        ? `${state.frames.length} khung`
+        : `${filtered.length} / ${state.frames.length} khung`;
+
     savedFramesGrid.replaceChildren();
-    if (!state.frames.length) {
+    if (!filtered.length) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.style.gridColumn = "1 / -1";
       const strong = document.createElement("strong");
-      strong.textContent = "Chưa có khung nào được lưu";
+      strong.textContent = "Chưa có khung nào trong nhóm này";
       empty.appendChild(strong);
       savedFramesGrid.appendChild(empty);
       return;
     }
 
-    state.frames.forEach((fr) => {
+    filtered.forEach((fr) => {
       const isEditing = fr.id === state.editingFrameId;
-      const badge = fr.storage === "cloudinary" ? "☁️ Cloud" : (fr.is_default ? "⭐ Mặc định" : "💾 Local");
+      const badge = fr.storage === "cloudinary" ? "☁️ Cloud" : (fr.is_default ? "⭐ Mẫu" : "💾 Local");
+      const catId = fr.category || "daily";
+      const catLabel = CATEGORY_LABELS[catId] || "Ngày thường";
 
       const card = document.createElement("div");
       card.className = "saved-frame-card" + (isEditing ? " editing" : "");
@@ -821,6 +865,10 @@
       img.loading = "lazy";
       wrap.appendChild(img);
 
+      const catBadge = document.createElement("span");
+      catBadge.className = `frame-cat-badge cat-${catId}`;
+      catBadge.textContent = catLabel;
+
       const title = document.createElement("div");
       title.className = "frame-card-title";
       title.textContent = fr.name || "";
@@ -830,6 +878,37 @@
       const priceLabel = (fr.price || 0) > 0 ? `${Number(fr.price).toLocaleString("vi-VN")}đ` : "0đ (Free)";
       const vidLabel = fr.includes_video ? " • +MP4" : "";
       sub.textContent = `${(fr.slots || []).length} ô • ${priceLabel}${vidLabel} • ${badge}`;
+
+      const catSel = document.createElement("select");
+      catSel.className = "frame-cat-quick-select";
+      catSel.title = "Đổi nhanh chủ đề khung";
+      Object.entries(CATEGORY_LABELS).forEach(([cid, clabel]) => {
+        const opt = document.createElement("option");
+        opt.value = cid;
+        opt.textContent = `Chủ đề: ${clabel}`;
+        if (cid === catId) opt.selected = true;
+        catSel.appendChild(opt);
+      });
+      catSel.addEventListener("change", async () => {
+        const newCat = catSel.value;
+        catSel.disabled = true;
+        try {
+          const res = await fetch(`/api/frames/${encodeURIComponent(fr.id)}/category`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ category: newCat }),
+          });
+          if (handleAdminAuthError(res.status)) return;
+          if (!res.ok) throw new Error("Không thể đổi chủ đề");
+          showToast(`🏷️ Đã chuyển "${fr.name}" sang nhóm ${CATEGORY_LABELS[newCat] || newCat}!`);
+          await fetchFrames();
+        } catch (err) {
+          showToast("❌ " + err.message);
+          catSel.value = catId;
+        } finally {
+          catSel.disabled = false;
+        }
+      });
 
       const actions = document.createElement("div");
       actions.className = "saved-frame-actions";
@@ -859,7 +938,7 @@
       });
 
       actions.append(editBtn, delBtn);
-      card.append(wrap, title, sub, actions);
+      card.append(wrap, catBadge, title, sub, catSel, actions);
       savedFramesGrid.appendChild(card);
     });
   }

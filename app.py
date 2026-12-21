@@ -40,6 +40,7 @@ from services.compositor import (
     generate_qr_data_uri,
 )
 from services.database import (
+    FRAME_CATEGORIES,
     IS_SQLITE,
     authenticate_admin_user,
     authenticate_local_user,
@@ -92,6 +93,7 @@ from services.database import (
     upsert_google_user,
 )
 from services.mock_camera import ensure_default_frames, generate_mock_session
+from scripts.generate_test_frames import generate_and_seed_test_frames
 from services.payments import (
     build_vietqr_payment_info,
     verify_and_parse_payment_webhook,
@@ -217,6 +219,7 @@ async def lifespan(app: FastAPI):
     seed_admin_from_env()
     seed_default_packages()
     ensure_default_frames()
+    generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)
     if not scan_sessions():
         generate_mock_session(photo_count=6)
     try:
@@ -1572,10 +1575,10 @@ async def api_preview_process_frame(
 
 
 @app.get("/api/frames")
-async def api_list_frames():
+async def api_list_frames(category: Optional[str] = None):
     pricing_on = get_pricing_enabled()
     frames = []
-    for f in list_db_frames():
+    for f in list_db_frames(category=category):
         item = dict(f)
         orig_price = max(0, int(item.get("price") or 0))
         item["price"] = orig_price
@@ -1583,6 +1586,7 @@ async def api_list_frames():
         frames.append(item)
     return {
         "frames": frames,
+        "categories": FRAME_CATEGORIES,
         "pricing_enabled": pricing_on,
         "free_watermark_enabled": get_free_watermark_enabled(),
     }
@@ -1593,6 +1597,7 @@ async def api_create_frame(
     name: str = Form(...),
     slots: Optional[str] = Form(None),
     bg_color: str = Form("#ffffff"),
+    category: str = Form("daily"),
     price: int = Form(0),
     is_premium: Optional[bool] = Form(None),
     includes_video: bool = Form(False),
@@ -1614,6 +1619,7 @@ async def api_create_frame(
         price=max(0, int(price)),
         is_premium=is_premium,
         includes_video=bool(includes_video),
+        category=category,
     )
     _broadcast_event("frames_updated")
     return {
@@ -1634,6 +1640,7 @@ async def _handle_update_frame(
     is_premium: Optional[bool] = None,
     includes_video: Optional[bool] = None,
     remove_green: bool = True,
+    category: Optional[str] = None,
 ):
     existing = get_db_frame(frame_id)
     if not existing:
@@ -1670,6 +1677,7 @@ async def _handle_update_frame(
         price=price,
         is_premium=is_premium,
         includes_video=includes_video,
+        category=category,
     )
     _broadcast_event("frames_updated")
     return {
@@ -1680,12 +1688,31 @@ async def _handle_update_frame(
     }
 
 
+class UpdateFrameCategoryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category: str
+
+
+@app.patch("/api/frames/{frame_id}/category")
+async def api_quick_update_frame_category(
+    frame_id: str,
+    payload: UpdateFrameCategoryPayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    updated = update_db_frame(frame_id=frame_id, category=payload.category)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
+    _broadcast_event("frames_updated")
+    return {"ok": True, "frame": updated}
+
+
 @app.put("/api/frames/{frame_id}")
 async def api_update_frame_put(
     frame_id: str,
     name: str = Form(...),
     slots: Optional[str] = Form(None),
     bg_color: str = Form("#ffffff"),
+    category: Optional[str] = Form(None),
     price: Optional[int] = Form(None),
     is_premium: Optional[bool] = Form(None),
     includes_video: Optional[bool] = Form(None),
@@ -1694,7 +1721,7 @@ async def api_update_frame_put(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     return await _handle_update_frame(
-        frame_id, name, slots, bg_color, file, price, is_premium, includes_video, remove_green=remove_green
+        frame_id, name, slots, bg_color, file, price, is_premium, includes_video, remove_green=remove_green, category=category
     )
 
 
@@ -1704,6 +1731,7 @@ async def api_update_frame_patch(
     name: str = Form(...),
     slots: Optional[str] = Form(None),
     bg_color: str = Form("#ffffff"),
+    category: Optional[str] = Form(None),
     price: Optional[int] = Form(None),
     is_premium: Optional[bool] = Form(None),
     includes_video: Optional[bool] = Form(None),
@@ -1712,7 +1740,7 @@ async def api_update_frame_patch(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     return await _handle_update_frame(
-        frame_id, name, slots, bg_color, file, price, is_premium, includes_video, remove_green=remove_green
+        frame_id, name, slots, bg_color, file, price, is_premium, includes_video, remove_green=remove_green, category=category
     )
 
 

@@ -1098,11 +1098,47 @@ code {
   box-shadow: var(--shadow-md);
 }
 
+/* ---------- Frame Category Filter Pills (9999px) ---------- */
+.frame-cat-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.frame-cat-tab {
+  min-height: 40px;
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s var(--ease);
+}
+
+.frame-cat-tab:hover {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.frame-cat-tab.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-contrast);
+}
+
 /* ---------- Frame Grid (Desktop Grid / Mobile Horizontal Swipe) ---------- */
 .frame-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: 12px;
+  max-height: 520px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .frame-card {
@@ -1679,12 +1715,25 @@ code {
     align-items: flex-start;
   }
 
-  /* Smooth horizontal swipe strip for Frames, Filters & Stickers on Mobile */
+  /* Smooth horizontal swipe strip for Category Tabs, Frames, Filters & Stickers on Mobile */
+  .frame-cat-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .frame-cat-tab {
+    flex: 0 0 auto;
+    min-height: 44px;
+  }
   .frame-grid {
     display: flex;
+    max-height: none;
+    overflow-y: visible;
     overflow-x: auto;
     gap: 10px;
     padding-bottom: 6px;
+    padding-right: 0;
     scroll-snap-type: x mandatory;
     -webkit-overflow-scrolling: touch;
   }

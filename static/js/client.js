@@ -33,10 +33,18 @@
     },
   };
 
+  const CATEGORY_LABELS = {
+    daily: "Ngày thường",
+    christmas: "Giáng sinh",
+    tet: "Tết",
+    mid_autumn: "Trung thu",
+  };
+
   const state = {
     user: null,
     sessions: [],
     frames: [],
+    selectedCategory: "all",
     packages: [],
     selectedPackageId: null,
     unlockedPackageIds: new Set(),
@@ -145,6 +153,7 @@
 
   // DOM: Studio (Frames, Filters, Caption, Stickers, Preview)
   const stepStudio = document.getElementById("stepStudio");
+  const frameCategoryTabs = document.getElementById("frameCategoryTabs");
   const frameGrid = document.getElementById("frameGrid");
   const frameCountPill = document.getElementById("frameCountPill");
   const previewFilterRow = document.getElementById("previewFilterRow");
@@ -1441,16 +1450,46 @@
     stepStudio.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
-  // ---------- Render Frames ----------
+  // ---------- Frame Category Filter & Render Frames ----------
+  frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedCategory = btn.getAttribute("data-cat") || "all";
+      frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderFrames();
+    });
+  });
+
   function renderFrames() {
-    frameCountPill.textContent = `${state.frames.length} mẫu khung`;
+    const counts = { all: state.frames.length, daily: 0, christmas: 0, tet: 0, mid_autumn: 0 };
+    state.frames.forEach((f) => {
+      const c = f.category || "daily";
+      if (counts[c] !== undefined) counts[c] += 1;
+    });
+
+    frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((btn) => {
+      const cat = btn.getAttribute("data-cat") || "all";
+      const label = cat === "all" ? "Tất cả" : (CATEGORY_LABELS[cat] || cat);
+      btn.textContent = `${label} (${counts[cat] || 0})`;
+    });
+
+    const filteredFrames =
+      state.selectedCategory === "all"
+        ? state.frames
+        : state.frames.filter((f) => (f.category || "daily") === state.selectedCategory);
+
+    frameCountPill.textContent =
+      state.selectedCategory === "all"
+        ? `${state.frames.length} mẫu khung`
+        : `${filteredFrames.length} mẫu (${CATEGORY_LABELS[state.selectedCategory] || ""})`;
+
     frameGrid.replaceChildren();
-    if (!state.frames.length) {
-      frameGrid.appendChild(createEmptyState("Chưa có mẫu khung nào", ""));
+    if (!filteredFrames.length) {
+      frameGrid.appendChild(createEmptyState("Chưa có mẫu khung nào trong chủ đề này", ""));
       return;
     }
 
-    state.frames.forEach((fr) => {
+    filteredFrames.forEach((fr) => {
       const active = fr.id === state.selectedFrameId;
       const locked = isFrameLocked(fr);
       const effPrice = getEffectivePrice(fr);
@@ -1473,7 +1512,8 @@
 
       const sub = document.createElement("div");
       sub.className = "frame-card-sub";
-      sub.textContent = `${(fr.slots || []).length} ô ảnh${fr.includes_video ? " • +Video MP4" : ""}`;
+      const catName = CATEGORY_LABELS[fr.category || "daily"] || "Ngày thường";
+      sub.textContent = `${(fr.slots || []).length} ô • ${catName}${fr.includes_video ? " • +MP4" : ""}`;
 
       const pBadge = document.createElement("div");
       if (!state.pricingEnabled) {

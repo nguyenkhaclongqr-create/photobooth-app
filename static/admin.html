@@ -176,6 +176,16 @@
             </div>
 
             <div class="form-group">
+              <label class="form-label" for="frameCategorySelect">Nhóm / Chủ đề khung</label>
+              <select class="form-input" id="frameCategorySelect">
+                <option value="daily">Ngày thường</option>
+                <option value="christmas">Giáng sinh</option>
+                <option value="tet">Tết</option>
+                <option value="mid_autumn">Trung thu</option>
+              </select>
+            </div>
+
+            <div class="form-group">
               <label class="form-label">2. Tải lên ảnh khung (PNG trong suốt hoặc JPG/PNG có ô xanh lá #00FF00 — tỷ lệ 2:3)</label>
               <div class="dropzone" id="pngDropzone">
                 <strong>📁 Bấm để chọn file khung (PNG / JPG) hoặc kéo thả vào đây</strong>
@@ -276,6 +286,13 @@
             Danh sách mẫu khung đã lưu
           </h2>
           <span class="pill" id="savedFramesCount">0 khung</span>
+        </div>
+        <div class="category-pills-row" id="adminFrameCategoryTabs">
+          <button class="cat-pill-btn active" data-cat="all" type="button">Tất cả</button>
+          <button class="cat-pill-btn" data-cat="daily" type="button">Ngày thường</button>
+          <button class="cat-pill-btn" data-cat="christmas" type="button">Giáng sinh</button>
+          <button class="cat-pill-btn" data-cat="tet" type="button">Tết</button>
+          <button class="cat-pill-btn" data-cat="mid_autumn" type="button">Trung thu</button>
         </div>
         <div class="saved-frames-grid" id="savedFramesGrid"></div>
       </div>
