@@ -37,6 +37,7 @@ from services.compositor import (
     compose_boomerang_gif,
     compose_loop_mp4_if_ffmpeg,
     compose_photobooth_image,
+    compose_strip_double_sheet,
     generate_qr_data_uri,
 )
 from services.database import (
@@ -65,6 +66,7 @@ from services.database import (
     get_tether_session,
     has_paid_order,
     has_paid_package_order,
+    infer_frame_format_type,
     init_db,
     is_admin_env_configured,
     list_db_frames,
@@ -1073,8 +1075,8 @@ async def api_tether_upload_photo(
                         photo_paths=p_paths,
                         frame=fr,
                         photo_filter="original",
-                        target_width=1200,
-                        target_height=1800,
+                        target_width=int(fr.get("width") or 1200),
+                        target_height=int(fr.get("height") or 1800),
                         dpi=300,
                         export_id=f"tether_{target_sid}",
                     )
@@ -1550,6 +1552,13 @@ def _parse_slots_json(slots_str: Optional[str], fallback_slots: Optional[List[Di
     raise HTTPException(status_code=400, detail="Cấu hình ô ảnh không hợp lệ: Cần ít nhất 1 ô ảnh trên khung")
 
 
+def _canonical_print_dimensions(raw_w: int, raw_h: int) -> tuple[int, int, str]:
+    fmt = infer_frame_format_type(raw_w, raw_h)
+    if fmt == "strip_2x6":
+        return 600, 1800, "strip_2x6"
+    return 1200, 1800, "sheet_4x6"
+
+
 @app.post("/api/frames/preview-process")
 async def api_preview_process_frame(
     file: UploadFile = File(...),
@@ -1559,7 +1568,8 @@ async def api_preview_process_frame(
     """
     Admin-only instant preview processor:
     Validates uploaded frame (PNG/JPG/WEBP), optionally runs Auto Chroma Key (#00FF00 -> transparent),
-    auto-detects photo window slots, and returns a transparent PNG data URI for immediate checkerboard preview.
+    auto-detects photo window slots & real print format (600x1800 strip_2x6 vs 1200x1800 sheet_4x6),
+    and returns a transparent PNG data URI for immediate checkerboard preview.
     """
     content = await _read_upload_limited(file, MAX_FRAME_UPLOAD_BYTES)
     try:
@@ -1569,12 +1579,16 @@ async def api_preview_process_frame(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Không thể xử lý xem trước khung ảnh: {exc}")
 
+    canon_w, canon_h, fmt_type = _canonical_print_dimensions(processed["width"], processed["height"])
     b64 = base64.b64encode(processed["png_bytes"]).decode("ascii")
     return {
         "ok": True,
         "preview_data_url": f"data:image/png;base64,{b64}",
-        "width": processed["width"],
-        "height": processed["height"],
+        "width": canon_w,
+        "height": canon_h,
+        "raw_width": processed["width"],
+        "raw_height": processed["height"],
+        "format_type": fmt_type,
         "chroma_applied": processed["chroma_applied"],
         "detected_slots": processed["detected_slots"],
     }
@@ -1613,6 +1627,7 @@ async def api_create_frame(
 ):
     uploaded = await _upload_frame_asset(file, remove_green=bool(remove_green))
     parsed_slots = _parse_slots_json(slots, fallback_slots=uploaded.get("detected_slots"))
+    canon_w, canon_h, fmt_type = _canonical_print_dimensions(uploaded.get("width", 1200), uploaded.get("height", 1800))
     record = create_db_frame(
         name=name,
         image_url=uploaded["image_url"],
@@ -1620,12 +1635,13 @@ async def api_create_frame(
         filename=uploaded["filename"],
         slots=parsed_slots,
         bg_color=bg_color,
-        width=1200,
-        height=1800,
+        width=canon_w,
+        height=canon_h,
         price=max(0, int(price)),
         is_premium=is_premium,
         includes_video=bool(includes_video),
         category=category,
+        format_type=fmt_type,
     )
     _broadcast_event("frames_updated")
     return {
@@ -1655,6 +1671,9 @@ async def _handle_update_frame(
     new_url = None
     new_pub_id = None
     new_filename = None
+    new_width = None
+    new_height = None
+    new_fmt = None
     chroma_applied = False
     detected_slots: List[Dict[str, Any]] = []
     if file is not None and file.filename:
@@ -1662,6 +1681,9 @@ async def _handle_update_frame(
         new_url = uploaded["image_url"]
         new_pub_id = uploaded["cloudinary_public_id"]
         new_filename = uploaded["filename"]
+        new_width, new_height, new_fmt = _canonical_print_dimensions(
+            uploaded.get("width", 1200), uploaded.get("height", 1800)
+        )
         chroma_applied = bool(uploaded.get("chroma_applied", False))
         detected_slots = uploaded.get("detected_slots", [])
         # Clean up replaced asset
@@ -1680,10 +1702,13 @@ async def _handle_update_frame(
         image_url=new_url,
         cloudinary_public_id=new_pub_id,
         filename=new_filename,
+        width=new_width,
+        height=new_height,
         price=price,
         is_premium=is_premium,
         includes_video=includes_video,
         category=category,
+        format_type=new_fmt,
     )
     _broadcast_event("frames_updated")
     return {
@@ -2083,6 +2108,16 @@ def _resolve_export_mp4_url(rec: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _resolve_export_print_sheet_url(rec: Dict[str, Any]) -> Optional[str]:
+    remote = (rec.get("print_sheet_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return remote
+    ps_name = rec.get("print_sheet_filename") or ""
+    if ps_name and (EXPORTS_DIR / ps_name).exists():
+        return f"/exports/{ps_name}"
+    return None
+
+
 def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, Any]:
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
@@ -2090,6 +2125,14 @@ def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, 
     download_page_url = f"{base_url}/d/{eid}"
     gif_url = _resolve_export_gif_url(rec)
     mp4_url = _resolve_export_mp4_url(rec)
+    ps_url = _resolve_export_print_sheet_url(rec)
+    out_w = 600 if ps_url else 1200
+    out_h = 1800
+    if rec.get("frame_id"):
+        fr_meta = get_db_frame(rec["frame_id"])
+        if fr_meta:
+            out_w = int(fr_meta.get("width") or out_w)
+            out_h = int(fr_meta.get("height") or out_h)
     return {
         "export_id": eid,
         "frame_name": rec.get("frame_name", ""),
@@ -2097,14 +2140,17 @@ def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, 
         "created_at": rec.get("created_at", ""),
         "image_url": _resolve_export_image_url(rec),
         "download_url": f"/api/exports/{eid}/download",
+        "print_sheet_url": ps_url,
+        "print_sheet_download_url": f"/api/exports/{eid}/print-sheet" if ps_url else None,
         "gif_url": gif_url,
         "gif_download_url": f"/api/exports/{eid}/gif" if gif_url else None,
         "mp4_url": mp4_url,
         "mp4_download_url": f"/api/exports/{eid}/mp4" if mp4_url else None,
         "qr_url": download_page_url,
         "qr_data_uri": generate_qr_data_uri(download_page_url),
-        "width": 1200,
-        "height": 1800,
+        "width": out_w,
+        "height": out_h,
+        "format_type": "strip_2x6" if out_w <= 700 else "sheet_4x6",
         "dpi": 300,
     }
 
@@ -2153,6 +2199,10 @@ async def api_export(
             raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
         photo_paths.append(resolved)
 
+    target_w = int(frame.get("width") or frame.get("output_width") or 1200)
+    target_h = int(frame.get("height") or frame.get("output_height") or 1800)
+    is_strip = frame.get("format_type") == "strip_2x6" or target_w <= 700
+
     export_id = uuid.uuid4().hex[:10]
     export_id, output_path = compose_photobooth_image(
         photo_paths=photo_paths,
@@ -2163,11 +2213,16 @@ async def api_export(
         stickers=[s.model_dump() for s in payload.stickers],
         slot_crops=[c.model_dump() for c in payload.slot_crops],
         add_watermark=add_watermark,
-        target_width=1200,
-        target_height=1800,
+        target_width=target_w,
+        target_height=target_h,
         dpi=300,
         export_id=export_id,
     )
+
+    # For 2x6 strips (600x1800), also prepare a print-ready 1200x1800 double-strip sheet (2 strips side-by-side)
+    print_sheet_path = None
+    if is_strip:
+        print_sheet_path = compose_strip_double_sheet(output_path, export_id=export_id, dpi=300)
 
     gif_path = compose_boomerang_gif(
         photo_paths=photo_paths,
@@ -2185,7 +2240,7 @@ async def api_export(
             photo_filter=payload.filter,
         )
 
-    # Upload finished composed image / GIF / MP4 to Cloudinary when configured
+    # Upload finished composed image / print-sheet / GIF / MP4 to Cloudinary when configured
     cloud_img_url = ""
     cloud_img_pid = ""
     try:
@@ -2195,6 +2250,15 @@ async def api_export(
             cloud_img_pid = cloud_img.get("public_id", "")
     except Exception:
         pass
+
+    cloud_ps_url = ""
+    if print_sheet_path and print_sheet_path.exists():
+        try:
+            cloud_ps = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}")
+            if cloud_ps and cloud_ps.get("secure_url"):
+                cloud_ps_url = cloud_ps["secure_url"]
+        except Exception:
+            pass
 
     cloud_gif_url = ""
     if gif_path and gif_path.exists():
@@ -2235,6 +2299,8 @@ async def api_export(
         gif_url=cloud_gif_url,
         mp4_filename=mp4_path.name if mp4_path else "",
         mp4_url=cloud_mp4_url,
+        print_sheet_filename=print_sheet_path.name if print_sheet_path else "",
+        print_sheet_url=cloud_ps_url,
         frame_id=frame["id"],
         frame_name=frame["name"],
         session_id=payload.session_id,
@@ -2304,19 +2370,52 @@ async def api_get_export(export_id: str):
         raise HTTPException(status_code=404, detail="Ảnh không tồn tại hoặc đã hết hạn")
     gif_url = _resolve_export_gif_url(rec)
     mp4_url = _resolve_export_mp4_url(rec)
+    ps_url = _resolve_export_print_sheet_url(rec)
+    out_w = 600 if ps_url else 1200
+    out_h = 1800
+    if rec.get("frame_id"):
+        fr_meta = get_db_frame(rec["frame_id"])
+        if fr_meta:
+            out_w = int(fr_meta.get("width") or out_w)
+            out_h = int(fr_meta.get("height") or out_h)
     return {
         "ok": True,
         "export_id": rec["id"],
         "frame_name": rec["frame_name"],
         "footer_text": rec.get("footer_text", ""),
         "created_at": rec["created_at"],
+        "width": out_w,
+        "height": out_h,
+        "format_type": "strip_2x6" if out_w <= 700 else "sheet_4x6",
         "image_url": _resolve_export_image_url(rec),
         "download_url": f"/api/exports/{rec['id']}/download",
+        "print_sheet_url": ps_url,
+        "print_sheet_download_url": f"/api/exports/{rec['id']}/print-sheet" if ps_url else None,
         "gif_url": gif_url,
         "gif_download_url": f"/api/exports/{rec['id']}/gif" if gif_url else None,
         "mp4_url": mp4_url,
         "mp4_download_url": f"/api/exports/{rec['id']}/mp4" if mp4_url else None,
     }
+
+
+@app.get("/api/exports/{export_id}/print-sheet")
+async def api_download_export_print_sheet(export_id: str):
+    rec = _resolve_export_record(export_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản in ghép đôi")
+    ps_name = rec.get("print_sheet_filename") or ""
+    ps_path = EXPORTS_DIR / ps_name if ps_name else None
+    if ps_path and ps_path.exists():
+        return FileResponse(
+            ps_path,
+            media_type="image/jpeg",
+            filename=f"Photobooth_Print2x_1200x1800_{export_id}.jpg",
+            headers={"Content-Disposition": f'attachment; filename="Photobooth_Print2x_1200x1800_{export_id}.jpg"'},
+        )
+    remote = (rec.get("print_sheet_url") or "").strip()
+    if remote.startswith(("http://", "https://")):
+        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+    raise HTTPException(status_code=404, detail="Bản in ghép đôi 1200×1800 chỉ áp dụng cho khung dải strip 600×1800")
 
 
 @app.get("/api/exports/{export_id}/download")

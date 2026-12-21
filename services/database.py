@@ -74,6 +74,7 @@ class Frame(Base):
     bg_color = Column(String(32), default="#ffffff", nullable=False)
     width = Column(Integer, default=1200, nullable=False)
     height = Column(Integer, default=1800, nullable=False)
+    format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
     slots_json = Column(Text, nullable=False)
     is_default = Column(Boolean, default=False, nullable=False)
     category = Column(String(32), default="daily", index=True, nullable=False)
@@ -175,6 +176,8 @@ class ExportRecord(Base):
     gif_url = Column(String(1000), nullable=True)
     mp4_filename = Column(String(255), nullable=True)
     mp4_url = Column(String(1000), nullable=True)
+    print_sheet_filename = Column(String(255), nullable=True)
+    print_sheet_url = Column(String(1000), nullable=True)
     frame_id = Column(String(64), nullable=True)
     frame_name = Column(String(160), nullable=False, default="")
     session_id = Column(String(128), nullable=False, default="")
@@ -197,6 +200,9 @@ def init_db() -> None:
         ("frames", "is_premium", "ALTER TABLE frames ADD COLUMN is_premium BOOLEAN NOT NULL DEFAULT FALSE"),
         ("frames", "includes_video", "ALTER TABLE frames ADD COLUMN includes_video BOOLEAN NOT NULL DEFAULT FALSE"),
         ("frames", "category", "ALTER TABLE frames ADD COLUMN category VARCHAR(32) NOT NULL DEFAULT 'daily'"),
+        ("frames", "format_type", "ALTER TABLE frames ADD COLUMN format_type VARCHAR(32) NOT NULL DEFAULT 'sheet_4x6'"),
+        ("exports", "print_sheet_filename", "ALTER TABLE exports ADD COLUMN print_sheet_filename VARCHAR(255)"),
+        ("exports", "print_sheet_url", "ALTER TABLE exports ADD COLUMN print_sheet_url VARCHAR(1000)"),
         ("tether_sessions", "frame_id", "ALTER TABLE tether_sessions ADD COLUMN frame_id VARCHAR(64)"),
         ("tether_sessions", "video_url", "ALTER TABLE tether_sessions ADD COLUMN video_url VARCHAR(1000)"),
         ("tether_sessions", "video_public_id", "ALTER TABLE tether_sessions ADD COLUMN video_public_id VARCHAR(255)"),
@@ -520,6 +526,15 @@ def normalize_frame_category(category: Optional[str]) -> str:
     return c if c in VALID_FRAME_CATEGORY_IDS else "daily"
 
 
+def infer_frame_format_type(width: int, height: int, explicit: Optional[str] = None) -> str:
+    val = (explicit or "").strip().lower()
+    if val in ("strip_2x6", "sheet_4x6"):
+        return val
+    w = max(1, int(width or 1200))
+    h = max(1, int(height or 1800))
+    return "strip_2x6" if (w / float(h)) <= 0.45 else "sheet_4x6"
+
+
 def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
     try:
         slots = json.loads(fr.slots_json) if fr.slots_json else []
@@ -538,19 +553,23 @@ def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
     price_val = max(0, int(fr.price or 0))
     slot_cnt = int(fr.slot_count or len(slots) or 4)
     cat_val = normalize_frame_category(getattr(fr, "category", "daily"))
+    w_val = int(fr.width or 1200)
+    h_val = int(fr.height or 1800)
+    fmt_val = infer_frame_format_type(w_val, h_val, getattr(fr, "format_type", None))
     return {
         "id": fr.id,
         "name": fr.name,
         "category": cat_val,
+        "format_type": fmt_val,
         "image_url": display_url,
         "raw_image_url": raw_url,
         "cloudinary_public_id": fr.cloudinary_public_id or "",
         "filename": fr.filename or "",
         "bg_color": fr.bg_color or "#ffffff",
-        "width": fr.width or 1200,
-        "height": fr.height or 1800,
-        "output_width": fr.width or 1200,
-        "output_height": fr.height or 1800,
+        "width": w_val,
+        "height": h_val,
+        "output_width": w_val,
+        "output_height": h_val,
         "slots": slots,
         "slot_count": slot_cnt,
         "price": price_val,
@@ -614,12 +633,14 @@ def upsert_default_frame(
     is_premium: bool = False,
     includes_video: bool = False,
     category: str = "daily",
+    format_type: Optional[str] = None,
     image_url: Optional[str] = None,
     cloudinary_public_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Ensure a built-in/seeded frame exists in the database idempotently without clobbering edits."""
     norm_slots = _normalize_slots(slots)
     cat_norm = normalize_frame_category(category)
+    fmt_norm = infer_frame_format_type(width, height, format_type)
     final_url = image_url or f"/frames/{filename}"
     with SessionLocal() as db:
         existing = db.query(Frame).filter(Frame.id == frame_id).first()
@@ -640,6 +661,11 @@ def upsert_default_frame(
                 if existing.category != cat_norm:
                     existing.category = cat_norm
                     changed = True
+                if existing.width != width or existing.height != height or existing.format_type != fmt_norm:
+                    existing.width = int(width)
+                    existing.height = int(height)
+                    existing.format_type = fmt_norm
+                    changed = True
                 if not existing.slots_json or len(json.loads(existing.slots_json or "[]")) != len(norm_slots):
                     existing.slots_json = json.dumps(norm_slots, ensure_ascii=False)
                     existing.slot_count = len(norm_slots) or 4
@@ -657,12 +683,13 @@ def upsert_default_frame(
             id=frame_id,
             name=name,
             category=cat_norm,
+            format_type=fmt_norm,
             image_url=final_url,
             cloudinary_public_id=cloudinary_public_id,
             filename=filename,
             bg_color=bg_color,
-            width=width,
-            height=height,
+            width=int(width),
+            height=int(height),
             slots_json=json.dumps(norm_slots, ensure_ascii=False),
             is_default=True,
             price=price_int,
@@ -691,23 +718,28 @@ def create_db_frame(
     is_premium: Optional[bool] = None,
     includes_video: bool = False,
     category: str = "daily",
+    format_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     norm_slots = _normalize_slots(slots)
     price_int = max(0, int(price or 0))
     prem = bool(is_premium) if is_premium is not None else (price_int > 0)
     cat_norm = normalize_frame_category(category)
+    w_int = int(width) or 1200
+    h_int = int(height) or 1800
+    fmt_norm = infer_frame_format_type(w_int, h_int, format_type)
     with SessionLocal() as db:
         fid = frame_id or f"frame_{uuid.uuid4().hex[:10]}"
         fr = Frame(
             id=fid,
             name=(name or "").strip() or "Khung chưa đặt tên",
             category=cat_norm,
+            format_type=fmt_norm,
             image_url=image_url,
             cloudinary_public_id=cloudinary_public_id,
             filename=filename,
             bg_color=bg_color or "#ffffff",
-            width=int(width) or 1200,
-            height=int(height) or 1800,
+            width=w_int,
+            height=h_int,
             slots_json=json.dumps(norm_slots, ensure_ascii=False),
             is_default=is_default,
             price=price_int,
@@ -735,6 +767,7 @@ def update_db_frame(
     is_premium: Optional[bool] = None,
     includes_video: Optional[bool] = None,
     category: Optional[str] = None,
+    format_type: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         fr = db.query(Frame).filter(Frame.id == frame_id).first()
@@ -744,6 +777,12 @@ def update_db_frame(
             fr.name = name.strip() or fr.name
         if category is not None:
             fr.category = normalize_frame_category(category)
+        if format_type is not None:
+            fr.format_type = infer_frame_format_type(
+                width if width is not None else fr.width,
+                height if height is not None else fr.height,
+                format_type,
+            )
         if slots is not None:
             norm_slots = _normalize_slots(slots)
             fr.slots_json = json.dumps(norm_slots, ensure_ascii=False)
@@ -1434,6 +1473,8 @@ def _export_to_dict(e: ExportRecord) -> Dict[str, Any]:
         "gif_url": e.gif_url or "",
         "mp4_filename": e.mp4_filename or "",
         "mp4_url": e.mp4_url or "",
+        "print_sheet_filename": getattr(e, "print_sheet_filename", "") or "",
+        "print_sheet_url": getattr(e, "print_sheet_url", "") or "",
         "frame_id": e.frame_id or "",
         "frame_name": e.frame_name or "",
         "session_id": e.session_id or "",
@@ -1457,6 +1498,8 @@ def save_db_export(
     gif_url: str = "",
     mp4_filename: str = "",
     mp4_url: str = "",
+    print_sheet_filename: str = "",
+    print_sheet_url: str = "",
     user_id: str = "",
     user_email: str = "",
     user_name: str = "",
@@ -1472,6 +1515,8 @@ def save_db_export(
             gif_url=gif_url or None,
             mp4_filename=mp4_filename or None,
             mp4_url=mp4_url or None,
+            print_sheet_filename=print_sheet_filename or None,
+            print_sheet_url=print_sheet_url or None,
             frame_id=frame_id or None,
             frame_name=frame_name or "",
             session_id=session_id or "",

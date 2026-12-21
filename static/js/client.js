@@ -190,6 +190,8 @@
   // DOM: Modals
   const exportModal = document.getElementById("exportModal");
   const exportModalTitle = document.getElementById("exportModalTitle");
+  const exportSizePill = document.getElementById("exportSizePill");
+  const btnPrintSheetDownload = document.getElementById("btnPrintSheetDownload");
   const btnCloseExportModal = document.getElementById("btnCloseExportModal");
   const tabExportPhoto = document.getElementById("tabExportPhoto");
   const tabExportGif = document.getElementById("tabExportGif");
@@ -1513,7 +1515,9 @@
       const sub = document.createElement("div");
       sub.className = "frame-card-sub";
       const catName = CATEGORY_LABELS[fr.category || "daily"] || "Ngày thường";
-      sub.textContent = `${(fr.slots || []).length} ô • ${catName}${fr.includes_video ? " • +MP4" : ""}`;
+      const isStrip = fr.format_type === "strip_2x6" || Number(fr.width || 1200) <= 700;
+      const sizeTxt = isStrip ? "600×1800" : "1200×1800";
+      sub.textContent = `${(fr.slots || []).length} ô • ${sizeTxt} • ${catName}`;
 
       const pBadge = document.createElement("div");
       if (!state.pricingEnabled) {
@@ -1894,10 +1898,22 @@
   let renderSeq = 0;
   async function renderPreview() {
     const seq = ++renderSeq;
-    const cw = previewCanvas.width;
-    const ch = previewCanvas.height;
     const frame = getSelectedFrame();
     const session = getSelectedSession();
+
+    // Preserve exact print aspect ratio: 1:3 for 2x6 strips (600x1800), 2:3 for 4x6 sheets (1200x1800)
+    const isStrip = Boolean(frame && (frame.format_type === "strip_2x6" || Number(frame.width || 1200) <= 700));
+    const targetCw = isStrip ? 360 : 600;
+    const targetCh = isStrip ? 1080 : 900;
+    if (previewCanvas.width !== targetCw || previewCanvas.height !== targetCh) {
+      previewCanvas.width = targetCw;
+      previewCanvas.height = targetCh;
+    }
+    previewCanvas.style.aspectRatio = isStrip ? "1 / 3" : "2 / 3";
+    previewCanvas.style.maxWidth = isStrip ? "228px" : "380px";
+
+    const cw = previewCanvas.width;
+    const ch = previewCanvas.height;
 
     ctx.clearRect(0, 0, cw, ch);
     if (!frame) {
@@ -1934,7 +1950,7 @@
       const sy = Math.round(slot.y * ch);
       const sw = Math.max(1, Math.round(slot.w * cw));
       const sh = Math.max(1, Math.round(slot.h * ch));
-      const radius = Math.round((slot.border_radius || 0) * (cw / 1200));
+      const radius = Math.round((slot.border_radius || 0) * (ch / 1800));
 
       ctx.save();
       if (radius > 0) {
@@ -2234,6 +2250,18 @@
     tabExportGif.classList.remove("active");
     exportResultImg.classList.remove("hidden");
     exportGifImg.classList.add("hidden");
+
+    const wOut = Number(data.width || 1200);
+    const hOut = Number(data.height || 1800);
+    const fmtLabel = wOut <= 700 ? "2×6 Strip" : "4×6 Sheet";
+    exportSizePill.textContent = `✓ ${wOut}×${hOut}px (${fmtLabel} • 300 DPI)`;
+
+    if (data.print_sheet_download_url) {
+      btnPrintSheetDownload.href = safeUrl(data.print_sheet_download_url);
+      btnPrintSheetDownload.classList.remove("hidden");
+    } else {
+      btnPrintSheetDownload.classList.add("hidden");
+    }
 
     if (data.mp4_download_url) {
       btnMp4Download.href = data.mp4_download_url;

@@ -212,7 +212,8 @@ def _draw_footer_caption(canvas: Image.Image, footer_text: str, footer_color: st
     text = text[:60]
     w_out, h_out = canvas.size
     draw = ImageDraw.Draw(canvas)
-    font = _load_font(max(26, round(w_out * 0.028)), bold=True)
+    font_px = max(20, round(w_out * 0.036)) if w_out <= 700 else max(26, round(w_out * 0.028))
+    font = _load_font(font_px, bold=True)
 
     fc = (footer_color or "auto").lower()
     if fc == "light":
@@ -407,7 +408,7 @@ def compose_photobooth_image(
 
         cropped_rgba = cropped.convert("RGBA")
         if radius > 0:
-            scaled_radius = max(1, round(radius * (w_out / 1200.0)))
+            scaled_radius = max(1, round(radius * (h_out / 1800.0)))
             mask = _make_rounded_mask(sw, sh, scaled_radius)
             canvas.paste(cropped_rgba, (sx, sy), mask)
         else:
@@ -453,6 +454,44 @@ def compose_photobooth_image(
         optimize=True,
     )
     return eid, output_path
+
+
+def compose_strip_double_sheet(
+    strip_path: Path,
+    export_id: str,
+    dpi: int = 300,
+) -> Optional[Path]:
+    """
+    Create a print-ready 1200×1800 (4×6 inch @ 300 DPI) double-strip sheet
+    by placing two identical 600×1800 strips side-by-side so it can be printed & cut cleanly in half.
+    """
+    if not strip_path or not strip_path.exists():
+        return None
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    with Image.open(strip_path) as im:
+        strip = im.convert("RGB")
+        if strip.size != (600, 1800):
+            strip = strip.resize((600, 1800), Image.Resampling.LANCZOS)
+
+    sheet = Image.new("RGB", (1200, 1800), (255, 255, 255))
+    sheet.paste(strip, (0, 0))
+    sheet.paste(strip, (600, 0))
+
+    # Subtle 18px center cut tick marks at very top & bottom edge only (keeps prints clean)
+    d = ImageDraw.Draw(sheet)
+    d.line([(600, 0), (600, 18)], fill=(190, 190, 190), width=1)
+    d.line([(600, 1782), (600, 1800)], fill=(190, 190, 190), width=1)
+
+    out_path = EXPORTS_DIR / f"photobooth_print2x_{export_id}.jpg"
+    sheet.save(
+        out_path,
+        format="JPEG",
+        quality=95,
+        subsampling=0,
+        dpi=(dpi, dpi),
+        optimize=True,
+    )
+    return out_path
 
 
 def compose_loop_mp4_if_ffmpeg(

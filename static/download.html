@@ -165,12 +165,15 @@
         const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}`);
         if (!res.ok) throw new Error("Không tìm thấy ảnh hoặc liên kết đã hết hạn.");
         const data = await res.json();
-        meta.textContent = `${data.frame_name || "Photobooth"} • 1200×1800px (300 DPI)`;
+        const wOut = Number(data.width || 1200);
+        const hOut = Number(data.height || 1800);
+        meta.textContent = `${data.frame_name || "Photobooth"} • ${wOut}×${hOut}px (300 DPI)`;
 
         content.replaceChildren();
 
         const imgUrl = safeUrl(data.image_url);
         const dlUrl = safeUrl(data.download_url);
+        const psDlUrl = safeUrl(data.print_sheet_download_url);
         const gifUrl = safeUrl(data.gif_url);
         const gifDlUrl = safeUrl(data.gif_download_url);
         const mp4DlUrl = safeUrl(data.mp4_download_url);
@@ -216,8 +219,18 @@
         dlLink.className = "btn-download";
         dlLink.href = dlUrl;
         dlLink.setAttribute("download", "");
-        dlLink.textContent = "⬇️ Tải ảnh nét cao (300 DPI)";
+        dlLink.textContent = `⬇️ Tải ảnh nét cao (${wOut}×${hOut}px • 300 DPI)`;
         content.appendChild(dlLink);
+
+        if (psDlUrl) {
+          const psLink = document.createElement("a");
+          psLink.className = "btn-gif";
+          psLink.style.marginBottom = "10px";
+          psLink.href = psDlUrl;
+          psLink.setAttribute("download", "");
+          psLink.textContent = "🖨️ Tải bản in ghép đôi 2 dải (1200×1800)";
+          content.appendChild(psLink);
+        }
 
         if (gifDlUrl) {
           const gifLink = document.createElement("a");

@@ -1,17 +1,24 @@
 """
-Boutique Photobooth Frame Generator (HTML/CSS/SVG + Google Fonts -> Playwright Headless Chromium)
+Boutique Mall-Standard (300 DPI) Photobooth Frame Generator (HTML/CSS/SVG + Google Fonts -> Playwright)
 & Idempotent Pure-Python Database Seeder for Render.
 
-Specs:
-- Generates 40 luxury editorial photobooth frames (10 × 4 categories: daily, christmas, tet, mid_autumn).
-- Exact output: 1200×1800 px PNG RGBA with 100% transparent photo windows (alpha = 0 via SVG <mask> + omit_background=True).
-- Exact vertical 2:3 aspect ratio (width : height = 2 : 3) on EVERY single photo slot (4, 5, 6, 7, 8, 9, 10 photos).
-- Pure-Python `seed_test_frames_db()` requires ZERO Playwright at runtime on Render — Render simply serves the
-  40 pre-rendered RGBA PNGs committed in `frames_assets/` and seeds their DB metadata idempotently on startup!
+Print Standards (300 DPI, Safe Margin >= 35px on all 4 edges):
+- 3 Strip frames per category: 600 × 1800 px (2×6 inch, format_type="strip_2x6")
+    1. 2 photos (1×2) — 1:1 square (480×480)
+    2. 3 photos (1×3) — 4:3 landscape (480×360)
+    3. 4 photos (1×4) — 4:3 landscape (480×360, classic Life4Cuts strip)
+- 7 Sheet frames per category: 1200 × 1800 px (4×6 inch, format_type="sheet_4x6")
+    4. 4 photos (2×2) — 2:3 portrait (468×702)
+    5. 5 photos (1 large + 4 small) — 2:3 portrait (Hero 528×792 + 4× 252×378)
+    6. 6 photos (2×3) — 3:4 portrait (360×480)
+    7. 7 photos (1 large + 6 small) — 3:4 portrait (Hero 420×560 + 6× 300×400)
+    8. 8 photos (2×4) — 4:3 landscape (440×330)
+    9. 9 photos (3×3) — 3:4 portrait (324×432)
+   10. 10 photos (2×5) — 4:3 landscape (384×288)
 
-Usage:
-    python scripts/generate_test_frames.py --render        # Render all 40 PNGs via Playwright + seed DB
-    python scripts/generate_test_frames.py --seed-only     # Idempotently seed DB from existing PNGs (used by Render)
+4 categories × 10 frames = 40 frames (daily, christmas, tet, mid_autumn).
+All photo windows are 100% transparent (alpha = 0) via inline SVG <mask> + Playwright `omit_background=True`.
+Pure-Python `seed_test_frames_db()` requires ZERO Playwright on Render!
 """
 from __future__ import annotations
 
@@ -29,19 +36,17 @@ if str(ROOT_DIR) not in sys.path:
 from services.database import Frame, SessionLocal, get_db_setting, init_db, set_db_setting, upsert_default_frame
 from services.storage import FRAMES_DIR, ensure_directories
 
-OUT_W = 1200
-OUT_H = 1800
-ASSET_REVISION = "pw2026v2"
+ASSET_REVISION = "pw2026v3_mallprint"
+SAFE_MARGIN = 36  # >= 35px safe margin for all text, logos, borders & motifs
 
 
-# ---------- Exact 2:3 Vertical Photo Slot Layouts (sw * 3 == sh * 2 strictly) ----------
+# ---------- Exact Mall-Standard Layouts (600x1800 strip_2x6 & 1200x1800 sheet_4x6) ----------
 
-def _grid_slots(
-    cols: int, rows: int, sw: int, sh: int, gap_x: int, gap_y: int, top_y: int
+def _grid(
+    canvas_w: int, cols: int, rows: int, sw: int, sh: int, gap_x: int, gap_y: int, top_y: int
 ) -> List[Tuple[int, int, int, int]]:
-    assert sw * 3 == sh * 2, f"Slot {sw}x{sh} is not exact 2:3!"
     total_w = cols * sw + (cols - 1) * gap_x
-    left_x = (OUT_W - total_w) // 2
+    left_x = (canvas_w - total_w) // 2
     rects: List[Tuple[int, int, int, int]] = []
     for r in range(rows):
         for c in range(cols):
@@ -49,89 +54,87 @@ def _grid_slots(
     return rects
 
 
-def _layout_4_classic() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(2, 2, 460, 690, gap_x=40, gap_y=40, top_y=172)
+# --- 3 STRIP LAYOUTS (600 x 1800, format_type="strip_2x6") ---
+
+def _strip_2_1x2() -> List[Tuple[int, int, int, int]]:
+    # 2 photos (1x2), exact 1:1 (480x480), generous 60px side margin
+    return _grid(600, 1, 2, 480, 480, gap_x=0, gap_y=56, top_y=252)
 
 
-def _layout_4_large() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(2, 2, 476, 714, gap_x=36, gap_y=36, top_y=152)
+def _strip_3_1x3() -> List[Tuple[int, int, int, int]]:
+    # 3 photos (1x3), exact 4:3 (480x360)
+    return _grid(600, 1, 3, 480, 360, gap_x=0, gap_y=40, top_y=198)
 
 
-def _layout_5_hero_trio() -> List[Tuple[int, int, int, int]]:
-    # Row 1: 2 hero 500x750 (2:3), Row 2: 3 portrait 324x486 (2:3); both rows exactly 1036px wide!
-    left_x = (OUT_W - 1036) // 2
-    top_y = 205
-    r1 = [(left_x, top_y, 500, 750), (left_x + 536, top_y, 500, 750)]
-    y2 = top_y + 750 + 42
-    r2 = [
-        (left_x, y2, 324, 486),
-        (left_x + 356, y2, 324, 486),
-        (left_x + 712, y2, 324, 486),
+def _strip_4_1x4() -> List[Tuple[int, int, int, int]]:
+    # 4 photos (1x4), exact 4:3 (480x360) — classic Life4Cuts 2x6 strip
+    return _grid(600, 1, 4, 480, 360, gap_x=0, gap_y=22, top_y=114)
+
+
+# --- 7 SHEET LAYOUTS (1200 x 1800, format_type="sheet_4x6") ---
+
+def _sheet_4_2x2() -> List[Tuple[int, int, int, int]]:
+    # 4 photos (2x2), exact 2:3 portrait (468x702)
+    return _grid(1200, 2, 2, 468, 702, gap_x=40, gap_y=36, top_y=148)
+
+
+def _sheet_5_hero_4small() -> List[Tuple[int, int, int, int]]:
+    # 5 photos (1 large Hero + 4 small 2x2), ALL exact 2:3 portrait!
+    # Left Hero: 528x792 (2:3), Right 2x2: 4x 252x378 (2:3), 2*378 + 36 = 792 exact!
+    # Total width = 528 + 32 + (2*252 + 24) = 1088 -> left = 56 (>= 35px safe!)
+    left_x = 56
+    top_y = 420
+    hero = [(left_x, top_y, 528, 792)]
+    rx0 = left_x + 528 + 32
+    smalls = [
+        (rx0, top_y, 252, 378),
+        (rx0 + 252 + 24, top_y, 252, 378),
+        (rx0, top_y + 378 + 36, 252, 378),
+        (rx0 + 252 + 24, top_y + 378 + 36, 252, 378),
     ]
-    return r1 + r2
+    return hero + smalls
 
 
-def _layout_6_double_strip() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(2, 3, 316, 474, gap_x=64, gap_y=28, top_y=146)
+def _sheet_6_2x3() -> List[Tuple[int, int, int, int]]:
+    # 6 photos (2x3), exact 3:4 portrait (360x480)
+    return _grid(1200, 2, 3, 360, 480, gap_x=52, gap_y=28, top_y=138)
 
 
-def _layout_6_studio_sheet() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(3, 2, 336, 504, gap_x=28, gap_y=44, top_y=310)
+def _sheet_7_hero_6small() -> List[Tuple[int, int, int, int]]:
+    # 7 photos (1 large Hero top-center + 6 small 3x2 below), ALL exact 3:4 portrait!
+    # Hero: 420x560 (3:4), Bottom 3x2: 6x 300x400 (3:4), total width 960 (left=120)
+    hero = [((1200 - 420) // 2, 148, 420, 560)]
+    bottom = _grid(1200, 3, 2, 300, 400, gap_x=30, gap_y=26, top_y=750)
+    return hero + bottom
 
 
-def _layout_7_editorial() -> List[Tuple[int, int, int, int]]:
-    sw, sh, gx, gy = 316, 474, 34, 28
-    top_y = 146
-    r1_l = (OUT_W - (2 * sw + gx)) // 2
-    r2_l = (OUT_W - (3 * sw + 2 * gx)) // 2
-    y1, y2, y3 = top_y, top_y + sh + gy, top_y + 2 * (sh + gy)
-    return [
-        (r1_l, y1, sw, sh),
-        (r1_l + sw + gx, y1, sw, sh),
-        (r2_l, y2, sw, sh),
-        (r2_l + sw + gx, y2, sw, sh),
-        (r2_l + 2 * (sw + gx), y2, sw, sh),
-        (r1_l, y3, sw, sh),
-        (r1_l + sw + gx, y3, sw, sh),
-    ]
+def _sheet_8_2x4() -> List[Tuple[int, int, int, int]]:
+    # 8 photos (2x4), exact 4:3 landscape (440x330)
+    return _grid(1200, 2, 4, 440, 330, gap_x=40, gap_y=26, top_y=168)
 
 
-def _layout_8_double_strip() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(2, 4, 234, 351, gap_x=64, gap_y=24, top_y=146)
+def _sheet_9_3x3() -> List[Tuple[int, int, int, int]]:
+    # 9 photos (3x3), exact 3:4 portrait (324x432)
+    return _grid(1200, 3, 3, 324, 432, gap_x=30, gap_y=28, top_y=186)
 
 
-def _layout_8_contact_sheet() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(4, 2, 246, 369, gap_x=24, gap_y=42, top_y=425)
+def _sheet_10_2x5() -> List[Tuple[int, int, int, int]]:
+    # 10 photos (2x5), exact 4:3 landscape (384x288)
+    return _grid(1200, 2, 5, 384, 288, gap_x=44, gap_y=20, top_y=124)
 
 
-def _layout_9_grid() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(3, 3, 316, 474, gap_x=30, gap_y=26, top_y=148)
-
-
-def _layout_10_vertical_strip() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(2, 5, 188, 282, gap_x=60, gap_y=18, top_y=146)
-
-
-def _layout_10_panorama_sheet() -> List[Tuple[int, int, int, int]]:
-    return _grid_slots(5, 2, 200, 300, gap_x=20, gap_y=42, top_y=500)
-
-
-LAYOUT_SCHEDULE: List[Tuple[int, str, Any]] = [
-    (4, "2×2", _layout_4_classic),
-    (4, "2×2", _layout_4_large),
-    (5, "2+3", _layout_5_hero_trio),
-    (6, "2×3", _layout_6_double_strip),
-    (6, "3×2", _layout_6_studio_sheet),
-    (7, "2+3+2", _layout_7_editorial),
-    (8, "2×4", _layout_8_double_strip),
-    (8, "4×2", _layout_8_contact_sheet),
-    (9, "3×3", _layout_9_grid),
-    (10, "2×5", _layout_10_vertical_strip),
-]
-
-LAYOUT_SCHEDULE_ALT10: List[Tuple[int, str, Any]] = [
-    *LAYOUT_SCHEDULE[:9],
-    (10, "5×2", _layout_10_panorama_sheet),
+# 10 standardized layouts per category: 3 strips (600x1800) + 7 sheets (1200x1800)
+LAYOUT_SCHEDULE: List[Dict[str, Any]] = [
+    {"shots": 2, "tag": "1×2", "w": 600, "h": 1800, "fmt": "strip_2x6", "fn": _strip_2_1x2},
+    {"shots": 3, "tag": "1×3", "w": 600, "h": 1800, "fmt": "strip_2x6", "fn": _strip_3_1x3},
+    {"shots": 4, "tag": "1×4", "w": 600, "h": 1800, "fmt": "strip_2x6", "fn": _strip_4_1x4},
+    {"shots": 4, "tag": "2×2", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_4_2x2},
+    {"shots": 5, "tag": "1+4", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_5_hero_4small},
+    {"shots": 6, "tag": "2×3", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_6_2x3},
+    {"shots": 7, "tag": "1+6", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_7_hero_6small},
+    {"shots": 8, "tag": "2×4", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_8_2x4},
+    {"shots": 9, "tag": "3×3", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_9_3x3},
+    {"shots": 10, "tag": "2×5", "w": 1200, "h": 1800, "fmt": "sheet_4x6", "fn": _sheet_10_2x5},
 ]
 
 
@@ -140,21 +143,27 @@ LAYOUT_SCHEDULE_ALT10: List[Tuple[int, str, Any]] = [
 THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
     "daily": {
         "vn_name": "Ngày thường",
-        "layout_schedule": LAYOUT_SCHEDULE,
         "styles": [
             {
                 "bg_hex": "#FAF9F6",
-                "bg_css": "radial-gradient(circle at 18% 12%, #FFFFFF 0%, #FAF8F3 55%, #F2EDE4 100%)",
+                "bg_css": "radial-gradient(circle at 20% 10%, #FFFFFF 0%, #FAF8F3 58%, #F1ECE3 100%)",
                 "fg": "#1F1E1C", "muted": "#7A756D", "accent": "#CFC8BC", "slot_border": "#DDD7CC",
                 "rx": 6, "variant": "editorial_double",
-                "kicker": "LIFE 4 CUTS • SEOUL", "title": "Daily Archive", "script": "everyday beauty", "year": "2026",
+                "kicker": "LIFE 4 CUTS", "title": "Daily Archive", "script": "everyday beauty", "year": "2026",
+            },
+            {
+                "bg_hex": "#1B1B1D",
+                "bg_css": "linear-gradient(180deg, #1E1E21 0%, #151517 50%, #1C1B1E 100%)",
+                "fg": "#F5F2EB", "muted": "#A39E95", "accent": "#D49B54", "slot_border": "#3A3733",
+                "rx": 0, "variant": "vintage_film",
+                "kicker": "PORTRA 400 • 35MM", "title": "FILM STRIP", "script": "", "year": "ISO 400",
             },
             {
                 "bg_hex": "#EFECE4",
                 "bg_css": "linear-gradient(155deg, #F6F3EC 0%, #ECE7DC 52%, #E2DACB 100%)",
                 "fg": "#24201B", "muted": "#7A7165", "accent": "#BFB5A4", "slot_border": "#C9C0B0",
                 "rx": 4, "variant": "gallery_mat",
-                "kicker": "WARM OAT STUDIO", "title": "QUIET MOMENTS", "script": "", "year": "NO.02",
+                "kicker": "SEOUL STUDIO", "title": "LIFE 4 CUTS", "script": "", "year": "2026",
             },
             {
                 "bg_hex": "#EAF0EB",
@@ -164,13 +173,6 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "kicker": "SOFT MATCHA EDITION", "title": "Fresh & Minimal", "script": "seoul morning", "year": "2026",
             },
             {
-                "bg_hex": "#EBF0F6",
-                "bg_css": "linear-gradient(170deg, #F5F8FC 0%, #E9EFF6 55%, #DCE5F0 100%)",
-                "fg": "#1C2836", "muted": "#607286", "accent": "#B0C2D6", "slot_border": "#C1D0E0",
-                "rx": 8, "variant": "editorial_double",
-                "kicker": "COOL MIST GALLERY", "title": "CLEAN PORTRAIT", "script": "", "year": "ISSUE 04",
-            },
-            {
                 "bg_hex": "#F7ECEF",
                 "bg_css": "radial-gradient(circle at 50% 0%, #FFF8FA 0%, #F6EAEF 60%, #ECDCE2 100%)",
                 "fg": "#3B222A", "muted": "#8A6B74", "accent": "#D8B6C0", "slot_border": "#E0C2CB",
@@ -178,11 +180,11 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "kicker": "DUSTY ROSE ATELIER", "title": "Soft Romantic", "script": "with love", "year": "2026",
             },
             {
-                "bg_hex": "#1B1B1D",
-                "bg_css": "linear-gradient(180deg, #1E1E21 0%, #151517 50%, #1C1B1E 100%)",
-                "fg": "#F5F2EB", "muted": "#A39E95", "accent": "#D49B54", "slot_border": "#3A3733",
-                "rx": 0, "variant": "vintage_film",
-                "kicker": "KODAK PORTRA 400 • 35MM", "title": "VINTAGE FILM STRIP", "script": "", "year": "ISO 400",
+                "bg_hex": "#EBF0F6",
+                "bg_css": "linear-gradient(170deg, #F5F8FC 0%, #E9EFF6 55%, #DCE5F0 100%)",
+                "fg": "#1C2836", "muted": "#607286", "accent": "#B0C2D6", "slot_border": "#C1D0E0",
+                "rx": 8, "variant": "editorial_double",
+                "kicker": "COOL MIST GALLERY", "title": "CLEAN PORTRAIT", "script": "", "year": "ISSUE 06",
             },
             {
                 "bg_hex": "#FFFFFF",
@@ -209,35 +211,34 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "bg_hex": "#161618",
                 "bg_css": "radial-gradient(circle at 50% 15%, #26262A 0%, #151517 65%, #0F0F11 100%)",
                 "fg": "#FFFFFF", "muted": "#9E9EA6", "accent": "#D4D4DC", "slot_border": "#36363C",
-                "rx": 4, "variant": "noir_label",
-                "kicker": "BLACK LABEL • SEOUL", "title": "MIDNIGHT STUDIO", "script": "", "year": "EDITION '26",
+                "rx": 4, "variant": "vintage_film",
+                "kicker": "BLACK LABEL • 35MM", "title": "MIDNIGHT STUDIO", "script": "", "year": "EDITION '26",
             },
         ],
     },
     "christmas": {
         "vn_name": "Giáng sinh",
-        "layout_schedule": LAYOUT_SCHEDULE_ALT10,
         "styles": [
             {
                 "bg_hex": "#7E1B28",
                 "bg_css": "radial-gradient(circle at 50% 12%, #9E2637 0%, #7A1926 55%, #55101A 100%)",
                 "fg": "#FFF8EE", "muted": "#F2C6CD", "accent": "#E8C37D", "slot_border": "#E5C17B",
                 "rx": 8, "variant": "xmas_luxury",
-                "kicker": "HOLIDAY EDITION • 2026", "title": "MERRY CHRISTMAS", "script": "Warm & Merry", "year": "2026",
+                "kicker": "XMAS '26", "title": "MERRY CHRISTMAS", "script": "Warm & Merry", "year": "2026",
             },
             {
                 "bg_hex": "#183D2D",
                 "bg_css": "radial-gradient(circle at 20% 10%, #265943 0%, #173B2B 58%, #0E271C 100%)",
                 "fg": "#FCF8EE", "muted": "#BCD5C6", "accent": "#E6C47A", "slot_border": "#DFBC72",
                 "rx": 8, "variant": "xmas_pine",
-                "kicker": "PINE & GOLD FOIL", "title": "XMAS '26", "script": "Peace & Joy", "year": "DEC 25",
+                "kicker": "PINE & GOLD", "title": "XMAS '26", "script": "Peace & Joy", "year": "DEC 25",
             },
             {
                 "bg_hex": "#FAF7F2",
                 "bg_css": "radial-gradient(circle at 50% 0%, #FFFFFF 0%, #F9F5EE 60%, #EFE8DC 100%)",
                 "fg": "#821D2A", "muted": "#506D5C", "accent": "#D4AE6A", "slot_border": "#DFC496",
-                "rx": 12, "variant": "xmas_ribbon",
-                "kicker": "WINTER SNOW STUDIO", "title": "MERRY CHRISTMAS 2026", "script": "Sweet December", "year": "2026",
+                "rx": 10, "variant": "xmas_ribbon",
+                "kicker": "SNOW STUDIO", "title": "XMAS '26", "script": "", "year": "2026",
             },
             {
                 "bg_hex": "#DDECF9",
@@ -251,7 +252,7 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "bg_css": "radial-gradient(circle at 80% 15%, #FFFDF8 0%, #F4ECE0 58%, #E7DAC4 100%)",
                 "fg": "#3B2820", "muted": "#876B52", "accent": "#C7994E", "slot_border": "#D6B47B",
                 "rx": 8, "variant": "xmas_luxury",
-                "kicker": "CHAMPAGNE NOEL", "title": "WARM & MERRY", "script": "Golden Holiday", "year": "2026",
+                "kicker": "CHAMPAGNE NOEL", "title": "MERRY CHRISTMAS 2026", "script": "Golden Holiday", "year": "2026",
             },
             {
                 "bg_hex": "#5E1522",
@@ -279,41 +280,40 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "bg_css": "linear-gradient(150deg, #FFFFFF 0%, #E7ECF2 50%, #D5DEE8 100%)",
                 "fg": "#1F2C3D", "muted": "#627387", "accent": "#9DB0C4", "slot_border": "#FFFFFF",
                 "rx": 6, "variant": "xmas_y2k_chrome",
-                "kicker": "SILVER FROST ARCHIVE", "title": "MERRY CHRISTMAS", "script": "Snowflakes", "year": "'26",
+                "kicker": "SILVER FROST ARCHIVE", "title": "MERRY CHRISTMAS 2026", "script": "Snowflakes", "year": "'26",
             },
             {
                 "bg_hex": "#214B39",
                 "bg_css": "radial-gradient(circle at 50% 0%, #2F6850 0%, #1F4736 60%, #143024 100%)",
                 "fg": "#FFFBF2", "muted": "#C2DBCE", "accent": "#EAC67C", "slot_border": "#E5BE71",
                 "rx": 8, "variant": "xmas_pine",
-                "kicker": "HOLLY & GOLD EDITION", "title": "MERRY CHRISTMAS 2026", "script": "Warm & Merry", "year": "DEC",
+                "kicker": "HOLLY & GOLD EDITION", "title": "MERRY CHRISTMAS 2026", "script": "", "year": "DEC",
             },
         ],
     },
     "tet": {
         "vn_name": "Tết",
-        "layout_schedule": LAYOUT_SCHEDULE,
         "styles": [
             {
                 "bg_hex": "#A61919",
                 "bg_css": "radial-gradient(circle at 50% 12%, #C92626 0%, #9E1717 55%, #710E0E 100%)",
                 "fg": "#FFF5DB", "muted": "#F7CCA8", "accent": "#F2C96B", "slot_border": "#EBC062",
                 "rx": 8, "variant": "tet_imperial",
-                "kicker": "HAPPY NEW YEAR 2027", "title": "TẾT ĐOÀN VIÊN", "script": "Xuân An Khang", "year": "2027",
-            },
-            {
-                "bg_hex": "#7D1418",
-                "bg_css": "radial-gradient(circle at 20% 85%, #A31D22 0%, #781317 55%, #510B0E 100%)",
-                "fg": "#FDEEC8", "muted": "#E8B7A5", "accent": "#E8BC5F", "slot_border": "#DEB054",
-                "rx": 6, "variant": "tet_lantern",
-                "kicker": "CHÚC MỪNG NĂM MỚI", "title": "XUÂN AN KHANG", "script": "Vạn Sự Như Ý", "year": "2027",
+                "kicker": "TẾT 2027", "title": "TẾT ĐOÀN VIÊN", "script": "Xuân An Khang", "year": "2027",
             },
             {
                 "bg_hex": "#FDF7E8",
                 "bg_css": "radial-gradient(circle at 50% 0%, #FFFFFF 0%, #FCF5E4 60%, #F2E5C9 100%)",
                 "fg": "#9A1919", "muted": "#967443", "accent": "#D6A144", "slot_border": "#E0B96B",
                 "rx": 10, "variant": "tet_mai_branch",
-                "kicker": "KEM NGÀ THANH LỊCH", "title": "HAPPY NEW YEAR 2027", "script": "Tết Bình An", "year": "2027",
+                "kicker": "XUÂN 2027", "title": "XUÂN AN KHANG", "script": "Tết Bình An", "year": "2027",
+            },
+            {
+                "bg_hex": "#7D1418",
+                "bg_css": "radial-gradient(circle at 20% 85%, #A31D22 0%, #781317 55%, #510B0E 100%)",
+                "fg": "#FDEEC8", "muted": "#E8B7A5", "accent": "#E8BC5F", "slot_border": "#DEB054",
+                "rx": 6, "variant": "tet_lantern",
+                "kicker": "NEW YEAR 2027", "title": "TẾT ĐOÀN VIÊN", "script": "", "year": "2027",
             },
             {
                 "bg_hex": "#FCECF0",
@@ -327,7 +327,7 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "bg_css": "linear-gradient(155deg, #F3FAF7 0%, #E0EFE9 55%, #CDE3DA 100%)",
                 "fg": "#184A3B", "muted": "#537C6D", "accent": "#D4A146", "slot_border": "#DFB86B",
                 "rx": 10, "variant": "tet_imperial",
-                "kicker": "NGỌC BÍCH ĐẦU XUÂN", "title": "VẠN SỰ NHƯ Ý", "script": "Xuân An Khang", "year": "2027",
+                "kicker": "NGỌC BÍCH ĐẦU XUÂN", "title": "HAPPY NEW YEAR 2027", "script": "Vạn Sự Như Ý", "year": "2027",
             },
             {
                 "bg_hex": "#C28E2F",
@@ -362,20 +362,33 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "bg_css": "radial-gradient(circle at 80% 80%, #ECF7F2 0%, #D5E8E0 58%, #C0DCD0 100%)",
                 "fg": "#1A4639", "muted": "#55796D", "accent": "#BE2E2E", "slot_border": "#D9A852",
                 "rx": 8, "variant": "tet_lantern",
-                "kicker": "XUÂN XANH NGỌC BÍCH", "title": "HAPPY NEW YEAR 2027", "script": "Tết Đoàn Viên", "year": "2027",
+                "kicker": "XUÂN XANH NGỌC BÍCH", "title": "HAPPY NEW YEAR 2027", "script": "", "year": "2027",
             },
         ],
     },
     "mid_autumn": {
         "vn_name": "Trung thu",
-        "layout_schedule": LAYOUT_SCHEDULE_ALT10,
         "styles": [
             {
                 "bg_hex": "#16203A",
                 "bg_css": "radial-gradient(circle at 50% 10%, #263866 0%, #16213D 55%, #0D1426 100%)",
                 "fg": "#FDF2D3", "muted": "#A7B7D6", "accent": "#F5C656", "slot_border": "#E5BA54",
                 "rx": 10, "variant": "moon_indigo",
-                "kicker": "MID-AUTUMN 2026", "title": "TRUNG THU", "script": "Đêm Hội Trăng Rằm", "year": "2026",
+                "kicker": "MID-AUTUMN", "title": "TRUNG THU", "script": "Đêm Hội Trăng Rằm", "year": "2026",
+            },
+            {
+                "bg_hex": "#AE4C2E",
+                "bg_css": "radial-gradient(circle at 50% 15%, #CB603D 0%, #A9482B 58%, #7E321B 100%)",
+                "fg": "#FFF7EB", "muted": "#F2C7B5", "accent": "#F8D27C", "slot_border": "#F0C66E",
+                "rx": 10, "variant": "moon_lantern",
+                "kicker": "TRUNG THU", "title": "MID-AUTUMN 2026", "script": "Ánh Trăng Ấm Áp", "year": "2026",
+            },
+            {
+                "bg_hex": "#FCF5E6",
+                "bg_css": "radial-gradient(circle at 50% 0%, #FFFFFF 0%, #FBF3E2 60%, #F0E2C5 100%)",
+                "fg": "#212E4B", "muted": "#826F53", "accent": "#D89A34", "slot_border": "#E1B86B",
+                "rx": 10, "variant": "moon_cloud",
+                "kicker": "FULL MOON", "title": "TRUNG THU", "script": "", "year": "2026",
             },
             {
                 "bg_hex": "#1E2B4D",
@@ -385,25 +398,11 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "kicker": "FULL MOON NIGHT", "title": "MID-AUTUMN 2026", "script": "Mùa Trăng Đoàn Viên", "year": "2026",
             },
             {
-                "bg_hex": "#AE4C2E",
-                "bg_css": "radial-gradient(circle at 50% 15%, #CB603D 0%, #A9482B 58%, #7E321B 100%)",
-                "fg": "#FFF7EB", "muted": "#F2C7B5", "accent": "#F8D27C", "slot_border": "#F0C66E",
-                "rx": 10, "variant": "moon_lantern",
-                "kicker": "ĐÈN LỒNG CAM ĐẤT", "title": "TRUNG THU", "script": "Ánh Trăng Ấm Áp", "year": "2026",
-            },
-            {
                 "bg_hex": "#452D20",
                 "bg_css": "radial-gradient(circle at 25% 15%, #61412F 0%, #432B1E 58%, #2B1A12 100%)",
                 "fg": "#FCF2E2", "muted": "#D3BCA5", "accent": "#EBB85E", "slot_border": "#C99B50",
                 "rx": 8, "variant": "moon_cloud",
                 "kicker": "NÂU GỖ TRẦM ẤM", "title": "TRUNG THU 2026", "script": "Đêm Trăng Thanh", "year": "2026",
-            },
-            {
-                "bg_hex": "#FCF5E6",
-                "bg_css": "radial-gradient(circle at 50% 0%, #FFFFFF 0%, #FBF3E2 60%, #F0E2C5 100%)",
-                "fg": "#212E4B", "muted": "#826F53", "accent": "#D89A34", "slot_border": "#E1B86B",
-                "rx": 12, "variant": "moon_cloud",
-                "kicker": "MOONBEAM CREAM", "title": "ĐÊM HỘI TRĂNG RẰM", "script": "Mid-Autumn Glow", "year": "2026",
             },
             {
                 "bg_hex": "#D47321",
@@ -438,23 +437,23 @@ THEME_CONFIGS: Dict[str, Dict[str, Any]] = {
                 "bg_css": "radial-gradient(circle at 20% 80%, #FFFDF8 0%, #F6EFE0 60%, #EAE0CA 100%)",
                 "fg": "#1C2842", "muted": "#7A7162", "accent": "#D49833", "slot_border": "#DFB86B",
                 "rx": 10, "variant": "moon_indigo",
-                "kicker": "STARLIGHT IVORY", "title": "TRUNG THU 2026", "script": "Mid-Autumn Memories", "year": "2026",
+                "kicker": "STARLIGHT IVORY", "title": "TRUNG THU 2026", "script": "", "year": "2026",
             },
         ],
     },
 }
 
 
-# ---------- Crisp Inline SVG Illustrations (positioned in safe margins) ----------
+# ---------- Crisp Inline SVG Illustrations (Respecting Safe Margin >= 35px) ----------
 
 def _svg_snowflake(cx: float, cy: float, r: float, color: str) -> str:
     lines = []
     for deg in (0, 60, 120):
         lines.append(
             f'<g transform="translate({cx},{cy}) rotate({deg})">'
-            f'<line x1="0" y1="{-r}" x2="0" y2="{r}" stroke="{color}" stroke-width="2.2" stroke-linecap="round"/>'
-            f'<polyline points="{-r*0.26},{-r*0.64} 0,{-r*0.44} {r*0.26},{-r*0.64}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
-            f'<polyline points="{-r*0.26},{r*0.64} 0,{r*0.44} {r*0.26},{r*0.64}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<line x1="0" y1="{-r}" x2="0" y2="{r}" stroke="{color}" stroke-width="2.1" stroke-linecap="round"/>'
+            f'<polyline points="{-r*0.26},{-r*0.64} 0,{-r*0.44} {r*0.26},{-r*0.64}" fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<polyline points="{-r*0.26},{r*0.64} 0,{r*0.44} {r*0.26},{r*0.64}" fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
             f'</g>'
         )
     lines.append(f'<circle cx="{cx}" cy="{cy}" r="{r*0.14}" fill="{color}"/>')
@@ -491,16 +490,16 @@ def _svg_blossom(cx: float, cy: float, r: float, petal: str, center: str) -> str
     return "".join(petals)
 
 
-def _svg_blossom_branch(x: float, y: float, flip: bool, branch_col: str, petal_col: str, center_col: str) -> str:
-    sx = -1 if flip else 1
+def _svg_blossom_branch(x: float, y: float, flip: bool, scale: float, branch_col: str, petal_col: str, center_col: str) -> str:
+    sx = -scale if flip else scale
     return (
-        f'<g transform="translate({x},{y}) scale({sx},1)">'
-        f'<path d="M 0 14 Q 36 -4, 88 8 Q 116 14, 142 0" fill="none" stroke="{branch_col}" stroke-width="2.6" stroke-linecap="round" opacity="0.72"/>'
-        f'<path d="M 48 4 Q 64 -16, 82 -20" fill="none" stroke="{branch_col}" stroke-width="2" stroke-linecap="round" opacity="0.65"/>'
-        f'{_svg_blossom(32, 4, 18, petal_col, center_col)}'
-        f'{_svg_blossom(82, -16, 13, petal_col, center_col)}'
-        f'{_svg_blossom(118, 7, 15, petal_col, center_col)}'
-        f'<circle cx="144" cy="-1" r="4.5" fill="{petal_col}"/>'
+        f'<g transform="translate({x},{y}) scale({sx},{scale})">'
+        f'<path d="M 0 12 Q 32 -4, 78 6 Q 104 12, 126 0" fill="none" stroke="{branch_col}" stroke-width="2.4" stroke-linecap="round" opacity="0.72"/>'
+        f'<path d="M 42 3 Q 56 -14, 72 -18" fill="none" stroke="{branch_col}" stroke-width="1.9" stroke-linecap="round" opacity="0.65"/>'
+        f'{_svg_blossom(28, 4, 16, petal_col, center_col)}'
+        f'{_svg_blossom(72, -14, 12, petal_col, center_col)}'
+        f'{_svg_blossom(104, 6, 14, petal_col, center_col)}'
+        f'<circle cx="128" cy="-1" r="4" fill="{petal_col}"/>'
         f'</g>'
     )
 
@@ -508,15 +507,13 @@ def _svg_blossom_branch(x: float, y: float, flip: bool, branch_col: str, petal_c
 def _svg_lantern(cx: float, cy: float, s: float, body_col: str, trim_col: str) -> str:
     return (
         f'<g transform="translate({cx},{cy}) scale({s})">'
-        f'<line x1="0" y1="-34" x2="0" y2="-18" stroke="{trim_col}" stroke-width="2"/>'
-        f'<rect x="-8" y="-19" width="16" height="5" rx="2" fill="{trim_col}"/>'
-        f'<ellipse cx="0" cy="0" rx="18" ry="15" fill="{body_col}" fill-opacity="0.22" stroke="{body_col}" stroke-width="2.2"/>'
-        f'<ellipse cx="0" cy="0" rx="9" ry="15" fill="none" stroke="{trim_col}" stroke-width="1.4" opacity="0.85"/>'
-        f'<line x1="0" y1="-15" x2="0" y2="15" stroke="{trim_col}" stroke-width="1.4" opacity="0.85"/>'
-        f'<rect x="-8" y="14" width="16" height="5" rx="2" fill="{trim_col}"/>'
-        f'<line x1="0" y1="19" x2="0" y2="34" stroke="{body_col}" stroke-width="2.2" stroke-linecap="round"/>'
-        f'<line x1="-4" y1="22" x2="-6" y2="32" stroke="{trim_col}" stroke-width="1.4" stroke-linecap="round"/>'
-        f'<line x1="4" y1="22" x2="6" y2="32" stroke="{trim_col}" stroke-width="1.4" stroke-linecap="round"/>'
+        f'<line x1="0" y1="-30" x2="0" y2="-16" stroke="{trim_col}" stroke-width="2"/>'
+        f'<rect x="-7" y="-17" width="14" height="5" rx="2" fill="{trim_col}"/>'
+        f'<ellipse cx="0" cy="0" rx="16" ry="14" fill="{body_col}" fill-opacity="0.22" stroke="{body_col}" stroke-width="2.2"/>'
+        f'<ellipse cx="0" cy="0" rx="8" ry="14" fill="none" stroke="{trim_col}" stroke-width="1.3" opacity="0.85"/>'
+        f'<line x1="0" y1="-14" x2="0" y2="14" stroke="{trim_col}" stroke-width="1.3" opacity="0.85"/>'
+        f'<rect x="-7" y="13" width="14" height="5" rx="2" fill="{trim_col}"/>'
+        f'<line x1="0" y1="18" x2="0" y2="30" stroke="{body_col}" stroke-width="2" stroke-linecap="round"/>'
         f'</g>'
     )
 
@@ -524,137 +521,149 @@ def _svg_lantern(cx: float, cy: float, s: float, body_col: str, trim_col: str) -
 def _svg_full_moon_cloud(cx: float, cy: float, r: float, moon_col: str, cloud_col: str) -> str:
     return (
         f'<g transform="translate({cx},{cy})">'
-        f'<circle cx="0" cy="0" r="{r*1.45}" fill="{moon_col}" opacity="0.16"/>'
+        f'<circle cx="0" cy="0" r="{r*1.42}" fill="{moon_col}" opacity="0.16"/>'
         f'<circle cx="0" cy="0" r="{r}" fill="{moon_col}"/>'
-        f'<path d="M {-r*1.3} {r*0.58} Q {-r*0.8} {r*0.18} {-r*0.2} {r*0.42} '
-        f'Q {r*0.4} {r*0.08} {r*1.1} {r*0.44} Q {r*1.5} {r*0.46} {r*1.5} {r*0.72} '
-        f'L {-r*1.3} {r*0.72} Z" fill="{cloud_col}" opacity="0.88"/>'
+        f'<path d="M {-r*1.25} {r*0.56} Q {-r*0.75} {r*0.18} {-r*0.18} {r*0.42} '
+        f'Q {r*0.38} {r*0.08} {r*1.05} {r*0.44} Q {r*1.45} {r*0.46} {r*1.45} {r*0.70} '
+        f'L {-r*1.25} {r*0.70} Z" fill="{cloud_col}" opacity="0.88"/>'
         f'</g>'
     )
 
 
-def _svg_asian_corners(color: str) -> str:
-    # Refined East Asian double-corner fret motif inside the outer border
-    m = 34
+def _svg_asian_corners(cw: int, ch: int, color: str) -> str:
+    m = 42  # >= 35px safe margin
     parts = []
     for (tx, ty, sx, sy) in [
         (m, m, 1, 1),
-        (OUT_W - m, m, -1, 1),
-        (m, OUT_H - m, 1, -1),
-        (OUT_W - m, OUT_H - m, -1, -1),
+        (cw - m, m, -1, 1),
+        (m, ch - m, 1, -1),
+        (cw - m, ch - m, -1, -1),
     ]:
         parts.append(
-            f'<g transform="translate({tx},{ty}) scale({sx},{sy})" fill="none" stroke="{color}" stroke-width="2">'
-            f'<path d="M 0 38 L 0 0 L 38 0"/>'
-            f'<path d="M 10 28 L 10 10 L 28 10"/>'
-            f'<rect x="10" y="10" width="8" height="8" fill="{color}" fill-opacity="0.28"/>'
+            f'<g transform="translate({tx},{ty}) scale({sx},{sy})" fill="none" stroke="{color}" stroke-width="1.9">'
+            f'<path d="M 0 32 L 0 0 L 32 0"/>'
+            f'<path d="M 9 23 L 9 9 L 23 9"/>'
+            f'<rect x="9" y="9" width="7" height="7" fill="{color}" fill-opacity="0.28"/>'
             f'</g>'
         )
     return "".join(parts)
 
 
-def _svg_film_sprockets(color: str) -> str:
+def _svg_film_sprockets(cw: int, ch: int, color: str) -> str:
+    # Positioned strictly inside >= 36px safe margin or classic edge inside 36px?
+    # Keep sprocket holes cleanly at x=36 (strip) / x=36 (sheet) so safe margin >= 35px is respected!
+    is_strip = cw <= 700
+    w_hole = 12 if is_strip else 20
+    h_hole = 20 if is_strip else 28
+    x_l = 36
+    x_r = cw - 36 - w_hole
     holes = []
-    for y in range(60, OUT_H - 50, 56):
-        holes.append(f'<rect x="20" y="{y}" width="22" height="30" rx="5" fill="{color}" opacity="0.22"/>')
-        holes.append(f'<rect x="{OUT_W - 42}" y="{y}" width="22" height="30" rx="5" fill="{color}" opacity="0.22"/>')
+    for y in range(60, ch - 60, 56):
+        holes.append(f'<rect x="{x_l}" y="{y}" width="{w_hole}" height="{h_hole}" rx="4" fill="{color}" opacity="0.22"/>')
+        holes.append(f'<rect x="{x_r}" y="{y}" width="{w_hole}" height="{h_hole}" rx="4" fill="{color}" opacity="0.22"/>')
     return "".join(holes)
 
 
-def _build_theme_decor_svg(category: str, st: Dict[str, Any], top_cy: int, bot_cy: int) -> str:
+def _build_theme_decor_svg(
+    category: str, cw: int, ch: int, st: Dict[str, Any], top_cy: int, bot_cy: int
+) -> str:
+    is_strip = cw <= 700
     accent = st["accent"]
     fg = st["fg"]
     bg_hex = st["bg_hex"]
     variant = st["variant"]
 
+    m_out = 36  # Strictly >= 35px safe margin!
+    m_in = 46
+    side_icon_x = 76 if is_strip else 108
+    icon_scale = 0.72 if is_strip else 1.0
+
     items: List[str] = []
 
     if variant == "vintage_film":
-        items.append(_svg_film_sprockets("#FFFFFF"))
-        items.append(f'<line x1="56" y1="32" x2="56" y2="{OUT_H-32}" stroke="{accent}" stroke-width="1.2" opacity="0.45"/>')
-        items.append(f'<line x1="{OUT_W-56}" y1="32" x2="{OUT_W-56}" y2="{OUT_H-32}" stroke="{accent}" stroke-width="1.2" opacity="0.45"/>')
+        items.append(_svg_film_sprockets(cw, ch, "#FFFFFF"))
+        line_x = 52 if is_strip else 66
+        items.append(f'<line x1="{line_x}" y1="{m_out}" x2="{line_x}" y2="{ch-m_out}" stroke="{accent}" stroke-width="1.2" opacity="0.45"/>')
+        items.append(f'<line x1="{cw-line_x}" y1="{m_out}" x2="{cw-line_x}" y2="{ch-m_out}" stroke="{accent}" stroke-width="1.2" opacity="0.45"/>')
     elif category == "daily":
-        # Double hairline editorial border + registration corner ticks
-        items.append(f'<rect x="26" y="26" width="{OUT_W-52}" height="{OUT_H-52}" rx="10" fill="none" stroke="{accent}" stroke-width="1.6" opacity="0.85"/>')
-        items.append(f'<rect x="36" y="36" width="{OUT_W-72}" height="{OUT_H-72}" rx="6" fill="none" stroke="{accent}" stroke-width="0.9" opacity="0.45"/>')
+        items.append(f'<rect x="{m_out}" y="{m_out}" width="{cw-2*m_out}" height="{ch-2*m_out}" rx="10" fill="none" stroke="{accent}" stroke-width="1.6" opacity="0.85"/>')
+        items.append(f'<rect x="{m_in}" y="{m_in}" width="{cw-2*m_in}" height="{ch-2*m_in}" rx="6" fill="none" stroke="{accent}" stroke-width="0.9" opacity="0.45"/>')
         if variant in ("romantic_blush", "soft_matcha"):
-            items.append(_svg_sparkle(108, top_cy, 12, accent))
-            items.append(_svg_sparkle(OUT_W - 108, top_cy, 12, accent))
-            items.append(_svg_sparkle(120, bot_cy, 14, accent))
-            items.append(_svg_sparkle(OUT_W - 120, bot_cy, 14, accent))
+            items.append(_svg_sparkle(side_icon_x, top_cy, 11 * icon_scale, accent))
+            items.append(_svg_sparkle(cw - side_icon_x, top_cy, 11 * icon_scale, accent))
+            items.append(_svg_sparkle(side_icon_x, bot_cy, 13 * icon_scale, accent))
+            items.append(_svg_sparkle(cw - side_icon_x, bot_cy, 13 * icon_scale, accent))
         else:
-            for (cx, cy) in [(62, top_cy), (OUT_W - 62, top_cy)]:
-                items.append(f'<line x1="{cx-10}" y1="{cy}" x2="{cx+10}" y2="{cy}" stroke="{accent}" stroke-width="1.4"/>')
-                items.append(f'<line x1="{cx}" y1="{cy-10}" x2="{cx}" y2="{cy+10}" stroke="{accent}" stroke-width="1.4"/>')
+            for (cx, cy) in [(side_icon_x, top_cy), (cw - side_icon_x, top_cy)]:
+                items.append(f'<line x1="{cx-9}" y1="{cy}" x2="{cx+9}" y2="{cy}" stroke="{accent}" stroke-width="1.4"/>')
+                items.append(f'<line x1="{cx}" y1="{cy-9}" x2="{cx}" y2="{cy+9}" stroke="{accent}" stroke-width="1.4"/>')
 
     elif category == "christmas":
-        items.append(f'<rect x="24" y="24" width="{OUT_W-48}" height="{OUT_H-48}" rx="12" fill="none" stroke="{accent}" stroke-width="2" opacity="0.85"/>')
-        items.append(f'<rect x="34" y="34" width="{OUT_W-68}" height="{OUT_H-68}" rx="8" fill="none" stroke="{accent}" stroke-width="1" stroke-dasharray="4 6" opacity="0.55"/>')
-        items.append(_svg_snowflake(96, top_cy, 25, accent))
-        items.append(_svg_snowflake(OUT_W - 96, top_cy, 25, accent))
-        items.append(_svg_sparkle(154, top_cy - 14, 10, fg))
-        items.append(_svg_sparkle(OUT_W - 154, top_cy + 12, 10, fg))
+        items.append(f'<rect x="{m_out}" y="{m_out}" width="{cw-2*m_out}" height="{ch-2*m_out}" rx="12" fill="none" stroke="{accent}" stroke-width="2" opacity="0.85"/>')
+        items.append(f'<rect x="{m_in}" y="{m_in}" width="{cw-2*m_in}" height="{ch-2*m_in}" rx="8" fill="none" stroke="{accent}" stroke-width="1" stroke-dasharray="4 6" opacity="0.55"/>')
+        items.append(_svg_snowflake(side_icon_x, top_cy, 22 * icon_scale, accent))
+        items.append(_svg_snowflake(cw - side_icon_x, top_cy, 22 * icon_scale, accent))
+        if not is_strip:
+            items.append(_svg_sparkle(side_icon_x + 54, top_cy - 12, 9, fg))
+            items.append(_svg_sparkle(cw - side_icon_x - 54, top_cy + 10, 9, fg))
         if variant == "xmas_ribbon":
-            items.append(_svg_ribbon_bow(118, bot_cy, 0.95, accent))
-            items.append(_svg_ribbon_bow(OUT_W - 118, bot_cy, 0.95, accent))
+            items.append(_svg_ribbon_bow(side_icon_x, bot_cy, 0.85 * icon_scale, accent))
+            items.append(_svg_ribbon_bow(cw - side_icon_x, bot_cy, 0.85 * icon_scale, accent))
         else:
-            items.append(_svg_snowflake(112, bot_cy, 26, accent))
-            items.append(_svg_snowflake(OUT_W - 112, bot_cy, 26, accent))
-            items.append(_svg_sparkle(168, bot_cy - 16, 9, accent))
-            items.append(_svg_sparkle(OUT_W - 168, bot_cy + 16, 9, accent))
+            items.append(_svg_snowflake(side_icon_x, bot_cy, 23 * icon_scale, accent))
+            items.append(_svg_snowflake(cw - side_icon_x, bot_cy, 23 * icon_scale, accent))
 
     elif category == "tet":
-        items.append(f'<rect x="24" y="24" width="{OUT_W-48}" height="{OUT_H-48}" rx="8" fill="none" stroke="{accent}" stroke-width="2.2" opacity="0.9"/>')
-        items.append(_svg_asian_corners(accent))
-        if variant == "tet_lantern":
-            items.append(_svg_lantern(106, top_cy + 4, 0.95, accent, fg))
-            items.append(_svg_lantern(OUT_W - 106, top_cy + 4, 0.95, accent, fg))
-            items.append(_svg_blossom(114, bot_cy, 22, accent, fg))
-            items.append(_svg_blossom(OUT_W - 114, bot_cy, 22, accent, fg))
+        items.append(f'<rect x="{m_out}" y="{m_out}" width="{cw-2*m_out}" height="{ch-2*m_out}" rx="8" fill="none" stroke="{accent}" stroke-width="2.1" opacity="0.9"/>')
+        items.append(_svg_asian_corners(cw, ch, accent))
+        if variant == "tet_lantern" or is_strip:
+            items.append(_svg_blossom(side_icon_x, top_cy, 18 * icon_scale, accent, fg))
+            items.append(_svg_blossom(cw - side_icon_x, top_cy, 18 * icon_scale, accent, fg))
+            if not is_strip:
+                items.append(_svg_lantern(side_icon_x + 48, top_cy + 4, 0.85, accent, fg))
+                items.append(_svg_lantern(cw - side_icon_x - 48, top_cy + 4, 0.85, accent, fg))
+            items.append(_svg_blossom(side_icon_x, bot_cy, 20 * icon_scale, accent, fg))
+            items.append(_svg_blossom(cw - side_icon_x, bot_cy, 20 * icon_scale, accent, fg))
         else:
-            items.append(_svg_blossom_branch(62, top_cy - 6, False, fg, accent, fg))
-            items.append(_svg_blossom_branch(OUT_W - 62, top_cy - 6, True, fg, accent, fg))
-            items.append(_svg_blossom(112, bot_cy, 23, accent, fg))
-            items.append(_svg_blossom(OUT_W - 112, bot_cy, 23, accent, fg))
-            items.append(_svg_sparkle(160, bot_cy - 12, 9, accent))
-            items.append(_svg_sparkle(OUT_W - 160, bot_cy - 12, 9, accent))
+            items.append(_svg_blossom_branch(72, top_cy - 6, False, 0.95, fg, accent, fg))
+            items.append(_svg_blossom_branch(cw - 72, top_cy - 6, True, 0.95, fg, accent, fg))
+            items.append(_svg_blossom(side_icon_x, bot_cy, 22, accent, fg))
+            items.append(_svg_blossom(cw - side_icon_x, bot_cy, 22, accent, fg))
 
     elif category == "mid_autumn":
-        items.append(f'<rect x="24" y="24" width="{OUT_W-48}" height="{OUT_H-48}" rx="12" fill="none" stroke="{accent}" stroke-width="1.8" opacity="0.82"/>')
-        items.append(f'<rect x="34" y="34" width="{OUT_W-68}" height="{OUT_H-68}" rx="8" fill="none" stroke="{accent}" stroke-width="0.9" opacity="0.42"/>')
-        items.append(_svg_full_moon_cloud(108, top_cy, 22, accent, bg_hex))
-        items.append(_svg_lantern(OUT_W - 106, top_cy + 4, 0.92, accent, fg))
-        items.append(_svg_sparkle(168, top_cy - 14, 11, accent))
-        items.append(_svg_sparkle(OUT_W - 166, top_cy + 12, 9, accent))
-        items.append(_svg_sparkle(112, bot_cy, 17, accent))
-        items.append(_svg_sparkle(OUT_W - 112, bot_cy, 17, accent))
-        items.append(_svg_sparkle(154, bot_cy - 18, 8, fg))
-        items.append(_svg_sparkle(OUT_W - 154, bot_cy + 18, 8, fg))
+        items.append(f'<rect x="{m_out}" y="{m_out}" width="{cw-2*m_out}" height="{ch-2*m_out}" rx="12" fill="none" stroke="{accent}" stroke-width="1.8" opacity="0.82"/>')
+        items.append(f'<rect x="{m_in}" y="{m_in}" width="{cw-2*m_in}" height="{ch-2*m_in}" rx="8" fill="none" stroke="{accent}" stroke-width="0.9" opacity="0.42"/>')
+        items.append(_svg_full_moon_cloud(side_icon_x, top_cy, 19 * icon_scale, accent, bg_hex))
+        items.append(_svg_lantern(cw - side_icon_x, top_cy + 2, 0.85 * icon_scale, accent, fg))
+        items.append(_svg_sparkle(side_icon_x, bot_cy, 16 * icon_scale, accent))
+        items.append(_svg_sparkle(cw - side_icon_x, bot_cy, 16 * icon_scale, accent))
 
     return "".join(items)
 
 
 def _build_frame_html(
     category: str,
-    idx_1based: int,
+    cw: int,
+    ch: int,
     st: Dict[str, Any],
     rects: List[Tuple[int, int, int, int]],
     layout_tag: str,
 ) -> str:
+    is_strip = cw <= 700
     rx = int(st.get("rx", 8))
     min_y = min(y for (_, y, _, _) in rects)
     max_y = max(y + sh for (_, y, _, sh) in rects)
-    top_cy = max(68, min_y // 2 + 8)
-    bot_space = OUT_H - max_y
-    bot_cy = min(OUT_H - 82, max_y + bot_space // 2)
 
-    # Exact transparent cutout mask (<mask id="slotCutouts">)
+    # Strictly respect Safe Margin >= 35px for top header & bottom footer!
+    top_cy = max(SAFE_MARGIN + 36, min_y // 2 + 8)
+    bot_space = ch - max_y
+    bot_cy = min(ch - SAFE_MARGIN - 54, max_y + bot_space // 2)
+
     cutout_rects = "\n".join(
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" ry="{rx}" fill="black" />'
         for (x, y, w, h) in rects
     )
 
-    # Crisp outer hairline borders drawn strictly OUTSIDE each transparent cutout
     slot_outlines = []
     for i, (x, y, w, h) in enumerate(rects, 1):
         slot_outlines.append(
@@ -664,25 +673,39 @@ def _build_frame_html(
         if st["variant"] == "vintage_film":
             slot_outlines.append(
                 f'<text x="{x+w-4}" y="{y-6}" text-anchor="end" fill="{st["accent"]}" '
-                f'font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="700" letter-spacing="1.5">{i:02d}A</text>'
+                f'font-family="Plus Jakarta Sans, sans-serif" font-size="12" font-weight="700" letter-spacing="1.4">{i:02d}A</text>'
             )
 
-    decor_svg = _build_theme_decor_svg(category, st, top_cy, bot_cy)
+    decor_svg = _build_theme_decor_svg(category, cw, ch, st, top_cy, bot_cy)
 
     kicker = html_lib.escape(st["kicker"])
     title = html_lib.escape(st["title"])
     script_txt = html_lib.escape(st.get("script") or "")
-    meta_line = html_lib.escape(f"PHOTOBOOTH STUDIO  •  {len(rects)} CUTS ({layout_tag})  •  {st['year']}")
+    fmt_label = "2×6 STRIP" if is_strip else "4×6 STUDIO"
+    meta_line = html_lib.escape(f"{fmt_label}  •  {len(rects)} CUTS ({layout_tag})  •  {st['year']}")
 
-    # Choose editorial typography stack cleanly per theme
     title_font = "'Playfair Display', Georgia, serif"
-    if category == "daily" and st["variant"] in ("gallery_mat", "magazine_spread", "noir_label"):
+    if category == "daily" and st["variant"] in ("gallery_mat", "magazine_spread"):
         title_font = "'Cormorant Garamond', 'Playfair Display', serif"
 
-    title_size = "46px" if bot_space >= 165 else "36px"
+    if is_strip:
+        header_side = 104
+        header_fs = "15px"
+        footer_side = 56
+        title_fs = "34px" if bot_space >= 200 else "28px"
+        meta_fs = "11.5px"
+        script_fs = "25px"
+    else:
+        header_side = 150
+        header_fs = "21px"
+        footer_side = 150
+        title_fs = "46px" if bot_space >= 170 else "34px"
+        meta_fs = "15.5px"
+        script_fs = "30px"
+
     script_block = (
         f'<div class="bot-script">{script_txt}</div>'
-        if (script_txt and bot_space >= 175)
+        if (script_txt and bot_space >= 180)
         else ""
     )
 
@@ -696,18 +719,17 @@ def _build_frame_html(
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
-      width: {OUT_W}px;
-      height: {OUT_H}px;
+      width: {cw}px;
+      height: {ch}px;
       overflow: hidden;
       background: transparent !important;
     }}
     .stage {{
       position: relative;
-      width: {OUT_W}px;
-      height: {OUT_H}px;
+      width: {cw}px;
+      height: {ch}px;
       background: transparent;
     }}
-    /* Masked surface: gradient + tactile fine-art grain + typography, cleanly punched with alpha=0 holes */
     .masked-surface {{
       position: absolute;
       inset: 0;
@@ -718,33 +740,33 @@ def _build_frame_html(
     .grain-layer {{
       position: absolute;
       inset: 0;
-      opacity: 0.048;
+      opacity: 0.046;
       mix-blend-mode: multiply;
       pointer-events: none;
     }}
     .top-header {{
       position: absolute;
-      left: 140px;
-      right: 140px;
-      top: {top_cy - 22}px;
-      height: 44px;
+      left: {header_side}px;
+      right: {header_side}px;
+      top: {top_cy - 20}px;
+      height: 40px;
       display: flex;
       align-items: center;
       justify-content: center;
       font-family: 'Be Vietnam Pro', 'Plus Jakarta Sans', sans-serif;
-      font-size: 21px;
+      font-size: {header_fs};
       font-weight: 700;
-      letter-spacing: 0.22em;
+      letter-spacing: 0.20em;
       color: {st["muted"]};
       text-transform: uppercase;
       white-space: nowrap;
     }}
     .bot-footer {{
       position: absolute;
-      left: 150px;
-      right: 150px;
-      top: {max_y + 10}px;
-      bottom: 34px;
+      left: {footer_side}px;
+      right: {footer_side}px;
+      top: {max_y + 8}px;
+      bottom: {SAFE_MARGIN + 8}px;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -754,24 +776,24 @@ def _build_frame_html(
     }}
     .bot-script {{
       font-family: 'Dancing Script', cursive;
-      font-size: 30px;
+      font-size: {script_fs};
       font-weight: 600;
       color: {st["accent"]};
       line-height: 1.05;
     }}
     .bot-title {{
       font-family: {title_font};
-      font-size: {title_size};
+      font-size: {title_fs};
       font-weight: 700;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.04em;
       color: {st["fg"]};
-      line-height: 1.1;
+      line-height: 1.12;
     }}
     .bot-meta {{
       font-family: 'Be Vietnam Pro', 'Plus Jakarta Sans', sans-serif;
-      font-size: 16px;
+      font-size: {meta_fs};
       font-weight: 600;
-      letter-spacing: 0.20em;
+      letter-spacing: 0.16em;
       color: {st["muted"]};
       margin-top: 4px;
       text-transform: uppercase;
@@ -779,19 +801,18 @@ def _build_frame_html(
     .svg-overlay {{
       position: absolute;
       inset: 0;
-      width: {OUT_W}px;
-      height: {OUT_H}px;
+      width: {cw}px;
+      height: {ch}px;
       pointer-events: none;
     }}
   </style>
 </head>
 <body>
   <div class="stage">
-    <!-- Hidden SVG Mask Definition -->
     <svg width="0" height="0" style="position:absolute;">
       <defs>
-        <mask id="slotCutouts" maskUnits="userSpaceOnUse" x="0" y="0" width="{OUT_W}" height="{OUT_H}">
-          <rect x="0" y="0" width="{OUT_W}" height="{OUT_H}" fill="white" />
+        <mask id="slotCutouts" maskUnits="userSpaceOnUse" x="0" y="0" width="{cw}" height="{ch}">
+          <rect x="0" y="0" width="{cw}" height="{ch}" fill="white" />
           {cutout_rects}
         </mask>
         <filter id="paperNoise">
@@ -800,12 +821,11 @@ def _build_frame_html(
       </defs>
     </svg>
 
-    <!-- Main Masked Frame Surface -->
     <div class="masked-surface">
-      <svg class="grain-layer" width="{OUT_W}" height="{OUT_H}">
+      <svg class="grain-layer" width="{cw}" height="{ch}">
         <rect width="100%" height="100%" filter="url(#paperNoise)" />
       </svg>
-      <svg class="svg-overlay" viewBox="0 0 {OUT_W} {OUT_H}">
+      <svg class="svg-overlay" viewBox="0 0 {cw} {ch}">
         {decor_svg}
       </svg>
       <div class="top-header">{kicker}</div>
@@ -816,8 +836,7 @@ def _build_frame_html(
       </div>
     </div>
 
-    <!-- Unmasked Crisp Slot Outlines (drawn strictly outside the transparent holes) -->
-    <svg class="svg-overlay" viewBox="0 0 {OUT_W} {OUT_H}">
+    <svg class="svg-overlay" viewBox="0 0 {cw} {ch}">
       {"".join(slot_outlines)}
     </svg>
   </div>
@@ -825,27 +844,30 @@ def _build_frame_html(
 </html>"""
 
 
-# ---------- Manifest Builder (Shared by Renderer & Pure-Python DB Seeder) ----------
+# ---------- Manifest Builder (Shared by Playwright Renderer & Pure-Python DB Seeder) ----------
 
 def build_40_frame_specs() -> List[Dict[str, Any]]:
     specs: List[Dict[str, Any]] = []
     for category, cfg in THEME_CONFIGS.items():
         vn_name = cfg["vn_name"]
-        schedule = cfg["layout_schedule"]
         styles = cfg["styles"]
         for i in range(10):
             idx = i + 1
-            shot_count, layout_tag, layout_fn = schedule[i]
+            lay = LAYOUT_SCHEDULE[i]
+            cw, ch, fmt = lay["w"], lay["h"], lay["fmt"]
+            shot_count, layout_tag = lay["shots"], lay["tag"]
             st = styles[i]
-            rects = layout_fn()
+            rects = lay["fn"]()
             assert len(rects) == shot_count
+
+            fmt_suffix = " (Strip)" if fmt == "strip_2x6" else ""
             norm_slots = [
                 {
                     "index": s_i + 1,
-                    "x": round(x / float(OUT_W), 6),
-                    "y": round(y / float(OUT_H), 6),
-                    "w": round(sw / float(OUT_W), 6),
-                    "h": round(sh / float(OUT_H), 6),
+                    "x": round(x / float(cw), 6),
+                    "y": round(y / float(ch), 6),
+                    "w": round(sw / float(cw), 6),
+                    "h": round(sh / float(ch), 6),
                     "border_radius": int(st.get("rx", 8)),
                 }
                 for s_i, (x, y, sw, sh) in enumerate(rects)
@@ -853,8 +875,11 @@ def build_40_frame_specs() -> List[Dict[str, Any]]:
             specs.append({
                 "frame_id": f"tpl_{category}_{idx:02d}",
                 "filename": f"tpl_{category}_{idx:02d}.png",
-                "name": f"{vn_name} {idx:02d} - {shot_count} ảnh",
+                "name": f"{vn_name} {idx:02d} - {shot_count} ảnh{fmt_suffix}",
                 "category": category,
+                "format_type": fmt,
+                "width": cw,
+                "height": ch,
                 "idx": idx,
                 "shot_count": shot_count,
                 "layout_tag": layout_tag,
@@ -870,7 +895,7 @@ def build_40_frame_specs() -> List[Dict[str, Any]]:
 
 def seed_test_frames_db(clean_old_first: bool = False) -> List[Dict[str, Any]]:
     """
-    Idempotently seed all 40 boutique frames into PostgreSQL/SQLite without requiring Playwright.
+    Idempotently seed all 40 mall-standard frames (12 strip_2x6 + 28 sheet_4x6) into DB.
     Never touches Admin-uploaded custom frames (`is_default == False` or non-`tpl_` IDs).
     """
     ensure_directories()
@@ -887,7 +912,6 @@ def seed_test_frames_db(clean_old_first: bool = False) -> List[Dict[str, Any]]:
                 db.delete(r)
             db.commit()
     else:
-        # Remove only orphaned `tpl_*` records that are no longer in the 40-spec catalog
         with SessionLocal() as db:
             old_rows = db.query(Frame).filter(Frame.id.like("tpl_%")).all()
             for r in old_rows:
@@ -906,12 +930,13 @@ def seed_test_frames_db(clean_old_first: bool = False) -> List[Dict[str, Any]]:
             filename=sp["filename"],
             slots=sp["slots"],
             bg_color=sp["bg_color"],
-            width=OUT_W,
-            height=OUT_H,
+            width=sp["width"],
+            height=sp["height"],
             price=0,
             is_premium=False,
             includes_video=(sp["shot_count"] >= 6),
             category=sp["category"],
+            format_type=sp["format_type"],
         )
         seeded.append(rec)
 
@@ -920,7 +945,6 @@ def seed_test_frames_db(clean_old_first: bool = False) -> List[Dict[str, Any]]:
     return seeded
 
 
-# Backwards-compatible alias called by app.py lifespan
 def generate_and_seed_test_frames(
     force_regen: bool = False,
     upload_to_cloudinary: bool = False,
@@ -937,7 +961,7 @@ def _find_chrome_executable() -> Optional[str]:
         os.environ.get("CHROME_EXECUTABLE_PATH", "").strip(),
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         "/usr/bin/chromium",
         "/usr/bin/google-chrome",
     ]
@@ -949,8 +973,8 @@ def _find_chrome_executable() -> Optional[str]:
 
 def render_all_40_frames_playwright(clean_old_first: bool = True) -> List[Dict[str, Any]]:
     """
-    Render all 40 boutique HTML/CSS/SVG + Google Fonts templates to 1200×1800 RGBA PNGs
-    with `omit_background=True` using Playwright headless Chromium, then seed DB.
+    Render all 40 boutique HTML/CSS/SVG + Google Fonts templates at exact 600×1800 & 1200×1800
+    RGBA PNG with `omit_background=True` via Playwright headless Chromium, then seed DB.
     """
     from playwright.sync_api import sync_playwright
 
@@ -963,29 +987,27 @@ def render_all_40_frames_playwright(clean_old_first: bool = True) -> List[Dict[s
 
     specs = build_40_frame_specs()
     exe_path = _find_chrome_executable()
-
     launch_kwargs: Dict[str, Any] = {"headless": True}
     if exe_path:
         launch_kwargs["executable_path"] = exe_path
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch_kwargs)
-        context = browser.new_context(
-            viewport={"width": OUT_W, "height": OUT_H},
-            device_scale_factor=1,
-        )
+        context = browser.new_context(viewport={"width": 1200, "height": 1800}, device_scale_factor=1)
         page = context.new_page()
 
         for i, sp in enumerate(specs, 1):
+            cw, ch = sp["width"], sp["height"]
+            page.set_viewport_size({"width": cw, "height": ch})
             html_doc = _build_frame_html(
                 category=sp["category"],
-                idx_1based=sp["idx"],
+                cw=cw,
+                ch=ch,
                 st=sp["style"],
                 rects=sp["rects"],
                 layout_tag=sp["layout_tag"],
             )
             page.set_content(html_doc, wait_until="networkidle", timeout=30000)
-            # Wait for Google Fonts to finish loading for crisp typography
             page.evaluate("async () => { await document.fonts.ready; }")
 
             dest = FRAMES_DIR / sp["filename"]
@@ -993,9 +1015,9 @@ def render_all_40_frames_playwright(clean_old_first: bool = True) -> List[Dict[s
                 path=str(dest),
                 type="png",
                 omit_background=True,
-                clip={"x": 0, "y": 0, "width": OUT_W, "height": OUT_H},
+                clip={"x": 0, "y": 0, "width": cw, "height": ch},
             )
-            print(f"[{i:02d}/40] Rendered {sp['filename']} ({sp['name']})")
+            print(f"[{i:02d}/40] Rendered {sp['filename']} ({cw}x{ch} {sp['format_type']} • {sp['name']})")
 
         context.close()
         browser.close()
@@ -1004,7 +1026,7 @@ def render_all_40_frames_playwright(clean_old_first: bool = True) -> List[Dict[s
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Boutique HTML/CSS/SVG + Playwright 40-frame generator & seeder")
+    parser = argparse.ArgumentParser(description="Mall-Standard 300 DPI HTML/CSS/SVG + Playwright 40-frame generator")
     parser.add_argument("--render", action="store_true", help="Render all 40 RGBA PNG frames via Playwright Chromium")
     parser.add_argument("--seed-only", action="store_true", help="Only idempotently seed DB from existing PNG files")
     args = parser.parse_args()
@@ -1014,11 +1036,13 @@ def main() -> None:
     else:
         res = render_all_40_frames_playwright(clean_old_first=True)
 
-    by_cat: Dict[str, int] = {}
+    summary: Dict[str, Dict[str, int]] = {}
     for r in res:
         c = r.get("category", "daily")
-        by_cat[c] = by_cat.get(c, 0) + 1
-    print(f"Done! Seeded {len(res)} boutique frames: {by_cat}")
+        f = r.get("format_type", "sheet_4x6")
+        summary.setdefault(c, {"strip_2x6": 0, "sheet_4x6": 0})
+        summary[c][f] = summary[c].get(f, 0) + 1
+    print(f"Done! Seeded {len(res)} mall-standard frames: {summary}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 (() => {
-  const OUT_W = 1200;
-  const OUT_H = 1800;
+  let OUT_W = 1200;
+  let OUT_H = 1800;
 
   const SAMPLE_COLORS = [
     "linear-gradient(135deg, #f43f5e, #fb923c)",
@@ -48,6 +48,7 @@
 
   // DOM: Visual Editor
   const editorModeTitle = document.getElementById("editorModeTitle");
+  const editorSizePill = document.getElementById("editorSizePill");
   const editorStage = document.getElementById("editorStage");
   const stageBgLayer = document.getElementById("stageBgLayer");
   const stageSampleLayer = document.getElementById("stageSampleLayer");
@@ -198,6 +199,19 @@
   }
 
   // ---------- Render Editor Stage ----------
+  function syncEditorStageDimensions(w, h) {
+    OUT_W = Number(w) <= 700 ? 600 : 1200;
+    OUT_H = Number(h) || 1800;
+    const isStrip = OUT_W <= 700;
+    editorStage.style.aspectRatio = isStrip ? "1 / 3" : "2 / 3";
+    editorStage.style.maxWidth = isStrip ? "230px" : "420px";
+    editorSizePill.textContent = isStrip ? "Khổ chuẩn 600×1800px (2×6 Strip)" : "Khổ chuẩn 1200×1800px (4×6)";
+    inpX.max = String(OUT_W);
+    inpW.max = String(OUT_W);
+    inpY.max = String(OUT_H);
+    inpH.max = String(OUT_H);
+  }
+
   function renderStage() {
     stageBgLayer.style.backgroundColor = state.showSamples ? state.bgColor : "transparent";
 
@@ -529,6 +543,7 @@
       if (!res.ok) throw new Error(data.detail || "Không thể xử lý ảnh khung");
 
       state.previewImageUrl = data.preview_data_url;
+      syncEditorStageDimensions(data.width || 1200, data.height || 1800);
 
       // Turn off sample photos overlay so Admin clearly sees the grey-white checkerboard through transparent holes
       state.showSamples = false;
@@ -682,6 +697,7 @@
     btnSaveFrame.textContent = "💾 LƯU KHUNG ẢNH MỚI";
     frameNameInput.value = "";
     frameCategorySelect.value = "daily";
+    syncEditorStageDimensions(1200, 1800);
     frameBgColor.value = "#ffffff";
     frameBgColorText.textContent = "#ffffff";
     framePriceInput.value = "0";
@@ -716,6 +732,7 @@
     btnSaveFrame.textContent = "💾 CẬP NHẬT KHUNG ẢNH";
     frameNameInput.value = fr.name;
     frameCategorySelect.value = fr.category || "daily";
+    syncEditorStageDimensions(fr.width || 1200, fr.height || 1800);
     frameBgColor.value = state.bgColor;
     frameBgColorText.textContent = state.bgColor;
     framePriceInput.value = String(fr.price || 0);
@@ -865,9 +882,19 @@
       img.loading = "lazy";
       wrap.appendChild(img);
 
+      const badgesRow = document.createElement("div");
+      badgesRow.className = "saved-frame-badges";
+
       const catBadge = document.createElement("span");
       catBadge.className = `frame-cat-badge cat-${catId}`;
       catBadge.textContent = catLabel;
+
+      const isStrip = fr.format_type === "strip_2x6" || Number(fr.width || 1200) <= 700;
+      const sizeBadge = document.createElement("span");
+      sizeBadge.className = "frame-size-badge" + (isStrip ? " is-strip" : "");
+      sizeBadge.textContent = isStrip ? "600×1800" : "1200×1800";
+
+      badgesRow.append(catBadge, sizeBadge);
 
       const title = document.createElement("div");
       title.className = "frame-card-title";
@@ -938,7 +965,7 @@
       });
 
       actions.append(editBtn, delBtn);
-      card.append(wrap, catBadge, title, sub, catSel, actions);
+      card.append(wrap, badgesRow, title, sub, catSel, actions);
       savedFramesGrid.appendChild(card);
     });
   }

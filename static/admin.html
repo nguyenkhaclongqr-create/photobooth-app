@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261221c" />
-  <link rel="stylesheet" href="/static/css/admin.css?v=20261221c" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261221d" />
+  <link rel="stylesheet" href="/static/css/admin.css?v=20261221d" />
 </head>
 <body>
   <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
@@ -148,7 +148,7 @@
                 <input type="checkbox" id="chkSnapGrid" checked />
                 Hít lưới (10px)
               </label>
-              <span class="pill" style="font-size:12px;">Khổ chuẩn 1200×1800px</span>
+              <span class="pill" id="editorSizePill" style="font-size:12px;">Khổ chuẩn 1200×1800px (4×6)</span>
             </div>
 
             <div class="editor-stage" id="editorStage">
@@ -186,7 +186,7 @@
             </div>
 
             <div class="form-group">
-              <label class="form-label">2. Tải lên ảnh khung (PNG trong suốt hoặc JPG/PNG có ô xanh lá #00FF00 — tỷ lệ 2:3)</label>
+              <label class="form-label">2. Tải lên ảnh khung (PNG trong suốt hoặc JPG/PNG có ô xanh lá #00FF00 — khổ 600×1800 hoặc 1200×1800)</label>
               <div class="dropzone" id="pngDropzone">
                 <strong>📁 Bấm để chọn file khung (PNG / JPG) hoặc kéo thả vào đây</strong>
                 <small id="uploadFileName">Hỗ trợ PNG trong suốt sẵn hoặc khung JPG/PNG có ô xanh lá (#00FF00)</small>
@@ -503,6 +503,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/admin.js?v=20261221c"></script>
+  <script src="/static/js/admin.js?v=20261221d"></script>
 </body>
 </html>

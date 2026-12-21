@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261221c" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261221d" />
 </head>
 <body>
 
@@ -412,7 +412,7 @@
           </div>
         </div>
         <div class="qr-panel">
-          <span class="pill ready">✓ 1200×1800px (300 DPI) + Boomerang Story</span>
+          <span class="pill ready" id="exportSizePill">✓ 1200×1800px (300 DPI) + Boomerang Story</span>
           <h3 style="margin:4px 0 0; font-size:19px;">Quét mã QR để tải ảnh &amp; GIF về điện thoại</h3>
           <p style="margin:0; font-size:13px; color:var(--text-muted);">
             Mở camera điện thoại quét mã bên dưới — đã tự động lưu vào <strong>Album của tôi</strong>!
@@ -423,6 +423,7 @@
           <div class="qr-url" id="exportQrUrl"></div>
           <div class="qr-actions">
             <a class="btn btn-primary" id="btnDirectDownload" href="#" download>⬇️ Tải Ảnh nét cao (300 DPI)</a>
+            <a class="btn hidden" id="btnPrintSheetDownload" href="#" download>🖨️ Tải bản in ghép đôi 2 dải (1200×1800)</a>
             <a class="btn btn-success hidden" id="btnMp4Download" href="#" download>🎬 Tải Video MP4 (Edit CapCut)</a>
             <a class="btn btn-accent" id="btnGifDownload" href="#" download>🎞️ Tải Boomerang GIF (Story/TikTok)</a>
             <button class="btn" id="btnPrintPhoto" type="button">🖨️ In ảnh ngay</button>
@@ -496,6 +497,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261221c"></script>
+  <script src="/static/js/client.js?v=20261221d"></script>
 </body>
 </html>
