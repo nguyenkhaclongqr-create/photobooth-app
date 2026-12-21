@@ -25,6 +25,12 @@ from services.compositor import (
     compose_photobooth_image,
     generate_qr_data_uri,
 )
+from services.database import (
+    authenticate_local_user,
+    init_db,
+    register_local_user,
+    upsert_google_user,
+)
 from services.mock_camera import ensure_default_frames, generate_mock_session
 from services.storage import (
     BASE_DIR,
@@ -107,6 +113,7 @@ async def lifespan(app: FastAPI):
     global _event_loop
     _event_loop = asyncio.get_running_loop()
     ensure_directories()
+    init_db()
     ensure_default_frames()
     if not scan_sessions():
         generate_mock_session(photo_count=6)
@@ -204,7 +211,7 @@ def _resolve_auto_base_url(request: Request) -> str:
 
 def _get_session_user(request: Request) -> Optional[Dict[str, Any]]:
     user = request.session.get("user")
-    if isinstance(user, dict) and user.get("id") and user.get("email"):
+    if isinstance(user, dict) and user.get("id") and (user.get("email") or user.get("identifier")):
         return user
     return None
 
@@ -215,9 +222,49 @@ def require_google_user(request: Request) -> Dict[str, Any]:
     if not user:
         raise HTTPException(
             status_code=401,
-            detail="Vui lòng đăng nhập bằng tài khoản Google để sử dụng tính năng này.",
+            detail="Vui lòng đăng nhập tài khoản để sử dụng tính năng này.",
         )
     return user
+
+
+class RegisterPayload(BaseModel):
+    full_name: str
+    identifier: str  # Email or MSSV
+    password: str
+
+
+class LocalLoginPayload(BaseModel):
+    identifier: str  # Email or MSSV
+    password: str
+
+
+@app.post("/auth/register")
+async def auth_register(payload: RegisterPayload, request: Request):
+    try:
+        session_user = register_local_user(
+            full_name=payload.full_name,
+            identifier=payload.identifier,
+            password=payload.password,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    request.session["user"] = session_user
+    return {"ok": True, "user": session_user}
+
+
+@app.post("/auth/login-local")
+async def auth_login_local(payload: LocalLoginPayload, request: Request):
+    try:
+        session_user = authenticate_local_user(
+            identifier=payload.identifier,
+            password=payload.password,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    request.session["user"] = session_user
+    return {"ok": True, "user": session_user}
 
 
 def _is_oauth_configured() -> bool:
@@ -255,12 +302,13 @@ async def auth_callback(request: Request):
         if not userinfo or not userinfo.get("email"):
             return RedirectResponse(url="/?auth_error=missing_profile", status_code=302)
 
-        request.session["user"] = {
-            "id": str(userinfo.get("sub") or userinfo.get("email")),
-            "email": str(userinfo.get("email")).lower(),
-            "name": str(userinfo.get("name") or userinfo.get("email").split("@")[0]),
-            "picture": str(userinfo.get("picture") or ""),
-        }
+        session_user = upsert_google_user(
+            google_id=str(userinfo.get("sub") or userinfo.get("email")),
+            email=str(userinfo.get("email")).lower(),
+            full_name=str(userinfo.get("name") or userinfo.get("email").split("@")[0]),
+            avatar_url=str(userinfo.get("picture") or ""),
+        )
+        request.session["user"] = session_user
         return RedirectResponse(url="/", status_code=302)
     except Exception:
         return RedirectResponse(url="/?auth_error=oauth_failed", status_code=302)
@@ -750,8 +798,8 @@ async def api_export(
         frame_name=frame["name"],
         session_id=payload.session_id,
         user_id=user["id"],
-        user_email=user["email"],
-        user_name=user["name"],
+        user_email=user.get("email") or user.get("identifier", ""),
+        user_name=user.get("name", ""),
         footer_text=payload.footer_text,
     )
 
@@ -765,7 +813,11 @@ async def api_user_album(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    items = list_user_exports(user["id"], user["email"])
+    items = list_user_exports(
+        user["id"],
+        user.get("email") or user.get("identifier", ""),
+        user.get("google_id", ""),
+    )
     return {
         "ok": True,
         "count": len(items),
@@ -778,7 +830,12 @@ async def api_delete_album_item(
     export_id: str,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    ok = delete_user_export(export_id, user["id"], user["email"])
+    ok = delete_user_export(
+        export_id,
+        user["id"],
+        user.get("email") or user.get("identifier", ""),
+        user.get("google_id", ""),
+    )
     if not ok:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh trong Album của bạn")
     return {"ok": True}

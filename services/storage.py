@@ -260,20 +260,28 @@ def get_export(export_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def list_user_exports(user_id: str, user_email: str = "") -> List[Dict[str, Any]]:
-    """Return all exports owned by a specific Google user, newest first."""
+def _matches_owner(rec: Dict[str, Any], user_id: str, user_email: str = "", google_id: str = "") -> bool:
     uid = str(user_id or "").strip()
     email = str(user_email or "").strip().lower()
-    if not uid and not email:
+    gid = str(google_id or "").strip()
+    rec_uid = str(rec.get("user_id") or "")
+    rec_email = str(rec.get("user_email") or "").lower()
+    return bool(
+        (uid and rec_uid == uid)
+        or (gid and rec_uid == gid)
+        or (email and rec_email == email)
+    )
+
+
+def list_user_exports(user_id: str, user_email: str = "", google_id: str = "") -> List[Dict[str, Any]]:
+    """Return all exports owned by a specific user (Google or Local account), newest first."""
+    if not any((user_id, user_email, google_id)):
         return []
     with _lock:
         exports = _read_json(EXPORTS_JSON, {})
         items = []
         for rec in exports.values():
-            rec_uid = str(rec.get("user_id") or "")
-            rec_email = str(rec.get("user_email") or "").lower()
-            matched = (uid and rec_uid == uid) or (email and rec_email == email)
-            if not matched:
+            if not _matches_owner(rec, user_id, user_email, google_id):
                 continue
             if not (EXPORTS_DIR / rec.get("filename", "")).exists():
                 continue
@@ -282,17 +290,13 @@ def list_user_exports(user_id: str, user_email: str = "") -> List[Dict[str, Any]
         return items
 
 
-def delete_user_export(export_id: str, user_id: str, user_email: str = "") -> bool:
-    uid = str(user_id or "").strip()
-    email = str(user_email or "").strip().lower()
+def delete_user_export(export_id: str, user_id: str, user_email: str = "", google_id: str = "") -> bool:
     with _lock:
         exports = _read_json(EXPORTS_JSON, {})
         rec = exports.get(export_id)
         if not rec:
             return False
-        rec_uid = str(rec.get("user_id") or "")
-        rec_email = str(rec.get("user_email") or "").lower()
-        if not ((uid and rec_uid == uid) or (email and rec_email == email)):
+        if not _matches_owner(rec, user_id, user_email, google_id):
             return False
         exports.pop(export_id, None)
         _write_json(EXPORTS_JSON, exports)

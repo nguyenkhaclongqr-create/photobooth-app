@@ -8,19 +8,63 @@
 </head>
 <body>
 
-  <!-- MANDATORY GOOGLE LOGIN GATE (NO GUEST MODE) -->
+  <!-- MANDATORY LOGIN / REGISTER GATE (NO GUEST MODE) -->
   <section class="login-gate" id="loginGate">
     <div class="login-card">
       <div class="login-logo">📸</div>
       <h1 id="loginStudioTitle">PHOTOBOOTH STUDIO</h1>
       <p>
-        Đăng nhập bằng tài khoản Google của bạn để chụp ảnh trực tiếp với bộ lọc màu Hàn Quốc, ghép khung 300 DPI, tạo Boomerang GIF và lưu vào Album cá nhân.
+        Đăng nhập hoặc tạo tài khoản sinh viên để chụp ảnh Live Camera, ghép khung 300 DPI, tạo Boomerang GIF và lưu vào Album cá nhân.
       </p>
-      <div class="login-features">
-        <div class="login-feat"><span>📷</span>Live Camera</div>
-        <div class="login-feat"><span>🎀</span>Khung &amp; Sticker</div>
-        <div class="login-feat"><span>🎞️</span>Ảnh &amp; Boomerang</div>
+
+      <!-- 2 Clear Auth Tabs -->
+      <div class="auth-tabs" id="authTabs">
+        <button class="auth-tab active" data-auth-tab="login" type="button">Đăng nhập</button>
+        <button class="auth-tab" data-auth-tab="register" type="button">Tạo tài khoản mới</button>
       </div>
+
+      <!-- TAB 1: LOCAL LOGIN -->
+      <form class="auth-form" id="formLogin" autocomplete="on">
+        <div class="auth-field">
+          <label for="loginIdentifier">Email hoặc Mã số sinh viên (MSSV)</label>
+          <input id="loginIdentifier" type="text" required placeholder="VD: B21DCCN001 hoặc minhanh@gmail.com" autocomplete="username" />
+        </div>
+        <div class="auth-field">
+          <label for="loginPassword">Mật khẩu</label>
+          <input id="loginPassword" type="password" required minlength="6" placeholder="Nhập mật khẩu của bạn" autocomplete="current-password" />
+        </div>
+        <button class="btn btn-primary btn-xl" id="btnLocalLoginSubmit" type="submit" style="padding:14px; font-size:15.5px; margin-top:4px;">
+          🚀 Đăng nhập
+        </button>
+      </form>
+
+      <!-- TAB 2: REGISTER NEW STUDENT ACCOUNT -->
+      <form class="auth-form hidden" id="formRegister" autocomplete="on">
+        <div class="auth-field">
+          <label for="regFullName">Họ và tên</label>
+          <input id="regFullName" type="text" required minlength="2" maxlength="100" placeholder="VD: Nguyễn Minh Anh" autocomplete="name" />
+        </div>
+        <div class="auth-field">
+          <label for="regIdentifier">Mã số sinh viên (MSSV) hoặc Email</label>
+          <input id="regIdentifier" type="text" required minlength="3" maxlength="120" placeholder="VD: B21DCCN001 hoặc minhanh@gmail.com" autocomplete="username" />
+        </div>
+        <div class="auth-field">
+          <label for="regPassword">Mật khẩu (tối thiểu 6 ký tự)</label>
+          <input id="regPassword" type="password" required minlength="6" maxlength="64" placeholder="Tạo mật khẩu bảo mật" autocomplete="new-password" />
+        </div>
+        <div class="auth-field">
+          <label for="regPasswordConfirm">Nhập lại mật khẩu</label>
+          <input id="regPasswordConfirm" type="password" required minlength="6" maxlength="64" placeholder="Nhập lại mật khẩu" autocomplete="new-password" />
+        </div>
+        <button class="btn btn-primary btn-xl" id="btnRegisterSubmit" type="submit" style="padding:14px; font-size:15.5px; margin-top:4px;">
+          ✨ Tạo tài khoản &amp; Vào chụp ngay
+        </button>
+      </form>
+
+      <div class="login-alert hidden" id="loginAlert"></div>
+
+      <div class="auth-divider">hoặc tiếp tục với</div>
+
       <a class="btn-google" id="btnGoogleLogin" href="/auth/login">
         <svg width="22" height="22" viewBox="0 0 48 48" aria-hidden="true">
           <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
@@ -30,7 +74,6 @@
         </svg>
         Đăng nhập bằng Google
       </a>
-      <div class="login-alert hidden" id="loginAlert"></div>
     </div>
   </section>
 
@@ -53,7 +96,8 @@
           📁 Album của tôi (<span id="albumCountBadge">0</span>)
         </button>
         <div class="user-chip" id="userChip" title="">
-          <img class="user-avatar" id="userAvatarImg" src="" alt="" referrerpolicy="no-referrer" />
+          <img class="user-avatar hidden" id="userAvatarImg" src="" alt="" referrerpolicy="no-referrer" />
+          <span class="user-avatar-fallback" id="userAvatarFallback">U</span>
           <span class="user-name" id="userNameText"></span>
         </div>
         <button class="btn btn-ghost btn-sm" id="btnLogout" type="button">Đăng xuất</button>

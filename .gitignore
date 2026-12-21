@@ -25,9 +25,11 @@ desktop.ini
 .vscode/
 .idea/
 
-# Runtime generated media (Render auto-generates starter session on startup)
+# Runtime generated media & local SQLite DB (Render uses DATABASE_URL Postgres if set)
 hot_folder/
 exports/
 data/thumbs/
 data/exports.json
 data/settings.json
+data/photobooth.db
+data/*.db-journal

@@ -65,10 +65,22 @@
   const loginGate = document.getElementById("loginGate");
   const loginStudioTitle = document.getElementById("loginStudioTitle");
   const loginAlert = document.getElementById("loginAlert");
+  const authTabs = document.getElementById("authTabs");
+  const formLogin = document.getElementById("formLogin");
+  const formRegister = document.getElementById("formRegister");
+  const loginIdentifier = document.getElementById("loginIdentifier");
+  const loginPassword = document.getElementById("loginPassword");
+  const btnLocalLoginSubmit = document.getElementById("btnLocalLoginSubmit");
+  const regFullName = document.getElementById("regFullName");
+  const regIdentifier = document.getElementById("regIdentifier");
+  const regPassword = document.getElementById("regPassword");
+  const regPasswordConfirm = document.getElementById("regPasswordConfirm");
+  const btnRegisterSubmit = document.getElementById("btnRegisterSubmit");
   const appShell = document.getElementById("appShell");
   const studioTitle = document.getElementById("studioTitle");
   const userChip = document.getElementById("userChip");
   const userAvatarImg = document.getElementById("userAvatarImg");
+  const userAvatarFallback = document.getElementById("userAvatarFallback");
   const userNameText = document.getElementById("userNameText");
   const btnLogout = document.getElementById("btnLogout");
   const btnOpenAlbum = document.getElementById("btnOpenAlbum");
@@ -269,16 +281,149 @@
     });
   }
 
+  // ---------- Auth Tabs, Local Register & Local Login ----------
+  let sseConnected = false;
+
+  function showAuthAlert(msg) {
+    loginAlert.textContent = msg;
+    loginAlert.classList.remove("hidden");
+  }
+
+  function hideAuthAlert() {
+    loginAlert.textContent = "";
+    loginAlert.classList.add("hidden");
+  }
+
+  authTabs.querySelectorAll(".auth-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const target = tab.getAttribute("data-auth-tab");
+      authTabs.querySelectorAll(".auth-tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      hideAuthAlert();
+      if (target === "register") {
+        formLogin.classList.add("hidden");
+        formRegister.classList.remove("hidden");
+      } else {
+        formRegister.classList.add("hidden");
+        formLogin.classList.remove("hidden");
+      }
+    });
+  });
+
+  async function enterAuthenticatedApp(user) {
+    state.user = user;
+    const displayName = user.name || user.email || user.identifier || "Sinh viên";
+    userNameText.textContent = displayName;
+    userChip.title = user.email || user.identifier || displayName;
+
+    if (user.picture) {
+      userAvatarImg.src = user.picture;
+      userAvatarImg.classList.remove("hidden");
+      userAvatarFallback.classList.add("hidden");
+    } else {
+      userAvatarImg.classList.add("hidden");
+      userAvatarFallback.textContent = displayName.trim()[0].toUpperCase();
+      userAvatarFallback.classList.remove("hidden");
+    }
+
+    hideAuthAlert();
+    loginGate.classList.add("hidden");
+    appShell.classList.remove("hidden");
+
+    await Promise.all([fetchFrames(), fetchSessions(false), fetchAlbum()]);
+    if (!sseConnected) {
+      sseConnected = true;
+      connectSSE();
+    }
+  }
+
+  formLogin.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideAuthAlert();
+    const ident = loginIdentifier.value.trim();
+    const pw = loginPassword.value;
+    if (!ident || !pw) {
+      showAuthAlert("⚠️ Vui lòng nhập đầy đủ Email/MSSV và mật khẩu.");
+      return;
+    }
+
+    btnLocalLoginSubmit.disabled = true;
+    btnLocalLoginSubmit.textContent = "⏳ Đang đăng nhập...";
+    try {
+      const res = await fetch("/auth/login-local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier: ident, password: pw }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Đăng nhập thất bại");
+      loginPassword.value = "";
+      await enterAuthenticatedApp(data.user);
+      showToast(`👋 Chào mừng ${data.user.name}!`);
+    } catch (err) {
+      showAuthAlert("⚠️ " + err.message);
+    } finally {
+      btnLocalLoginSubmit.disabled = false;
+      btnLocalLoginSubmit.textContent = "🚀 Đăng nhập";
+    }
+  });
+
+  formRegister.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideAuthAlert();
+    const fullName = regFullName.value.trim();
+    const ident = regIdentifier.value.trim();
+    const pw = regPassword.value;
+    const pw2 = regPasswordConfirm.value;
+
+    if (fullName.length < 2) {
+      showAuthAlert("⚠️ Vui lòng nhập họ và tên (tối thiểu 2 ký tự).");
+      return;
+    }
+    if (ident.length < 3) {
+      showAuthAlert("⚠️ Vui lòng nhập Mã số sinh viên hoặc Email hợp lệ.");
+      return;
+    }
+    if (pw.length < 6) {
+      showAuthAlert("⚠️ Mật khẩu phải có ít nhất 6 ký tự.");
+      return;
+    }
+    if (pw !== pw2) {
+      showAuthAlert("⚠️ Mật khẩu nhập lại không khớp.");
+      return;
+    }
+
+    btnRegisterSubmit.disabled = true;
+    btnRegisterSubmit.textContent = "⏳ Đang tạo tài khoản...";
+    try {
+      const res = await fetch("/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ full_name: fullName, identifier: ident, password: pw }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo tài khoản");
+      regPassword.value = "";
+      regPasswordConfirm.value = "";
+      await enterAuthenticatedApp(data.user);
+      showToast(`🎉 Tạo tài khoản thành công! Chào ${data.user.name}!`);
+    } catch (err) {
+      showAuthAlert("⚠️ " + err.message);
+    } finally {
+      btnRegisterSubmit.disabled = false;
+      btnRegisterSubmit.textContent = "✨ Tạo tài khoản & Vào chụp ngay";
+    }
+  });
+
   // ---------- Auth Boot ----------
   async function checkAuthAndBoot() {
-    // Show auth error from OAuth callback if any
     const params = new URLSearchParams(window.location.search);
     const authErr = params.get("auth_error");
     if (authErr) {
       loginAlert.classList.remove("hidden");
       if (authErr === "not_configured") {
         loginAlert.innerHTML =
-          "⚠️ <strong>Chưa cấu hình Google OAuth trên máy chủ.</strong> Hãy thiết lập biến môi trường <code>GOOGLE_CLIENT_ID</code> và <code>GOOGLE_CLIENT_SECRET</code> rồi thử lại.";
+          "⚠️ <strong>Đăng nhập Google chưa được cấu hình.</strong> Bạn vẫn có thể <strong>Tạo tài khoản mới / Đăng nhập bằng MSSV hoặc Email</strong> ở trên!";
       } else {
         loginAlert.textContent = "⚠️ Đăng nhập Google không thành công hoặc đã bị hủy. Vui lòng thử lại.";
       }
@@ -302,28 +447,10 @@
       if (!data.authenticated || !data.user) {
         loginGate.classList.remove("hidden");
         appShell.classList.add("hidden");
-        if (!data.oauth_configured && !authErr) {
-          loginAlert.classList.remove("hidden");
-          loginAlert.innerHTML =
-            "ℹ️ <strong>Chưa phát hiện GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET.</strong> Hãy điền biến môi trường trên Render để kích hoạt đăng nhập Google.";
-        }
         return;
       }
 
-      state.user = data.user;
-      userNameText.textContent = data.user.name || data.user.email;
-      userChip.title = data.user.email;
-      if (data.user.picture) {
-        userAvatarImg.src = data.user.picture;
-      } else {
-        userAvatarImg.alt = (data.user.name || "U")[0].toUpperCase();
-      }
-
-      loginGate.classList.add("hidden");
-      appShell.classList.remove("hidden");
-
-      await Promise.all([fetchFrames(), fetchSessions(false), fetchAlbum()]);
-      connectSSE();
+      await enterAuthenticatedApp(data.user);
     } catch (e) {
       console.error(e);
     }
