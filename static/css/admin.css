@@ -1134,3 +1134,30 @@
     min-width: 0;
   }
 }
+
+/* Inline quick frame price editor */
+.frame-price-quick-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 6px 0 4px;
+}
+
+.frame-price-quick-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.frame-price-quick-btn {
+  padding: 5px 10px !important;
+  font-size: 11.5px !important;
+  min-height: 30px !important;
+  white-space: nowrap;
+}

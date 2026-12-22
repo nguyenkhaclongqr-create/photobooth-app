@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222c" />
-  <link rel="stylesheet" href="/static/css/admin.css?v=20261222c" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222e" />
+  <link rel="stylesheet" href="/static/css/admin.css?v=20261222e" />
 </head>
 <body>
   <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
@@ -303,12 +303,15 @@
 
       <!-- Existing Frames Library -->
       <div class="section-card" style="margin-top:22px;">
-        <div class="section-header">
+        <div class="section-header" style="flex-wrap:wrap; gap:10px;">
           <h2 class="step-title">
             <span class="step-badge">📚</span>
             Danh sách mẫu khung đã lưu
           </h2>
-          <span class="pill" id="savedFramesCount">0 khung</span>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="pill" id="framesPricingStatusNote">💳 Đang bật Thu phí — áp dụng giá riêng của từng khung</span>
+            <span class="pill" id="savedFramesCount">0 khung</span>
+          </div>
         </div>
         <div class="category-pills-row" id="adminFrameCategoryTabs">
           <button class="cat-pill-btn active" data-cat="all" type="button">Tất cả</button>
@@ -514,6 +517,18 @@
         <div class="session-manage-list" id="adminBoothSessionsList"></div>
       </div>
 
+      <!-- Pending Paid-Frame Unlock Orders (FR...) for Counter Cash Confirmation -->
+      <div class="section-card" style="margin-bottom:22px;" id="adminFrameOrdersSection">
+        <div class="section-header">
+          <h2 class="step-title">
+            <span class="step-badge">🖼️</span>
+            Đơn mở khóa khung có phí đang chờ thanh toán (FR...)
+          </h2>
+          <span class="pill" id="pendingFrameOrdersCount">0 đơn chờ</span>
+        </div>
+        <div class="session-manage-list" id="adminFrameOrdersList"></div>
+      </div>
+
       <div class="section-card">
         <div class="section-header">
           <h2 class="step-title">
@@ -709,6 +724,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/admin.js?v=20261222c"></script>
+  <script src="/static/js/admin.js?v=20261222e"></script>
 </body>
 </html>

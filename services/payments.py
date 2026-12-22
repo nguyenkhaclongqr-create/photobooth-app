@@ -9,8 +9,8 @@ import httpx
 
 from .compositor import generate_qr_data_uri
 
-_ORDER_CODE_RE = re.compile(r"\b((?:PB|PR)[A-Z0-9]{4,12})\b", re.IGNORECASE)
-_ORDER_CODE_LOOSE_RE = re.compile(r"((?:PB|PR)[A-Z0-9]{6})", re.IGNORECASE)
+_ORDER_CODE_RE = re.compile(r"\b((?:PB|PR|FR)[A-Z0-9]{4,12})\b", re.IGNORECASE)
+_ORDER_CODE_LOOSE_RE = re.compile(r"((?:PB|PR|FR)[A-Z0-9]{6})", re.IGNORECASE)
 
 
 def _env(name: str, default: str = "") -> str:
@@ -222,7 +222,7 @@ def verify_and_parse_payment_webhook(
         amount = int(payload.get("transferAmount") or payload.get("amount") or 0)
         tx_id = str(payload.get("referenceCode") or payload.get("id") or "")
         if not order_code or amount <= 0:
-            raise ValueError("Không tìm thấy mã đơn hàng (PB.../PR...) hoặc số tiền hợp lệ trong giao dịch SePay.")
+            raise ValueError("Không tìm thấy mã đơn hàng (PB.../PR.../FR...) hoặc số tiền hợp lệ trong giao dịch SePay.")
         return ("sepay", order_code, amount, tx_id)
 
     raise PermissionError("Thiếu hoặc sai chữ ký xác thực Webhook (PayOS HMAC / SePay Apikey).")

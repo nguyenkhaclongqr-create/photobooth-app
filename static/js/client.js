@@ -268,6 +268,7 @@
   const vietqrFrameName = document.getElementById("vietqrFrameName");
   const vietqrAmount = document.getElementById("vietqrAmount");
   const vietqrBankInfo = document.getElementById("vietqrBankInfo");
+  const vietqrAccountNo = document.getElementById("vietqrAccountNo");
   const vietqrAccountName = document.getElementById("vietqrAccountName");
   const vietqrOrderCode = document.getElementById("vietqrOrderCode");
   const btnCopyOrderCode = document.getElementById("btnCopyOrderCode");
@@ -650,7 +651,8 @@
       updatePackageTimerUI();
       renderPhotos();
     } else if (target === 7) {
-      renderFrames();
+      fetchModes();
+      fetchFrames();
       renderPhotos();
       renderPreview();
       updateExportButton();
@@ -1604,11 +1606,12 @@
 
       vietqrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
       vietqrFrameName.textContent = data.frame_name || fr.name;
-      vietqrAmount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
-      vietqrBankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
+      vietqrAmount.textContent = `+${Number(ord.amount).toLocaleString("vi-VN")}đ`;
+      vietqrBankInfo.textContent = pay.bank_id || "BIDV";
+      if (vietqrAccountNo) vietqrAccountNo.textContent = pay.account_no || "-";
       vietqrAccountName.textContent = pay.account_name || "-";
       vietqrOrderCode.textContent = ord.order_code;
-      vietqrStatusPill.textContent = "⏳ Đang chờ thanh toán tự động...";
+      vietqrStatusPill.textContent = "⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...";
       vietqrStatusPill.classList.remove("ready");
 
       if (pay.checkout_url) {
@@ -1621,33 +1624,39 @@
       vietqrModal.classList.remove("hidden");
       stopVietqrPolling();
       vietqrPollTimer = setInterval(async () => {
-        if (!state.pendingOrder) return;
-        try {
-          const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`);
-          if (!stRes.ok) return;
-          const stData = await stRes.json();
-          if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
-            const paidFrameId = state.pendingOrder.frame_id;
-            const paidCode = state.pendingOrder.order_code;
-            state.unlockedFrameIds.add(paidFrameId);
-            state.activeOrderCodeByFrame[paidFrameId] = paidCode;
-            vietqrStatusPill.textContent = "✅ Thanh toán thành công! Đang mở khóa...";
-            vietqrStatusPill.classList.add("ready");
-            stopVietqrPolling();
-            setTimeout(() => {
-              closeVietqrModal();
-              selectFrameNow(paidFrameId);
-              showToast("🎉 Thanh toán thành công! Khung ảnh đã được mở khóa.");
-            }, 650);
-          } else if (stData.order && stData.order.status === "expired") {
-            vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
-            stopVietqrPolling();
-          }
-        } catch (_) {}
-      }, 2500);
+        if (!state.pendingOrder || !state.pendingOrder.frame_id) return;
+        await checkPendingFrameOrderStatus();
+      }, 3000);
     } catch (err) {
       showToast("❌ " + err.message);
     }
+  }
+
+  async function checkPendingFrameOrderStatus() {
+    if (!state.pendingOrder || !state.pendingOrder.frame_id) return;
+    try {
+      const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`, { cache: "no-store" });
+      if (!stRes.ok) return;
+      const stData = await stRes.json();
+      if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
+        const paidFrameId = state.pendingOrder.frame_id;
+        const paidCode = state.pendingOrder.order_code;
+        state.unlockedFrameIds.add(paidFrameId);
+        state.activeOrderCodeByFrame[paidFrameId] = paidCode;
+        vietqrStatusPill.textContent = "✅ Thanh toán thành công! Đang mở khóa khung...";
+        vietqrStatusPill.classList.add("ready");
+        stopVietqrPolling();
+        setTimeout(() => {
+          closeVietqrModal();
+          selectFrameNow(paidFrameId);
+          updateExportButton();
+          showToast("🎉 Thanh toán thành công! Khung ảnh đã được mở khóa.");
+        }, 650);
+      } else if (stData.order && stData.order.status === "expired") {
+        vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và bấm chọn lại khung.";
+        stopVietqrPolling();
+      }
+    } catch (_) {}
   }
 
   function selectFrameNow(fid) {
@@ -2147,7 +2156,7 @@
   // ---------- Data Fetching ----------
   async function fetchFrames() {
     try {
-      const res = await fetch("/api/frames");
+      const res = await fetch("/api/frames", { cache: "no-store" });
       const data = await res.json();
       state.frames = data.frames || [];
       if (data.pricing_enabled !== undefined) {
@@ -2511,18 +2520,18 @@
 
       const pBadge = document.createElement("div");
       if (!state.pricingEnabled) {
-        // Pricing OFF: hide VND price & lock, display clean FREE badge on ALL frames
+        // Paid Mode OFF: ALL frames display calm green FREE / Miễn phí badge and unlock immediately
         pBadge.className = "frame-price-badge unlocked";
-        pBadge.textContent = "✨ FREE";
+        pBadge.textContent = "FREE • Miễn phí";
       } else if (effPrice <= 0) {
-        pBadge.className = "frame-price-badge free";
-        pBadge.textContent = state.freeWatermarkEnabled ? "FREE (Watermark)" : "✨ FREE";
+        pBadge.className = "frame-price-badge unlocked";
+        pBadge.textContent = state.freeWatermarkEnabled ? "FREE (Watermark)" : "FREE";
       } else if (!locked) {
         pBadge.className = "frame-price-badge unlocked";
-        pBadge.textContent = `✅ Đã mở • ${effPrice.toLocaleString("vi-VN")}đ`;
+        pBadge.textContent = `✅ Đã mở • +${effPrice.toLocaleString("vi-VN")}đ`;
       } else {
         pBadge.className = "frame-price-badge paid";
-        pBadge.textContent = `🔒 ${effPrice.toLocaleString("vi-VN")}đ`;
+        pBadge.textContent = `🔒 +${effPrice.toLocaleString("vi-VN")}đ`;
       }
 
       card.append(wrap, title, sub, pBadge);
@@ -3698,6 +3707,7 @@
           });
         } else if (msg.type === "settings_updated" || msg.type === "order_paid") {
           fetchModes();
+          fetchFrames();
           fetchPackages();
           fetchPrintPackages().then(() => {
             if (buyMorePrintModal && !buyMorePrintModal.classList.contains("hidden")) {
@@ -3707,6 +3717,9 @@
           if (state.pendingOrder && state.pendingOrder.booth_token) {
             const matchedPkg = state.packages.find((p) => p.id === state.pendingOrder.package_id);
             if (matchedPkg) checkPendingSessionPayment(matchedPkg);
+          }
+          if (state.pendingOrder && state.pendingOrder.frame_id) {
+            checkPendingFrameOrderStatus();
           }
           if (state.buyMoreJobId) checkBuyMorePrintStatus();
         } else if (msg.type === "booth_sessions_updated") {

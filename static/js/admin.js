@@ -32,6 +32,7 @@
     pricingEnabled: true,
     sessions: [],
     boothSessions: [],
+    pendingFrameOrders: [],
     printJobs: [],
     awaitingPrintJobs: [],
     printQueueFilter: "pending",
@@ -96,6 +97,7 @@
 
   const savedFramesGrid = document.getElementById("savedFramesGrid");
   const savedFramesCount = document.getElementById("savedFramesCount");
+  const framesPricingStatusNote = document.getElementById("framesPricingStatusNote");
   const adminPackagesCount = document.getElementById("adminPackagesCount");
   const packagesPricingStatusNote = document.getElementById("packagesPricingStatusNote");
   const adminPackagesTableBody = document.getElementById("adminPackagesTableBody");
@@ -135,6 +137,8 @@
   const btnRefreshBoothSessions = document.getElementById("btnRefreshBoothSessions");
   const waitingPaySessionsBadge = document.getElementById("waitingPaySessionsBadge");
   const adminBoothSessionsList = document.getElementById("adminBoothSessionsList");
+  const pendingFrameOrdersCount = document.getElementById("pendingFrameOrdersCount");
+  const adminFrameOrdersList = document.getElementById("adminFrameOrdersList");
   const newBoothSessionBanner = document.getElementById("newBoothSessionBanner");
   const newBoothSessionTitle = document.getElementById("newBoothSessionTitle");
   const newBoothSessionSub = document.getElementById("newBoothSessionSub");
@@ -860,11 +864,26 @@
   });
 
   // ---------- Saved Frames List ----------
+  function updateFramesPricingNote() {
+    if (!framesPricingStatusNote) return;
+    if (state.pricingEnabled) {
+      framesPricingStatusNote.textContent = "💳 Đang bật Thu phí — áp dụng giá riêng của từng khung";
+      framesPricingStatusNote.classList.remove("ready");
+    } else {
+      framesPricingStatusNote.textContent = "🟢 Đang ở chế độ Miễn phí — tất cả khung tạm tính 0đ";
+      framesPricingStatusNote.classList.add("ready");
+    }
+  }
+
   async function fetchFrames() {
     try {
-      const res = await fetch("/api/frames");
+      const res = await fetch("/api/frames", { cache: "no-store" });
       const data = await res.json();
       state.frames = data.frames || [];
+      if (data.pricing_enabled !== undefined) {
+        state.pricingEnabled = Boolean(data.pricing_enabled);
+      }
+      updateFramesPricingNote();
       renderSavedFrames();
     } catch (e) {
       console.error(e);
@@ -959,9 +978,46 @@
 
       const sub = document.createElement("div");
       sub.className = "frame-card-sub";
-      const priceLabel = (fr.price || 0) > 0 ? `${Number(fr.price).toLocaleString("vi-VN")}đ` : "0đ (Free)";
+      const origPrice = Math.max(0, Number(fr.price || 0));
+      const priceLabel = !state.pricingEnabled
+        ? (origPrice > 0 ? `0đ (giá gốc ${origPrice.toLocaleString("vi-VN")}đ)` : "0đ (Free)")
+        : (origPrice > 0 ? `${origPrice.toLocaleString("vi-VN")}đ` : "0đ (Free)");
       const vidLabel = fr.includes_video ? " • +MP4" : "";
       sub.textContent = `${(fr.slots || []).length} ô • ${priceLabel}${vidLabel} • ${badge}`;
+
+      const priceRow = document.createElement("div");
+      priceRow.className = "frame-price-quick-row";
+      const priceInp = document.createElement("input");
+      priceInp.type = "number";
+      priceInp.min = "0";
+      priceInp.step = "1000";
+      priceInp.className = "frame-price-quick-input";
+      priceInp.value = String(origPrice);
+      priceInp.title = "Giá gốc khung (VNĐ, giữ nguyên khi bật/tắt Paid Mode)";
+      const priceSaveBtn = document.createElement("button");
+      priceSaveBtn.type = "button";
+      priceSaveBtn.className = "btn btn-sm frame-price-quick-btn";
+      priceSaveBtn.textContent = "💾 Lưu giá";
+      priceSaveBtn.addEventListener("click", async () => {
+        const newPrice = Math.max(0, Math.round(Number(priceInp.value) || 0));
+        priceSaveBtn.disabled = true;
+        try {
+          const res = await fetch(`/api/frames/${encodeURIComponent(fr.id)}/price`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ price: newPrice }),
+          });
+          if (handleAdminAuthError(res.status)) return;
+          if (!res.ok) throw new Error("Không thể cập nhật giá khung");
+          showToast(`💰 Đã lưu giá "${fr.name}": ${newPrice.toLocaleString("vi-VN")}đ!`);
+          await fetchFrames();
+        } catch (err) {
+          showToast("❌ " + err.message);
+        } finally {
+          priceSaveBtn.disabled = false;
+        }
+      });
+      priceRow.append(priceInp, priceSaveBtn);
 
       const catSel = document.createElement("select");
       catSel.className = "frame-cat-quick-select";
@@ -1022,7 +1078,7 @@
       });
 
       actions.append(editBtn, delBtn);
-      card.append(wrap, badgesRow, title, sub, catSel, actions);
+      card.append(wrap, badgesRow, title, sub, priceRow, catSel, actions);
       savedFramesGrid.appendChild(card);
     });
   }
@@ -1206,6 +1262,8 @@
 
     // 2. Paid Mode (pricing_enabled) Switch
     const pricingOn = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
+    const pricingChanged = state.pricingEnabled !== pricingOn;
+    state.pricingEnabled = pricingOn;
     chkPricingEnabled.checked = pricingOn;
     cardSwitchPricing.classList.toggle("on", pricingOn);
     cardSwitchPricing.classList.toggle("warn-off", !pricingOn);
@@ -1213,6 +1271,10 @@
       ? "🟢 BẬT — Thu phí VietQR theo giá từng khung"
       : "🟡 TẮT — Đang mở FREE toàn bộ khung";
     freeModeWarningBanner.classList.toggle("hidden", pricingOn);
+    updateFramesPricingNote();
+    if (pricingChanged) {
+      renderSavedFrames();
+    }
 
     // 3. Free Watermark Switch
     const wmOn = Boolean(data.free_watermark_enabled);
@@ -2038,23 +2100,122 @@
     });
   }
 
+  function updateWaitingPayBadge() {
+    if (!waitingPaySessionsBadge) return;
+    const sessWait = state.boothSessions.filter((s) => s.status === "package_selected").length;
+    const frameWait = state.pendingFrameOrders.length;
+    const totalWait = sessWait + frameWait;
+    waitingPaySessionsBadge.textContent = String(totalWait);
+    waitingPaySessionsBadge.classList.toggle("hidden", totalWait <= 0);
+  }
+
   async function fetchBoothSessions() {
     if (!adminBoothSessionsList) return;
     try {
-      const res = await fetch("/api/admin/sessions", { cache: "no-store" });
+      const [res, fRes] = await Promise.all([
+        fetch("/api/admin/sessions", { cache: "no-store" }),
+        fetch("/api/admin/frame-orders", { cache: "no-store" }),
+      ]);
       if (handleAdminAuthError(res.status)) return;
-      if (!res.ok) return;
-      const data = await res.json();
-      state.boothSessions = data.sessions || [];
-      const waitingPayCount = state.boothSessions.filter((s) => s.status === "package_selected").length;
-      if (waitingPaySessionsBadge) {
-        waitingPaySessionsBadge.textContent = String(waitingPayCount);
-        waitingPaySessionsBadge.classList.toggle("hidden", waitingPayCount <= 0);
+      if (res.ok) {
+        const data = await res.json();
+        state.boothSessions = data.sessions || [];
       }
+      if (fRes.ok) {
+        const fData = await fRes.json();
+        state.pendingFrameOrders = fData.orders || [];
+      }
+      updateWaitingPayBadge();
       renderBoothSessions();
+      renderPendingFrameOrders();
     } catch (e) {
       console.error(e);
     }
+  }
+
+  function renderPendingFrameOrders() {
+    if (!adminFrameOrdersList) return;
+    if (pendingFrameOrdersCount) {
+      pendingFrameOrdersCount.textContent = `${state.pendingFrameOrders.length} đơn chờ`;
+    }
+    adminFrameOrdersList.replaceChildren();
+    if (!state.pendingFrameOrders.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const strong = document.createElement("strong");
+      strong.textContent = "Không có đơn mở khóa khung nào đang chờ thanh toán";
+      empty.appendChild(strong);
+      empty.appendChild(
+        document.createTextNode("Khi khách chọn khung có phí ở Screen 7 (mã FR...), đơn sẽ hiện tại đây để Admin xác nhận tiền mặt nếu cần.")
+      );
+      adminFrameOrdersList.appendChild(empty);
+      return;
+    }
+
+    state.pendingFrameOrders.forEach((ord) => {
+      const row = document.createElement("div");
+      row.className = "session-manage-row";
+
+      const left = document.createElement("div");
+      left.className = "session-manage-left";
+      const info = document.createElement("div");
+
+      const topLine = document.createElement("div");
+      topLine.style.display = "flex";
+      topLine.style.alignItems = "center";
+      topLine.style.gap = "8px";
+      topLine.style.flexWrap = "wrap";
+
+      const codeEl = document.createElement("span");
+      codeEl.className = "print-code-badge";
+      codeEl.textContent = ord.order_code;
+
+      const amtBadge = document.createElement("span");
+      amtBadge.className = "status-badge pending";
+      amtBadge.textContent = `⏳ +${Number(ord.amount || 0).toLocaleString("vi-VN")}đ`;
+
+      const titleEl = document.createElement("strong");
+      titleEl.style.fontSize = "14px";
+      titleEl.textContent = `${ord.customer_label || ""} • Khung: ${ord.frame_name || ord.frame_id}`;
+
+      topLine.append(codeEl, amtBadge, titleEl);
+
+      const sub = document.createElement("div");
+      sub.style.fontSize = "12px";
+      sub.style.color = "var(--text-muted)";
+      sub.style.marginTop = "4px";
+      sub.textContent = `🕒 ${(ord.created_at || "").replace("T", " ").slice(0, 19)}`;
+
+      info.append(topLine, sub);
+      left.appendChild(info);
+
+      const right = document.createElement("div");
+      right.className = "btn-row";
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-success btn-sm";
+      confirmBtn.textContent = "💵 Xác nhận đã thu tiền";
+      confirmBtn.addEventListener("click", async () => {
+        confirmBtn.disabled = true;
+        try {
+          const r = await fetch(`/api/admin/orders/${encodeURIComponent(ord.order_code)}/confirm-payment`, {
+            method: "POST",
+          });
+          if (handleAdminAuthError(r.status)) return;
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.detail || "Không thể xác nhận thanh toán");
+          showToast(`✅ Đã mở khóa khung cho mã ${ord.order_code}!`);
+          await fetchBoothSessions();
+        } catch (err) {
+          showToast("❌ " + err.message);
+          confirmBtn.disabled = false;
+        }
+      });
+      right.appendChild(confirmBtn);
+
+      row.append(left, right);
+      adminFrameOrdersList.appendChild(row);
+    });
   }
 
   function renderBoothSessions() {
@@ -2572,7 +2733,7 @@
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "sessions_updated") fetchSessions();
-        if (msg.type === "frames_updated") fetchFrames();
+        if (msg.type === "frames_updated" || msg.type === "settings_updated") fetchFrames();
         if (msg.type === "packages_updated" || msg.type === "print_packages_updated" || msg.type === "settings_updated") fetchPackages();
         if (msg.type === "tether_updated") fetchTetherStatus();
         if (msg.type === "booth_sessions_updated" || msg.type === "order_paid") fetchBoothSessions();

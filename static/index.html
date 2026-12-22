@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222d" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222e" />
 </head>
 <body class="kiosk-body">
 
@@ -646,27 +646,31 @@
     </div>
   </div>
 
-  <!-- VIETQR FRAME MODAL (LEGACY FALLBACK) -->
+  <!-- VIETQR FRAME UNLOCK MODAL (FR... ORDER CODE) -->
   <div class="modal-backdrop hidden" id="vietqrModal">
-    <div class="modal-card" style="max-width:720px;">
+    <div class="modal-card" style="max-width:740px;">
       <div class="modal-head">
-        <h2 id="vietqrModalTitle">💳 Thanh toán VietQR mở khóa khung</h2>
+        <h2 id="vietqrModalTitle">💳 Thanh toán VietQR mở khóa khung ảnh</h2>
         <button class="modal-close" id="btnCloseVietqrModal" type="button" aria-label="Đóng">✕</button>
       </div>
       <div class="vietqr-card-body">
         <div class="vietqr-img-box">
-          <img id="vietqrImg" src="" alt="Mã VietQR thanh toán" />
+          <img id="vietqrImg" src="" alt="Mã VietQR mở khóa khung" />
         </div>
         <div class="vietqr-info-list">
-          <span class="pill" id="vietqrStatusPill">⏳ Đang chờ thanh toán tự động...</span>
-          <div class="vietqr-info-row"><span>Gói khung:</span><strong id="vietqrFrameName">-</strong></div>
-          <div class="vietqr-info-row"><span>Số tiền:</span><strong id="vietqrAmount" class="vietqr-amount-val">0đ</strong></div>
-          <div class="vietqr-info-row"><span>Ngân hàng / STK:</span><strong id="vietqrBankInfo">-</strong></div>
+          <span class="pill" id="vietqrStatusPill">⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...</span>
+          <div class="vietqr-info-row"><span>Mẫu khung:</span><strong id="vietqrFrameName">-</strong></div>
+          <div class="vietqr-info-row"><span>Số tiền phát sinh:</span><strong id="vietqrAmount" class="vietqr-amount-val">0đ</strong></div>
+          <div class="vietqr-info-row"><span>Ngân hàng:</span><strong id="vietqrBankInfo">-</strong></div>
+          <div class="vietqr-info-row"><span>Số tài khoản:</span><strong id="vietqrAccountNo">-</strong></div>
           <div class="vietqr-info-row"><span>Chủ tài khoản:</span><strong id="vietqrAccountName">-</strong></div>
-          <div class="vietqr-info-row highlight"><span>Nội dung CK:</span><strong id="vietqrOrderCode" class="vietqr-code-val">PB000000</strong></div>
+          <div class="vietqr-info-row highlight"><span>Nội dung CK (giữ nguyên):</span><strong id="vietqrOrderCode" class="vietqr-code-val">FR000000</strong></div>
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
             <button class="btn btn-primary btn-sm" id="btnCopyOrderCode" type="button" style="flex:1;">📋 Copy nội dung CK</button>
             <a class="btn btn-accent btn-sm hidden" id="btnPayosCheckout" href="#" target="_blank" rel="noopener">🔗 Mở cổng PayOS</a>
+          </div>
+          <div style="font-size:12px; color:var(--text-muted); line-height:1.45;">
+            💡 Tiền về hệ thống tự mở khóa khung sau 3 giây, hoặc báo nhân viên quầy bấm <strong>Xác nhận đã thu tiền</strong> nếu trả tiền mặt!
           </div>
         </div>
       </div>
@@ -686,6 +690,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222d"></script>
+  <script src="/static/js/client.js?v=20261222e"></script>
 </body>
 </html>

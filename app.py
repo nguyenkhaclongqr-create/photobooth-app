@@ -103,6 +103,7 @@ from services.database import (
     list_db_packages,
     list_db_print_packages,
     list_db_user_exports,
+    list_pending_frame_orders,
     list_print_jobs,
     list_tether_sessions,
     list_user_unlocked_frame_ids,
@@ -1717,12 +1718,15 @@ async def api_list_frames(category: Optional[str] = None):
         item["price"] = orig_price
         item["effective_price"] = orig_price if pricing_on else 0
         frames.append(item)
-    return {
-        "frames": frames,
-        "categories": FRAME_CATEGORIES,
-        "pricing_enabled": pricing_on,
-        "free_watermark_enabled": get_free_watermark_enabled(),
-    }
+    return JSONResponse(
+        {
+            "frames": frames,
+            "categories": FRAME_CATEGORIES,
+            "pricing_enabled": pricing_on,
+            "free_watermark_enabled": get_free_watermark_enabled(),
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.post("/api/frames")
@@ -1848,6 +1852,27 @@ async def api_quick_update_frame_category(
         raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
     _broadcast_event("frames_updated")
     return {"ok": True, "frame": updated}
+
+
+class UpdateFramePricePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    price: int
+
+
+@app.patch("/api/frames/{frame_id}/price")
+async def api_quick_update_frame_price(
+    frame_id: str,
+    payload: UpdateFramePricePayload,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin quick inline price edit — saves base price to DB without being overwritten when toggling Paid Mode."""
+    updated = update_db_frame(frame_id=frame_id, price=max(0, int(payload.price or 0)))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
+    pricing_on = get_pricing_enabled()
+    updated["effective_price"] = max(0, int(updated.get("price") or 0)) if pricing_on else 0
+    _broadcast_event("frames_updated")
+    return {"ok": True, "frame": updated, "pricing_enabled": pricing_on}
 
 
 @app.put("/api/frames/{frame_id}")
@@ -2336,8 +2361,10 @@ async def api_create_order(
         frame_id=frame["id"],
         session_id=payload.session_id or "online_session",
         amount=amount,
+        prefix="FR",
     )
     qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
+    _broadcast_event("booth_sessions_updated", {"order_code": order["order_code"]})
 
     return {
         "ok": True,
@@ -2358,7 +2385,54 @@ async def api_order_status(
         raise HTTPException(status_code=404, detail="Không tìm thấy đơn thanh toán.")
     if order.get("user_id") != user["id"]:
         raise HTTPException(status_code=403, detail="Bạn không có quyền xem đơn thanh toán này.")
-    return {"ok": True, "order": order, "unlocked": order["status"] == "paid"}
+    return JSONResponse(
+        {"ok": True, "order": order, "unlocked": order["status"] == "paid"},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/api/admin/frame-orders")
+async def api_admin_list_pending_frame_orders(
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """List pending `FR...` paid-frame unlock orders for Admin counter cash confirmation."""
+    rows = list_pending_frame_orders(limit=50)
+    enriched = []
+    for o in rows:
+        fr = get_db_frame(o["frame_id"]) if o.get("frame_id") else None
+        bs = get_booth_session_by_folder(o["session_id"]) if o.get("session_id") else None
+        cust_label = (
+            " - ".join([x for x in ((bs.get("customer_class") if bs else ""), (bs.get("customer_name") if bs else "")) if x])
+            or f"Phiên {o.get('session_id', '')[:10]}"
+        )
+        enriched.append({
+            **o,
+            "frame_name": fr["name"] if fr else o.get("frame_id", ""),
+            "customer_label": cust_label,
+        })
+    return JSONResponse(
+        {"ok": True, "orders": enriched, "pending_count": len(enriched)},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.post("/api/admin/orders/{order_code}/confirm-payment")
+async def api_admin_confirm_order_payment(
+    order_code: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin cash confirmation for any pending order (especially `FR...` paid-frame unlock orders)."""
+    ord_row = get_order_by_code(order_code)
+    if not ord_row:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn thanh toán.")
+    res = _apply_verified_order_payment(
+        order_code=ord_row["order_code"],
+        received_amount=int(ord_row["amount"] or 0),
+        provider="admin_cash",
+        tx_id=f"fcash_{uuid.uuid4().hex[:8]}",
+    )
+    _broadcast_event("booth_sessions_updated", {"order_code": ord_row["order_code"]})
+    return res
 
 
 def _apply_verified_order_payment(
@@ -2474,7 +2548,7 @@ async def api_sepay_webhook(request: Request):
     order_code = extract_order_code(content_blob)
     if not order_code or amount <= 0:
         return JSONResponse(
-            {"success": True, "ok": True, "matched": False, "detail": "Không tìm thấy mã đơn PB.../PR... hoặc số tiền hợp lệ."},
+            {"success": True, "ok": True, "matched": False, "detail": "Không tìm thấy mã đơn PB.../PR.../FR... hoặc số tiền hợp lệ."},
             status_code=200,
         )
 
@@ -3311,19 +3385,18 @@ async def api_complete_booth_session(
     if not _can_read_session(source_folder, user, admin):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ thư mục chụp này.")
 
-    # Payment check: if session already paid (package paid before shoot) OR Free Mode OR frame free -> unlocked
-    session_already_paid = bs["status"] in ("paid", "capturing", "capture_ended", "completed") and (
-        bool(bs.get("paid_at")) or not pricing_on
-    )
-    if pricing_on and not session_already_paid and effective_frame_price > 0:
+    # Strict frame pricing check controlled 100% by Paid Mode switch:
+    # - Paid Mode OFF -> effective_frame_price == 0 -> all frames FREE, never blocked.
+    # - Paid Mode ON  -> frames with price == 0 remain FREE; frames with price > 0 MUST have a paid FR... order!
+    if pricing_on and effective_frame_price > 0:
         paid = has_paid_order(actor_uid, frame["id"], source_folder, payload.order_code)
         if not paid:
             raise HTTPException(
                 status_code=402,
-                detail="Phiên chụp hoặc khung trả phí này chưa được thanh toán.",
+                detail="Khung trả phí này chưa được thanh toán. Vui lòng quét mã VietQR để mở khóa khung!",
             )
 
-    add_watermark = bool(watermark_on and not session_already_paid and effective_frame_price == 0)
+    add_watermark = bool(watermark_on and effective_frame_price == 0)
 
     needed = len(frame.get("slots", []))
     if len(payload.photos) < needed:

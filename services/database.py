@@ -1192,7 +1192,7 @@ def create_payment_order(
     import secrets as _secrets
     pkg_id = (package_id or "").strip() or None
     pfx = (prefix or "PB").strip().upper()
-    if pfx not in ("PB", "PR"):
+    if pfx not in ("PB", "PR", "FR"):
         pfx = "PB"
     with SessionLocal() as db:
         # Reuse existing valid pending order for the same (user, frame/package, session, amount, prefix)
@@ -1248,6 +1248,29 @@ def is_payment_tx_processed(provider_tx_id: str) -> bool:
             Order.status == "paid",
         ).first()
         return found is not None
+
+
+def list_pending_frame_orders(limit: int = 50) -> List[Dict[str, Any]]:
+    """List pending `FR...` frame unlock orders (non-expired) for Admin counter cash confirmation."""
+    with SessionLocal() as db:
+        rows = (
+            db.query(Order)
+            .filter(Order.status == "pending", Order.order_code.like("FR%"))
+            .order_by(Order.created_at.desc())
+            .limit(max(1, min(100, limit)))
+            .all()
+        )
+        out: List[Dict[str, Any]] = []
+        changed = False
+        for r in rows:
+            if _is_order_expired(r):
+                r.status = "expired"
+                changed = True
+            else:
+                out.append(_order_to_dict(r))
+        if changed:
+            db.commit()
+        return out
 
 
 def get_order_by_code(order_code: str) -> Optional[Dict[str, Any]]:
