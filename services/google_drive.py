@@ -280,12 +280,12 @@ def upload_single_file_to_drive(
     existing_folder_id: str = "",
     drive_service: Any = None,
     root_folder_id: Optional[str] = None,
+    share_public: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
-    Upload a single original photo, composite image, or MP4 video into GOOGLE_DRIVE_FOLDER_ID
+    Upload a single original photo, composite image, or MP4/WebM video into GOOGLE_DRIVE_FOLDER_ID
     (grouped inside the session subfolder `{session_code}_{class}_{group_name}`).
-    Filename strictly follows `{session_code}_{ten_nhom}_{loai_file}.{ext}`.
-    Non-fatal: logs warning and returns None if unconfigured or on network failure.
+    Non-fatal: logs warning and returns None if unconfigured, empty (0 bytes), or on network failure.
     """
     root_id = (root_folder_id or get_drive_root_folder_id()).strip()
     if not root_id:
@@ -297,7 +297,8 @@ def upload_single_file_to_drive(
         logger.debug("GOOGLE_SERVICE_ACCOUNT_JSON not configured; skipping Drive upload for %s.", session_code)
         return None
 
-    if not file_bytes:
+    if not file_bytes or len(file_bytes) <= 0:
+        logger.warning("Refusing to upload 0-byte file to Drive (%s / %s).", session_code, file_type)
         return None
 
     try:
@@ -310,7 +311,7 @@ def upload_single_file_to_drive(
             session_token=session_code,
         )
         filename = build_drive_filename(session_code, group_name, file_type, ext)
-        file_id = _upload_bytes(service, filename, file_bytes, mime_type, folder_id, share_public=False)
+        file_id = _upload_bytes(service, filename, file_bytes, mime_type, folder_id, share_public=share_public)
         return {
             "folder_id": folder_id,
             "folder_url": build_drive_folder_url(folder_id),
@@ -378,27 +379,40 @@ def upload_session_to_google_drive(
         original_entries: List[Dict[str, str]] = []
         sess_code = format_session_code(session_token)
 
-        # 1. Master 300 DPI Lossless Composite PNG: `{session_code}_final.png`
-        if composed_png_bytes:
+        # 1. Master 300 DPI Lossless Composite PNG: `{session_code}_final.png` (share anyone/reader)
+        if composed_png_bytes and len(composed_png_bytes) > 0:
             cname = build_drive_filename(sess_code, group_label, "final", "png")
-            composite_file_id = _upload_bytes(service, cname, composed_png_bytes, "image/png", session_folder_id)
+            composite_file_id = _upload_bytes(
+                service, cname, composed_png_bytes, "image/png", session_folder_id, share_public=True
+            )
             composite_file_name = cname
             uploaded_files.append(cname)
 
         # 2. Paired 1200x1800 strip print PNG (if strip_2x6 & printing included)
-        if paired_strip_png_bytes:
+        if paired_strip_png_bytes and len(paired_strip_png_bytes) > 0:
             pname = build_drive_filename(sess_code, group_label, "print_paired", "png")
-            _upload_bytes(service, pname, paired_strip_png_bytes, "image/png", session_folder_id)
+            _upload_bytes(service, pname, paired_strip_png_bytes, "image/png", session_folder_id, share_public=False)
             uploaded_files.append(pname)
 
-        # 3. Process Video: `{session_code}_video.mp4` (or `.gif` fallback)
+        # 3. Process Video: `{session_code}_video.mp4` / `.webm` / `.gif` (strictly >0 bytes, share anyone/reader)
         if process_video_path and process_video_path.exists():
-            ext = process_video_path.suffix.lower().lstrip(".") or "mp4"
-            vmime = "video/mp4" if ext == "mp4" else "image/gif"
-            vname = build_drive_filename(sess_code, group_label, "video", ext)
-            video_file_id = _upload_bytes(service, vname, process_video_path.read_bytes(), vmime, session_folder_id)
-            video_file_name = vname
-            uploaded_files.append(vname)
+            try:
+                v_size = process_video_path.stat().st_size
+            except OSError:
+                v_size = 0
+            if v_size > 0:
+                ext = process_video_path.suffix.lower().lstrip(".") or "mp4"
+                vmime = (
+                    "video/mp4"
+                    if ext == "mp4"
+                    else ("video/webm" if ext == "webm" else "image/gif")
+                )
+                vname = build_drive_filename(sess_code, group_label, "video", ext)
+                video_file_id = _upload_bytes(
+                    service, vname, process_video_path.read_bytes(), vmime, session_folder_id, share_public=True
+                )
+                video_file_name = vname
+                uploaded_files.append(vname)
 
         # 4. Original photos not yet uploaded during capture: `{session_code}_raw_1.jpg`, `_raw_2.jpg`, ...
         valid_originals = [p for p in (original_photo_paths or []) if p and p.exists()]
@@ -434,6 +448,110 @@ def upload_session_to_google_drive(
         }
     except Exception as exc:
         logger.warning("Google Drive upload failed for session %s (non-fatal fallback): %s", session_token, exc)
+        return None
+
+
+def _build_drive_credentials():
+    raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw_json:
+        return None
+    try:
+        from google.oauth2 import service_account
+    except ImportError:
+        return None
+    info = _parse_service_account_json(raw_json)
+    if not info:
+        return None
+    try:
+        return service_account.Credentials.from_service_account_info(info, scopes=DRIVE_SCOPES)
+    except Exception as exc:
+        logger.warning("Failed to build Google Drive credentials: %s", exc)
+        return None
+
+
+def get_drive_file_metadata(file_id: str, drive_service: Any = None) -> Optional[Dict[str, Any]]:
+    """Fetch lightweight file metadata (`size`, `mimeType`, `name`) without loading file bytes into RAM."""
+    fid = (file_id or "").strip()
+    if not fid:
+        return None
+    service = drive_service or _build_drive_service()
+    if service is None:
+        return None
+    try:
+        def _op() -> Dict[str, Any]:
+            meta = service.files().get(fileId=fid, fields="id,name,mimeType,size", supportsAllDrives=True).execute()
+            return {
+                "id": str(meta.get("id") or fid),
+                "name": str(meta.get("name") or ""),
+                "mimeType": str(meta.get("mimeType") or "application/octet-stream"),
+                "size": int(meta.get("size") or 0),
+            }
+
+        return _execute_with_retry(_op, f"metadata({fid})")
+    except Exception as exc:
+        logger.warning("Google Drive metadata fetch failed for file_id=%s: %s", fid, exc)
+        return None
+
+
+def open_drive_file_stream(
+    file_id: str,
+    byte_range: Optional[Tuple[int, int]] = None,
+    chunk_size: int = 262144,
+):
+    """
+    Open a true chunked HTTP stream directly from Google Drive API using the Service Account.
+    Supports HTTP Range (`bytes=start-end`) for iOS Safari `<video>` playback without ever buffering
+    the full file into RAM (critical for 512MB Render Free).
+    Returns `(generator, status_code, content_type, content_length, content_range)` or `None`.
+    """
+    fid = (file_id or "").strip()
+    if not fid:
+        return None
+    creds = _build_drive_credentials()
+    if creds is None:
+        return None
+    try:
+        from google.auth.transport.requests import AuthorizedSession
+    except ImportError:
+        return None
+
+    session = AuthorizedSession(creds)
+    url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=True"
+    req_headers: Dict[str, str] = {}
+    if byte_range is not None:
+        start, end = byte_range
+        req_headers["Range"] = f"bytes={start}-{end}"
+
+    try:
+        resp = session.get(url, headers=req_headers, stream=True, timeout=30)
+        if resp.status_code not in (200, 206):
+            resp.close()
+            session.close()
+            return None
+
+        ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip()
+        clen = resp.headers.get("Content-Length")
+        crange = resp.headers.get("Content-Range")
+        status_code = resp.status_code
+
+        def _chunk_iter():
+            try:
+                for chunk in resp.iter_content(chunk_size=chunk_size):
+                    if chunk:
+                        yield chunk
+            finally:
+                try:
+                    resp.close()
+                finally:
+                    session.close()
+
+        return _chunk_iter(), status_code, ctype, clen, crange
+    except Exception as exc:
+        try:
+            session.close()
+        except Exception:
+            pass
+        logger.warning("Google Drive stream open failed for file_id=%s: %s", fid, exc)
         return None
 
 

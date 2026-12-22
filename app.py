@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -52,7 +53,9 @@ from services.google_drive import (
     build_drive_view_url,
     download_drive_file_bytes,
     format_session_code,
+    get_drive_file_metadata,
     is_google_drive_configured,
+    open_drive_file_stream,
     upload_session_to_google_drive,
     upload_single_file_to_drive,
 )
@@ -395,13 +398,21 @@ app.mount("/exports", StaticFiles(directory=str(EXPORTS_DIR)), name="exports")
 
 # ---------- URL Resolution Helpers ----------
 
+def _is_local_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    return h in {"", "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "testserver"}
+
+
 def _resolve_request_origin(request: Request) -> str:
-    """Resolve scheme + host respecting Render/reverse-proxy X-Forwarded-* headers."""
+    """Resolve scheme + host respecting Render/reverse-proxy X-Forwarded-* headers (enforces https on public domains)."""
     raw_proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
     proto = raw_proto.split(",")[0].strip().lower()
     raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or ""
     host = raw_host.split(",")[0].strip()
     if host:
+        hostname = host.split(":")[0].lower()
+        if not _is_local_hostname(hostname) and (IS_HTTPS_ENV or hostname.endswith(".onrender.com") or proto == "https"):
+            proto = "https"
         return f"{proto}://{host}".rstrip("/")
     port = request.url.port or int(os.environ.get("PORT", 8000))
     return f"http://localhost:{port}"
@@ -424,24 +435,29 @@ def _resolve_oauth_base_url(request: Request) -> str:
 
 def _resolve_auto_base_url(request: Request) -> str:
     """
-    Resolve best URL for QR codes:
-    1. ENV BASE_URL if set.
-    2. Reverse proxy HTTPS/public host (e.g. https://xxx.onrender.com).
+    Resolve best absolute URL for QR codes (`https://<domain>/d/{token}` on production/Render):
+    1. ENV BASE_URL if set (upgraded to https if public).
+    2. Reverse proxy HTTPS/public host (e.g. https://photobooth-app-lkoy.onrender.com).
     3. RENDER_EXTERNAL_URL if set.
-    4. Local Windows LAN IP (http://<LAN_IP>:<port>) so phones on same Wi-Fi can scan.
+    4. Local Windows LAN IP (http://<LAN_IP>:<port>) ONLY for local development.
     """
     if ENV_BASE_URL:
-        return ENV_BASE_URL
+        u = ENV_BASE_URL.rstrip("/")
+        h = u.split("://", 1)[-1].split("/")[0].split(":")[0].lower()
+        if u.startswith("http://") and not _is_local_hostname(h) and (IS_HTTPS_ENV or h.endswith(".onrender.com")):
+            u = "https://" + u[len("http://"):]
+        return u
 
     origin = _resolve_request_origin(request)
     hostname = origin.split("://", 1)[-1].split(":")[0].lower()
-    local_hosts = {"", "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "testserver"}
 
-    if hostname and hostname not in local_hosts:
+    if hostname and not _is_local_hostname(hostname):
         return origin
 
     render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
     if render_url:
+        if render_url.startswith("http://"):
+            render_url = "https://" + render_url[len("http://"):]
         return render_url
 
     lan_ip = get_lan_ip()
@@ -4000,6 +4016,148 @@ def _archive_session_to_drive_bg(
         drv_log.warning("Background session Drive archive failed (%s): %s", session_token, exc)
 
 
+def _upload_session_video_to_drive_bg(
+    session_token: str,
+    video_path: Path,
+    ext: str,
+    mime_type: str,
+) -> None:
+    """Background upload of MediaRecorder video (`> 0 bytes`) to Google Drive with anyone/reader permission."""
+    drv_log = logging.getLogger("photobooth.google_drive")
+    if not video_path or not video_path.exists():
+        return
+    try:
+        if video_path.stat().st_size <= 0:
+            return
+    except OSError:
+        return
+    if not is_google_drive_configured():
+        return
+    try:
+        bs = get_booth_session(session_token)
+        if not bs:
+            return
+        sess_code = format_session_code(session_token)
+        grp = f"{bs.get('customer_class') or ''} {bs.get('customer_name') or ''}".strip() or "Khach"
+        res = upload_single_file_to_drive(
+            session_code=sess_code,
+            group_name=grp,
+            file_type="video",
+            file_bytes=video_path.read_bytes(),
+            ext=ext,
+            mime_type=mime_type,
+            customer_class=bs.get("customer_class") or "",
+            existing_folder_id=bs.get("drive_folder_id") or "",
+            share_public=True,
+        )
+        if res and res.get("file_id"):
+            set_booth_session_drive(
+                session_token=session_token,
+                drive_folder_id=res.get("folder_id") or None,
+                drive_folder_url=res.get("folder_url") or None,
+                drive_video_file_id=res["file_id"],
+                drive_video_filename=res.get("filename") or f"{sess_code}_video.{ext}",
+            )
+            update_booth_session_media(
+                session_token=session_token,
+                process_video_url=f"/api/exports/{session_token}/video",
+                process_video_filename=video_path.name,
+                video_status="ready",
+            )
+    except Exception as exc:
+        drv_log.warning("Background MediaRecorder video Drive upload failed (%s): %s", session_token, exc)
+
+
+MAX_SESSION_VIDEO_UPLOAD_BYTES = 35 * 1024 * 1024  # 35 MB safety cap
+
+
+@app.post("/api/sessions/{token}/upload-video")
+async def api_upload_session_video(
+    token: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file: Optional[UploadFile] = File(None),
+    no_video: bool = Form(False),
+):
+    """
+    Receive client MediaRecorder video (MP4 preferred for iOS Safari, WebM fallback).
+    Streams chunks to disk (never buffers full video in RAM), verifies size > 0 bytes,
+    persists video_status='ready' (or 'no_video'), and archives to Google Drive in background.
+    """
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp.")
+    if not _can_access_booth_session(bs, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền thao tác trên phiên chụp này.")
+
+    if no_video or file is None:
+        # Only mark no_video if session does not already have a valid video
+        if not bs.get("drive_video_file_id") and not _is_valid_video_local_file(bs.get("process_video_filename") or ""):
+            update_booth_session_media(session_token=token, video_status="no_video")
+        return {"ok": True, "video_status": "no_video"}
+
+    raw_ctype = (file.content_type or "").split(";")[0].strip().lower()
+    raw_name = (file.filename or "").lower()
+    if "mp4" in raw_ctype or raw_name.endswith(".mp4"):
+        ext, mime = "mp4", "video/mp4"
+    elif "webm" in raw_ctype or raw_name.endswith(".webm"):
+        ext, mime = "webm", "video/webm"
+    else:
+        ext, mime = "mp4", "video/mp4"
+
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_tok = re.sub(r"[^a-zA-Z0-9_-]", "", token)[:32] or uuid.uuid4().hex[:10]
+    fname = f"session_video_{safe_tok}.{ext}"
+    dest = (EXPORTS_DIR / fname).resolve()
+    if dest.parent != EXPORTS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Tên file video không hợp lệ.")
+
+    total_written = 0
+    try:
+        with dest.open("wb") as out_f:
+            while True:
+                chunk = await file.read(262144)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > MAX_SESSION_VIDEO_UPLOAD_BYTES:
+                    out_f.close()
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail="File video vượt quá giới hạn 35MB.")
+                out_f.write(chunk)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Lỗi lưu video: {exc}")
+
+    if total_written <= 0:
+        dest.unlink(missing_ok=True)
+        update_booth_session_media(session_token=token, video_status="no_video")
+        return {"ok": False, "video_status": "no_video", "detail": "File video rỗng (0 byte)."}
+
+    update_booth_session_media(
+        session_token=token,
+        process_video_url=f"/api/exports/{token}/video",
+        process_video_filename=fname,
+        video_status="ready",
+    )
+    background_tasks.add_task(_upload_session_video_to_drive_bg, token, dest, ext, mime)
+    return {
+        "ok": True,
+        "video_status": "ready",
+        "filename": fname,
+        "size_bytes": total_written,
+        "mime_type": mime,
+        "video_stream_url": f"/api/exports/{token}/video",
+        "video_download_url": f"/api/exports/{token}/video?download=1",
+    }
+
+
 def _finalize_session_media_bg(
     *,
     session_token: str,
@@ -4022,29 +4180,40 @@ def _finalize_session_media_bg(
     3. Uploads `{session_code}_final.png`, `{session_code}_video.mp4` & `{session_code}_raw_{i}.jpg`
        to Google Drive with up to 3 automatic retries and records `drive_upload_status`.
     """
-    import logging
     bg_log = logging.getLogger("photobooth.media_bg")
+
+    # Preserve any valid MediaRecorder video (`> 0 bytes`) already uploaded during Screen 6 camera capture
+    bs_cur = get_booth_session(session_token)
+    existing_rec_vid = _is_valid_video_local_file((bs_cur.get("process_video_filename") if bs_cur else "") or "")
+    existing_drive_vid = (bs_cur.get("drive_video_file_id") if bs_cur else "") or ""
+
     gif_path = None
-    mp4_path = None
+    mp4_path = existing_rec_vid if (existing_rec_vid and existing_rec_vid.suffix.lower() in (".mp4", ".webm")) else None
+
+    if not mp4_path:
+        try:
+            mp4_cand = compose_loop_mp4_if_ffmpeg(
+                photo_paths=photo_paths,
+                export_id=export_id,
+                photo_filter=photo_filter,
+            )
+            if mp4_cand and mp4_cand.exists() and mp4_cand.stat().st_size > 0:
+                mp4_path = mp4_cand
+        except Exception as exc:
+            bg_log.warning("Background FFmpeg MP4 generation failed (%s): %s", session_token, exc)
+
     try:
-        gif_path = compose_boomerang_gif(
+        gif_cand = compose_boomerang_gif(
             photo_paths=photo_paths,
             export_id=export_id,
             photo_filter=photo_filter,
             footer_text=footer_text,
             frame_name=frame_name or "PHOTOBOOTH",
         )
+        if gif_cand and gif_cand.exists() and gif_cand.stat().st_size > 0:
+            gif_path = gif_cand
     except Exception as exc:
         bg_log.warning("Background GIF generation failed (%s): %s", session_token, exc)
-
-    try:
-        mp4_path = compose_loop_mp4_if_ffmpeg(
-            photo_paths=photo_paths,
-            export_id=export_id,
-            photo_filter=photo_filter,
-        )
-    except Exception as exc:
-        bg_log.warning("Background FFmpeg MP4 generation failed (%s): %s", session_token, exc)
 
     cloud_img_url = ""
     cloud_img_pid = ""
@@ -4054,7 +4223,7 @@ def _finalize_session_media_bg(
 
     if is_cloudinary_configured():
         try:
-            if output_path and output_path.exists():
+            if output_path and output_path.exists() and output_path.stat().st_size > 0:
                 ci = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id)
                 if ci and ci.get("secure_url"):
                     cloud_img_url = ci["secure_url"]
@@ -4062,33 +4231,36 @@ def _finalize_session_media_bg(
         except Exception:
             pass
         try:
-            if print_sheet_path and print_sheet_path.exists():
+            if print_sheet_path and print_sheet_path.exists() and print_sheet_path.stat().st_size > 0:
                 cp = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}")
                 if cp and cp.get("secure_url"):
                     cloud_ps_url = cp["secure_url"]
         except Exception:
             pass
         try:
-            if gif_path and gif_path.exists():
+            if gif_path and gif_path.exists() and gif_path.stat().st_size > 0:
                 cg = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id)
                 if cg and cg.get("secure_url"):
                     cloud_gif_url = cg["secure_url"]
         except Exception:
             pass
         try:
-            if mp4_path and mp4_path.exists():
+            if mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0 and mp4_path.suffix.lower() == ".mp4":
                 cm = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}")
                 if cm and cm.get("secure_url"):
                     cloud_mp4_url = cm["secure_url"]
         except Exception:
             pass
 
-    final_mp4_url = cloud_mp4_url or (f"/exports/{mp4_path.name}" if (mp4_path and mp4_path.exists()) else "")
-    final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if (gif_path and gif_path.exists()) else "")
+    has_valid_mp4_or_webm = bool(mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0)
+    has_valid_gif = bool(gif_path and gif_path.exists() and gif_path.stat().st_size > 0)
+    final_mp4_url = cloud_mp4_url or (f"/api/exports/{session_token}/video" if has_valid_mp4_or_webm else "")
+    final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if has_valid_gif else "")
     process_video_url = final_mp4_url or final_gif_url
     process_video_fname = (
-        mp4_path.name if (mp4_path and mp4_path.exists()) else (gif_path.name if (gif_path and gif_path.exists()) else "")
+        mp4_path.name if has_valid_mp4_or_webm else (gif_path.name if has_valid_gif else "")
     )
+    resolved_vid_status = "ready" if (has_valid_mp4_or_webm or has_valid_gif or existing_drive_vid) else "no_video"
 
     try:
         update_db_export_media(
@@ -4096,9 +4268,9 @@ def _finalize_session_media_bg(
             image_url=cloud_img_url or None,
             cloudinary_public_id=cloud_img_pid or None,
             print_sheet_url=cloud_ps_url or None,
-            gif_filename=gif_path.name if (gif_path and gif_path.exists()) else None,
+            gif_filename=gif_path.name if has_valid_gif else None,
             gif_url=cloud_gif_url or None,
-            mp4_filename=mp4_path.name if (mp4_path and mp4_path.exists()) else None,
+            mp4_filename=mp4_path.name if has_valid_mp4_or_webm else None,
             mp4_url=cloud_mp4_url or None,
         )
         update_booth_session_media(
@@ -4106,12 +4278,16 @@ def _finalize_session_media_bg(
             result_image_url=cloud_img_url or None,
             process_video_url=process_video_url or None,
             process_video_filename=process_video_fname or None,
+            video_status=resolved_vid_status,
         )
         _broadcast_event("booth_sessions_updated", {"session_token": session_token, "media_ready": True})
     except Exception as exc:
         bg_log.warning("Background media DB update failed (%s): %s", session_token, exc)
 
-    video_bg_path = mp4_path if (mp4_path and mp4_path.exists()) else (gif_path if (gif_path and gif_path.exists()) else None)
+    # Skip re-uploading video to Drive if MediaRecorder video was already archived to Drive
+    video_bg_path = None
+    if not existing_drive_vid:
+        video_bg_path = mp4_path if has_valid_mp4_or_webm else (gif_path if has_valid_gif else None)
     _archive_session_to_drive_bg(
         session_token=session_token,
         customer_class=customer_class,
@@ -4260,6 +4436,15 @@ async def api_complete_booth_session(
         user_name=actor.get("name", ""),
         footer_text=payload.footer_text,
     )
+
+    # Preserve any MediaRecorder video already uploaded during Screen 6 camera capture
+    if not process_video_fname and bs.get("process_video_filename"):
+        existing_vid_p = _is_valid_video_local_file(bs.get("process_video_filename") or "")
+        if existing_vid_p:
+            process_video_fname = existing_vid_p.name
+            process_video_url = f"/api/exports/{token}/video"
+    elif not process_video_url and bs.get("drive_video_file_id"):
+        process_video_url = f"/api/exports/{token}/video"
 
     completed_bs = complete_booth_session(
         session_token=token,
@@ -4864,82 +5049,351 @@ def _resolve_session_or_export(
     return None, _resolve_export_record(identifier)
 
 
+def _is_valid_video_local_file(fname: str) -> Optional[Path]:
+    """Return local video Path inside EXPORTS_DIR ONLY if it exists and is strictly > 0 bytes."""
+    clean = (fname or "").strip()
+    if not clean:
+        return None
+    base = Path(clean).name
+    if base != clean or base.startswith("."):
+        return None
+    fp = (EXPORTS_DIR / base).resolve()
+    if fp.parent == EXPORTS_DIR.resolve() and fp.is_file():
+        try:
+            if fp.stat().st_size > 0:
+                return fp
+        except OSError:
+            pass
+    return None
+
+
+def _guess_video_mime(filename: str, fallback: str = "video/mp4") -> str:
+    low = (filename or "").lower()
+    if low.endswith(".mp4"):
+        return "video/mp4"
+    if low.endswith(".webm"):
+        return "video/webm"
+    if low.endswith(".gif"):
+        return "image/gif"
+    return fallback
+
+
+def _parse_http_range(range_header: Optional[str], file_size: int) -> Optional[tuple[int, int]]:
+    """Parse single HTTP Range header `bytes=start-end` safely for iOS Safari `<video>` playback."""
+    if not range_header or file_size <= 0:
+        return None
+    m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s and not end_s:
+        return None
+    if start_s:
+        start = int(start_s)
+        end = int(end_s) if end_s else (file_size - 1)
+    else:
+        suffix = int(end_s)
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+    if start >= file_size or start > end:
+        return None
+    end = min(end, file_size - 1)
+    return start, end
+
+
+def _stream_local_file_response(
+    file_path: Path,
+    media_type: str,
+    *,
+    request: Optional[Request] = None,
+    attachment_filename: Optional[str] = None,
+    cache_control: str = "private, max-age=300",
+    chunk_size: int = 131072,
+) -> StreamingResponse:
+    """Memory-safe chunked StreamingResponse for local files with HTTP Range (`206 Partial Content`) support."""
+    file_size = file_path.stat().st_size
+    if file_size <= 0:
+        raise HTTPException(status_code=404, detail="File rỗng (0 byte) hoặc đã hết hạn lưu trữ")
+
+    range_header = request.headers.get("range") if request else None
+    byte_range = _parse_http_range(range_header, file_size)
+    headers: Dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": cache_control,
+    }
+    if attachment_filename:
+        headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
+
+    if byte_range is not None:
+        start, end = byte_range
+        length = end - start + 1
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+        headers["Content-Length"] = str(length)
+        status_code = 206
+    else:
+        start, end = 0, file_size - 1
+        headers["Content-Length"] = str(file_size)
+        status_code = 200
+
+    def _iter_file():
+        remaining = end - start + 1
+        with file_path.open("rb") as f:
+            if start > 0:
+                f.seek(start)
+            while remaining > 0:
+                chunk = f.read(min(chunk_size, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(_iter_file(), status_code=status_code, media_type=media_type, headers=headers)
+
+
+async def _stream_drive_file_response(
+    drive_file_id: str,
+    *,
+    request: Optional[Request] = None,
+    default_media_type: str = "application/octet-stream",
+    attachment_filename: Optional[str] = None,
+    cache_control: str = "private, max-age=300",
+) -> Optional[StreamingResponse]:
+    """
+    True chunked streaming directly from Google Drive via Service Account (NEVER loads entire file into RAM!).
+    Supports HTTP Range (`206 Partial Content` + `Accept-Ranges: bytes`) for iPhone/Safari video playback.
+    """
+    fid = (drive_file_id or "").strip()
+    if not fid:
+        return None
+
+    range_header = request.headers.get("range") if request else None
+    byte_range: Optional[tuple[int, int]] = None
+    total_size = 0
+    meta_mime = default_media_type
+
+    meta = await asyncio.to_thread(get_drive_file_metadata, fid)
+    if meta:
+        total_size = int(meta.get("size") or 0)
+        if total_size <= 0:
+            # Guard against 0-byte Drive files
+            return None
+        raw_mt = (meta.get("mimeType") or "").split(";")[0].strip().lower()
+        if raw_mt and raw_mt != "application/octet-stream":
+            meta_mime = raw_mt
+        if range_header:
+            byte_range = _parse_http_range(range_header, total_size)
+
+    opened = await asyncio.to_thread(open_drive_file_stream, fid, byte_range, 262144)
+    if opened is not None:
+        chunk_gen, st_code, resp_ctype, clen, crange = opened
+        final_mt = resp_ctype if (resp_ctype and resp_ctype != "application/octet-stream") else meta_mime
+        headers: Dict[str, str] = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": cache_control,
+        }
+        if clen:
+            headers["Content-Length"] = str(clen)
+        elif total_size > 0 and byte_range is None:
+            headers["Content-Length"] = str(total_size)
+        if crange:
+            headers["Content-Range"] = str(crange)
+        if attachment_filename:
+            headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
+        return StreamingResponse(chunk_gen, status_code=st_code, media_type=final_mt, headers=headers)
+
+    # Compatibility fallback (e.g. unit tests mocking download_drive_file_bytes)
+    dl = await asyncio.to_thread(download_drive_file_bytes, fid)
+    if not dl or not dl[0] or len(dl[0]) <= 0:
+        return None
+    raw_bytes = dl[0]
+    mt = (dl[1] or default_media_type).split(";")[0].strip().lower() or default_media_type
+    size = len(raw_bytes)
+    b_range = _parse_http_range(range_header, size)
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": cache_control}
+    if attachment_filename:
+        headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
+    if b_range is not None:
+        s0, e0 = b_range
+        view = raw_bytes[s0:e0 + 1]
+        headers["Content-Range"] = f"bytes {s0}-{e0}/{size}"
+        headers["Content-Length"] = str(len(view))
+        return StreamingResponse(BytesIO(view), status_code=206, media_type=mt, headers=headers)
+    headers["Content-Length"] = str(size)
+    return StreamingResponse(BytesIO(raw_bytes), status_code=200, media_type=mt, headers=headers)
+
+
+async def _stream_remote_url_response(
+    remote_url: str,
+    *,
+    expected_prefix: str = "",
+    attachment_filename: Optional[str] = None,
+    cache_control: str = "private, max-age=300",
+) -> Optional[StreamingResponse]:
+    """Chunked async proxy stream for Cloudinary HTTPS fallback (never buffers full media in RAM)."""
+    url = (remote_url or "").strip()
+    if not url.startswith(("http://", "https://")) or "drive.google.com" in url.lower():
+        return None
+    client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+    try:
+        req = client.build_request("GET", url)
+        resp = await client.send(req, stream=True)
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        clen_raw = resp.headers.get("content-length")
+        clen_ok = (clen_raw is None) or (clen_raw.isdigit() and int(clen_raw) > 0)
+        if resp.status_code != 200 or not clen_ok or (expected_prefix and not ctype.startswith(expected_prefix)):
+            await resp.aclose()
+            await client.aclose()
+            return None
+        headers: Dict[str, str] = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": cache_control,
+        }
+        if clen_raw:
+            headers["Content-Length"] = clen_raw
+        if attachment_filename:
+            headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
+
+        async def _aiter():
+            try:
+                async for chunk in resp.aiter_bytes(chunk_size=131072):
+                    if chunk:
+                        yield chunk
+            finally:
+                await resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(_aiter(), status_code=200, media_type=ctype or "application/octet-stream", headers=headers)
+    except Exception:
+        await client.aclose()
+        return None
+
+
 @app.get("/api/exports/{export_id}")
-async def api_get_export(export_id: str):
+def api_get_export(export_id: str):
     bs, rec = _resolve_session_or_export(export_id)
     if bs:
-        if bs.get("status") != "completed" or not bs.get("result_image_url"):
+        if bs.get("status") != "completed" and not bs.get("result_filename") and not bs.get("drive_composite_file_id"):
             raise HTTPException(status_code=404, detail="Ảnh phiên chụp chưa sẵn sàng.")
-        gif_url = _resolve_export_gif_url(rec) if rec else None
-        mp4_url = _resolve_export_mp4_url(rec) if rec else None
-        ps_url = _resolve_export_print_sheet_url(rec) if rec else None
-        if not mp4_url and (bs.get("process_video_url") or "").lower().endswith(".mp4"):
-            cand_mp4 = bs["process_video_url"]
-            if cand_mp4.startswith(("http://", "https://")) or (EXPORTS_DIR / Path(cand_mp4).name).exists():
-                mp4_url = cand_mp4
-        if not gif_url and (bs.get("process_video_url") or "").lower().endswith(".gif"):
-            cand_gif = bs["process_video_url"]
-            if cand_gif.startswith(("http://", "https://")) or (EXPORTS_DIR / Path(cand_gif).name).exists():
-                gif_url = cand_gif
 
-        drive_comp_id = bs.get("drive_composite_file_id") or ""
-        drive_vid_id = bs.get("drive_video_file_id") or ""
+        tok = bs["session_token"]
+        sess_code = bs.get("session_code") or format_session_code(tok)
+        drive_comp_id = (bs.get("drive_composite_file_id") or bs.get("drive_file_id") or "").strip()
+        drive_vid_id = (bs.get("drive_video_file_id") or "").strip()
+        drive_vid_fname = (bs.get("drive_video_filename") or "").strip()
 
-        # Always serve via backend Service Account proxy (Local -> Google Drive -> Cloudinary); never raw private Drive URLs!
-        resolved_img_url = f"/api/exports/{bs['session_token']}/image"
-
-        # Resolve restart-proof video URL: Local/Cloudinary -> Google Drive proxy endpoint
-        if not mp4_url and drive_vid_id:
-            mp4_url = f"/api/exports/{bs['session_token']}/mp4"
-
-        process_video_url = mp4_url or gif_url or None
-        process_video_dl = (
-            f"/api/exports/{bs['session_token']}/mp4"
-            if mp4_url
-            else (f"/api/exports/{bs['session_token']}/gif" if gif_url else None)
+        local_img = _is_valid_composite_local_file((bs.get("result_filename") or (rec.get("filename") if rec else "") or ""))
+        raw_cloud_img = ((rec.get("image_url") if rec else "") or bs.get("result_image_url") or "").strip()
+        has_cloud_img = bool(
+            raw_cloud_img.startswith(("http://", "https://"))
+            and "drive.google.com" not in raw_cloud_img.lower()
+            and not _is_blocked_demo_or_frame_url(raw_cloud_img)
         )
+        image_ready = bool(local_img or drive_comp_id or has_cloud_img)
+
+        # Resolve video strictly: local >0B -> Drive video_drive_file_id -> Cloudinary HTTPS
+        local_vid_fname = (bs.get("process_video_filename") or (rec.get("mp4_filename") if rec else "") or "").strip()
+        local_vid_path = _is_valid_video_local_file(local_vid_fname)
+        local_gif_path = _is_valid_video_local_file((rec.get("gif_filename") if rec else "") or "")
+        cloud_mp4 = ((rec.get("mp4_url") if rec else "") or "").strip()
+        cloud_gif = ((rec.get("gif_url") if rec else "") or "").strip()
+        if not cloud_mp4 and (bs.get("process_video_url") or "").startswith(("http://", "https://")) and "drive.google.com" not in (bs.get("process_video_url") or "").lower():
+            if (bs.get("process_video_url") or "").lower().endswith((".mp4", ".webm")):
+                cloud_mp4 = bs["process_video_url"]
+
+        has_video_file = bool(
+            (local_vid_path and local_vid_path.suffix.lower() in (".mp4", ".webm"))
+            or (drive_vid_id and not drive_vid_fname.lower().endswith(".gif"))
+            or cloud_mp4.startswith(("http://", "https://"))
+        )
+        has_gif_file = bool(
+            local_gif_path
+            or (local_vid_path and local_vid_path.suffix.lower() == ".gif")
+            or (drive_vid_id and drive_vid_fname.lower().endswith(".gif"))
+            or cloud_gif.startswith(("http://", "https://"))
+        )
+
+        video_mime_type = ""
+        video_stream_url = None
+        video_download_url = None
+        gif_url = None
+        mp4_url = None
+        if has_video_file:
+            v_name_hint = (local_vid_path.name if local_vid_path else "") or drive_vid_fname or cloud_mp4
+            video_mime_type = _guess_video_mime(v_name_hint, fallback="video/mp4")
+            video_stream_url = f"/api/exports/{tok}/video"
+            video_download_url = f"/api/exports/{tok}/video?download=1"
+            mp4_url = f"/api/exports/{tok}/mp4"
+        elif has_gif_file:
+            video_mime_type = "image/gif"
+            gif_url = f"/api/exports/{tok}/gif"
+            video_stream_url = gif_url
+            video_download_url = f"/api/exports/{tok}/gif?download=1"
+
+        if has_gif_file and not gif_url:
+            gif_url = f"/api/exports/{tok}/gif"
+
+        stored_vstatus = (bs.get("video_status") or "").strip().lower()
+        if has_video_file or has_gif_file:
+            video_status = "ready"
+        elif stored_vstatus == "no_video":
+            video_status = "no_video"
+        else:
+            video_status = "processing"
+
+        ps_url = _resolve_export_print_sheet_url(rec) if rec else None
+        resolved_img_url = f"/api/exports/{tok}/image"
         fr_meta = get_db_frame(bs["frame_id"]) if bs.get("frame_id") else None
         out_w = int(bs.get("result_width") or (fr_meta.get("width") if fr_meta else 1200) or 1200)
         out_h = int(bs.get("result_height") or (fr_meta.get("height") if fr_meta else 1800) or 1800)
         pricing_on = get_pricing_enabled()
         prepaid_pp = get_db_print_package(bs["print_package_id"]) if bs.get("print_package_id") else None
-        latest_pj = get_latest_print_job_for_session(bs["session_token"])
-        return {
-            "ok": True,
-            "export_id": bs["session_token"],
-            "session_token": bs["session_token"],
-            "session_code": bs.get("session_code") or format_session_code(bs["session_token"]),
-            "customer_name": bs.get("customer_name") or "",
-            "customer_class": bs.get("customer_class") or "",
-            "print_paid": bool(bs.get("print_paid")),
-            "drive_upload_status": bs.get("drive_upload_status") or "pending",
-            "drive_file_id": drive_comp_id,
-            "drive_composite_file_id": drive_comp_id,
-            "drive_video_file_id": drive_vid_id,
-            "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
-            "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
-            "created_at": bs.get("completed_at") or bs.get("created_at") or "",
-            "expires_at": bs.get("expires_at") or "",
-            "is_expired": False,
-            "width": out_w,
-            "height": out_h,
-            "format_type": bs.get("format_type") or ("strip_2x6" if out_w <= 700 else "sheet_4x6"),
-            "image_url": resolved_img_url,
-            "download_url": f"/api/exports/{bs['session_token']}/download",
-            "print_sheet_url": ps_url,
-            "print_sheet_download_url": f"/api/exports/{bs['session_token']}/print-sheet" if ps_url else None,
-            "gif_url": gif_url,
-            "gif_download_url": f"/api/exports/{bs['session_token']}/gif" if gif_url else None,
-            "mp4_url": mp4_url,
-            "mp4_download_url": f"/api/exports/{bs['session_token']}/mp4" if mp4_url else None,
-            "process_video_url": process_video_url,
-            "process_video_download_url": process_video_dl,
-            "video_processing": not bool(process_video_url),
-            "print_job": latest_pj,
-            "prepaid_print_package": _decorate_packages([prepaid_pp], pricing_on)[0] if (prepaid_pp and bs.get("print_paid")) else None,
-            "pricing_enabled": pricing_on,
-            "can_request_print": True,
-        }
+        latest_pj = get_latest_print_job_for_session(tok)
+        return JSONResponse(
+            {
+                "ok": True,
+                "export_id": tok,
+                "session_token": tok,
+                "session_code": sess_code,
+                "customer_name": bs.get("customer_name") or "",
+                "customer_class": bs.get("customer_class") or "",
+                "print_paid": bool(bs.get("print_paid")),
+                "drive_upload_status": bs.get("drive_upload_status") or "pending",
+                "drive_file_id": drive_comp_id,
+                "drive_composite_file_id": drive_comp_id,
+                "drive_video_file_id": drive_vid_id,
+                "video_drive_file_id": drive_vid_id,
+                "image_ready": image_ready,
+                "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
+                "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
+                "created_at": bs.get("completed_at") or bs.get("created_at") or "",
+                "expires_at": bs.get("expires_at") or "",
+                "is_expired": False,
+                "width": out_w,
+                "height": out_h,
+                "format_type": bs.get("format_type") or ("strip_2x6" if out_w <= 700 else "sheet_4x6"),
+                "image_url": resolved_img_url,
+                "download_url": f"/api/exports/{tok}/download",
+                "download_filename": f"{sess_code}.png",
+                "print_sheet_url": ps_url,
+                "print_sheet_download_url": f"/api/exports/{tok}/print-sheet" if ps_url else None,
+                "gif_url": gif_url,
+                "gif_download_url": f"/api/exports/{tok}/gif?download=1" if gif_url else None,
+                "mp4_url": mp4_url,
+                "mp4_download_url": video_download_url if has_video_file else None,
+                "video_status": video_status,
+                "video_mime_type": video_mime_type,
+                "video_stream_url": video_stream_url,
+                "video_download_url": video_download_url,
+                "process_video_url": video_stream_url,
+                "process_video_download_url": video_download_url,
+                "video_processing": video_status == "processing",
+                "print_job": latest_pj,
+                "prepaid_print_package": _decorate_packages([prepaid_pp], pricing_on)[0] if (prepaid_pp and bs.get("print_paid")) else None,
+                "pricing_enabled": pricing_on,
+                "can_request_print": True,
+            },
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
 
     if not rec:
         raise HTTPException(status_code=404, detail="Ảnh không tồn tại hoặc đã hết hạn")
@@ -4953,44 +5407,58 @@ async def api_get_export(export_id: str):
         if fr_meta:
             out_w = int(fr_meta.get("width") or out_w)
             out_h = int(fr_meta.get("height") or out_h)
-    return {
-        "ok": True,
-        "export_id": rec["id"],
-        "frame_name": rec["frame_name"],
-        "footer_text": rec.get("footer_text", ""),
-        "created_at": rec["created_at"],
-        "width": out_w,
-        "height": out_h,
-        "format_type": "strip_2x6" if out_w <= 700 else "sheet_4x6",
-        "image_url": _resolve_export_image_url(rec),
-        "download_url": f"/api/exports/{rec['id']}/download",
-        "print_sheet_url": ps_url,
-        "print_sheet_download_url": f"/api/exports/{rec['id']}/print-sheet" if ps_url else None,
-        "gif_url": gif_url,
-        "gif_download_url": f"/api/exports/{rec['id']}/gif" if gif_url else None,
-        "mp4_url": mp4_url,
-        "mp4_download_url": f"/api/exports/{rec['id']}/mp4" if mp4_url else None,
-        "process_video_url": mp4_url or gif_url,
-        "process_video_download_url": (
-            f"/api/exports/{rec['id']}/mp4" if mp4_url else (f"/api/exports/{rec['id']}/gif" if gif_url else None)
-        ),
-        "can_request_print": False,
-    }
+    v_ready = bool(mp4_url or gif_url)
+    return JSONResponse(
+        {
+            "ok": True,
+            "export_id": rec["id"],
+            "session_code": f"PB_{rec['id'][:6].upper()}",
+            "frame_name": rec["frame_name"],
+            "footer_text": rec.get("footer_text", ""),
+            "created_at": rec["created_at"],
+            "width": out_w,
+            "height": out_h,
+            "format_type": "strip_2x6" if out_w <= 700 else "sheet_4x6",
+            "image_ready": True,
+            "image_url": f"/api/exports/{rec['id']}/image",
+            "download_url": f"/api/exports/{rec['id']}/download",
+            "download_filename": f"PB_{rec['id'][:6].upper()}.png",
+            "print_sheet_url": ps_url,
+            "print_sheet_download_url": f"/api/exports/{rec['id']}/print-sheet" if ps_url else None,
+            "gif_url": gif_url,
+            "gif_download_url": f"/api/exports/{rec['id']}/gif?download=1" if gif_url else None,
+            "mp4_url": mp4_url,
+            "mp4_download_url": f"/api/exports/{rec['id']}/video?download=1" if mp4_url else None,
+            "video_status": "ready" if v_ready else "no_video",
+            "video_mime_type": "video/mp4" if mp4_url else ("image/gif" if gif_url else ""),
+            "video_stream_url": f"/api/exports/{rec['id']}/video" if mp4_url else gif_url,
+            "video_download_url": (
+                f"/api/exports/{rec['id']}/video?download=1" if mp4_url else (f"/api/exports/{rec['id']}/gif?download=1" if gif_url else None)
+            ),
+            "process_video_url": f"/api/exports/{rec['id']}/video" if mp4_url else gif_url,
+            "process_video_download_url": (
+                f"/api/exports/{rec['id']}/video?download=1" if mp4_url else (f"/api/exports/{rec['id']}/gif?download=1" if gif_url else None)
+            ),
+            "video_processing": False,
+            "can_request_print": False,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.get("/api/exports/{export_id}/print-sheet")
-async def api_download_export_print_sheet(export_id: str):
+async def api_download_export_print_sheet(export_id: str, request: Request):
     _, rec = _resolve_session_or_export(export_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Không tìm thấy bản in ghép đôi")
     ps_name = rec.get("print_sheet_filename") or ""
-    ps_path = EXPORTS_DIR / ps_name if ps_name else None
-    if ps_path and ps_path.exists():
-        return FileResponse(
+    ps_path = _is_valid_composite_local_file(ps_name)
+    if ps_path:
+        return _stream_local_file_response(
             ps_path,
-            media_type="image/jpeg",
-            filename=f"Photobooth_Print2x_1200x1800_{export_id}.jpg",
-            headers={"Content-Disposition": f'attachment; filename="Photobooth_Print2x_1200x1800_{export_id}.jpg"'},
+            "image/jpeg",
+            request=request,
+            attachment_filename=f"Photobooth_Print2x_1200x1800_{export_id}.jpg",
         )
     remote = (rec.get("print_sheet_url") or "").strip()
     if remote.startswith(("http://", "https://")):
@@ -4998,24 +5466,33 @@ async def api_download_export_print_sheet(export_id: str):
     raise HTTPException(status_code=404, detail="Bản in ghép đôi 1200×1800 chỉ áp dụng cho khung dải strip 600×1800")
 
 
-async def _load_verified_export_image_bytes(
+async def _stream_verified_export_image(
     bs: Optional[Dict[str, Any]],
     rec: Optional[Dict[str, Any]],
-) -> Optional[tuple[bytes, str]]:
+    *,
+    request: Request,
+    as_attachment: bool,
+    export_id: str,
+) -> StreamingResponse:
     """
-    Load verified non-empty composite image bytes in strict priority order:
-    (1) Local file in EXPORTS_DIR with size > 0 bytes
-    (2) Google Drive `drive_file_id` via Service Account (verified > 0 bytes)
-    (3) Cloudinary HTTPS URL (verified HTTP 200, image/* content-type, > 0 bytes)
-    NEVER returns empty/0-byte data!
+    Memory-safe chunked image stream in strict priority order:
+    (1) Local file (> 0 bytes) -> (2) Google Drive Service Account -> (3) Cloudinary HTTPS.
+    NEVER buffers full file in RAM or serves 0-byte responses.
     """
+    sess_code = format_session_code(bs["session_token"]) if bs else f"PB_{export_id[:6].upper()}"
+
     fname = (bs.get("result_filename") if bs else "") or (rec.get("filename") if rec else "")
     local_fp = _is_valid_composite_local_file(fname)
     if local_fp:
-        raw = local_fp.read_bytes()
-        if raw:
-            mt = "image/png" if local_fp.suffix.lower() == ".png" else "image/jpeg"
-            return raw, mt
+        mt = "image/png" if local_fp.suffix.lower() == ".png" else "image/jpeg"
+        ext = ".png" if mt == "image/png" else ".jpg"
+        return _stream_local_file_response(
+            local_fp,
+            mt,
+            request=request,
+            attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
+            cache_control="private, max-age=300",
+        )
 
     drive_fid = (
         (bs.get("drive_composite_file_id") if bs else "")
@@ -5023,113 +5500,174 @@ async def _load_verified_export_image_bytes(
         or ""
     ).strip()
     if drive_fid:
-        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
-        if dl and dl[0] and len(dl[0]) > 0:
-            mt = (dl[1] or "image/png").lower()
-            if not mt.startswith("image/"):
-                mt = "image/png"
-            return dl[0], mt
+        drive_fname = (bs.get("drive_composite_filename") if bs else "") or f"{sess_code}.png"
+        ext = ".jpg" if drive_fname.lower().endswith((".jpg", ".jpeg")) else ".png"
+        def_mt = "image/jpeg" if ext == ".jpg" else "image/png"
+        resp = await _stream_drive_file_response(
+            drive_fid,
+            request=request,
+            default_media_type=def_mt,
+            attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
+            cache_control="private, max-age=300",
+        )
+        if resp is not None:
+            return resp
 
     remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
     if remote.startswith(("http://", "https://")) and "drive.google.com" not in remote.lower() and not _is_blocked_demo_or_frame_url(remote):
-        try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                resp = await client.get(remote)
-                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                if resp.status_code == 200 and len(resp.content) > 0 and ctype.startswith("image/"):
-                    return resp.content, ctype
-        except Exception:
-            pass
-    return None
+        ext = ".jpg" if remote.lower().endswith((".jpg", ".jpeg")) else ".png"
+        resp = await _stream_remote_url_response(
+            remote,
+            expected_prefix="image/",
+            attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
+            cache_control="private, max-age=300",
+        )
+        if resp is not None:
+            return resp
+
+    raise HTTPException(status_code=404, detail="File đã hết hạn lưu trữ")
 
 
 @app.get("/api/exports/{export_id}/image")
-async def api_view_export_image(export_id: str):
-    """Inline restart-proof preview proxy: Local (>0B) -> Google Drive Service Account -> Cloudinary (never 0-byte!)."""
+async def api_view_export_image(export_id: str, request: Request):
+    """Inline chunked preview proxy: Local (>0B) -> Google Drive Service Account -> Cloudinary (zero RAM bloat)."""
     bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
-    loaded = await _load_verified_export_image_bytes(bs, rec)
-    if not loaded:
-        raise HTTPException(status_code=404, detail="File đã hết hạn lưu trữ")
-    raw, mt = loaded
-    return StreamingResponse(
-        BytesIO(raw),
-        media_type=mt,
-        headers={
-            "Content-Length": str(len(raw)),
-            "Cache-Control": "private, max-age=300",
-        },
-    )
+    return await _stream_verified_export_image(bs, rec, request=request, as_attachment=False, export_id=export_id)
 
 
 @app.get("/api/exports/{export_id}/download")
-async def api_download_export(export_id: str):
-    """Verified non-empty download proxy returning `{session_code}_final.png` with strict Content-Type & >0 bytes."""
+async def api_download_export(export_id: str, request: Request):
+    """Chunked download proxy returning `{session_code}.png` with strict Content-Type & >0 bytes."""
     bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
-    loaded = await _load_verified_export_image_bytes(bs, rec)
-    if not loaded:
-        raise HTTPException(status_code=404, detail="File đã hết hạn lưu trữ")
-    raw, mt = loaded
+    return await _stream_verified_export_image(bs, rec, request=request, as_attachment=True, export_id=export_id)
+
+
+async def _stream_verified_export_video(
+    bs: Optional[Dict[str, Any]],
+    rec: Optional[Dict[str, Any]],
+    *,
+    request: Request,
+    as_attachment: bool,
+    export_id: str,
+) -> StreamingResponse:
+    """
+    Memory-safe chunked video stream with HTTP Range (`206 Partial Content`, `Accept-Ranges: bytes`) for iOS Safari:
+    Priority: (1) Local video file (>0B) -> (2) Google Drive `drive_video_file_id` -> (3) Cloudinary HTTPS.
+    """
     sess_code = format_session_code(bs["session_token"]) if bs else f"PB_{export_id[:6].upper()}"
-    ext = ".png" if "png" in mt else ".jpg"
-    fname = f"{sess_code}_final{ext}"
-    return StreamingResponse(
-        BytesIO(raw),
-        media_type=mt,
-        headers={
-            "Content-Length": str(len(raw)),
-            "Content-Disposition": f'attachment; filename="{fname}"',
-        },
+
+    # 1. Local video (> 0 bytes): .mp4, .webm, or .gif
+    cand_names = [
+        (bs.get("process_video_filename") if bs else "") or "",
+        (rec.get("mp4_filename") if rec else "") or "",
+        (rec.get("gif_filename") if rec else "") or "",
+    ]
+    for cname in cand_names:
+        local_vp = _is_valid_video_local_file(cname)
+        if local_vp:
+            ext = local_vp.suffix.lower() or ".mp4"
+            mt = _guess_video_mime(local_vp.name, fallback="video/mp4")
+            return _stream_local_file_response(
+                local_vp,
+                mt,
+                request=request,
+                attachment_filename=f"{sess_code}_video{ext}" if as_attachment else None,
+                cache_control="private, max-age=300",
+            )
+
+    # 2. Google Drive Service Account chunked Range stream
+    drive_vid_id = (bs.get("drive_video_file_id") if bs else "") or ""
+    if drive_vid_id:
+        drive_vname = (bs.get("drive_video_filename") if bs else "") or f"{sess_code}_video.mp4"
+        mt = _guess_video_mime(drive_vname, fallback="video/mp4")
+        ext = ".webm" if mt == "video/webm" else (".gif" if mt == "image/gif" else ".mp4")
+        resp = await _stream_drive_file_response(
+            drive_vid_id,
+            request=request,
+            default_media_type=mt,
+            attachment_filename=f"{sess_code}_video{ext}" if as_attachment else None,
+            cache_control="private, max-age=300",
+        )
+        if resp is not None:
+            return resp
+
+    # 3. Cloudinary HTTPS chunked stream fallback
+    remote = ((rec.get("mp4_url") if rec else "") or (bs.get("process_video_url") if bs else "")).strip()
+    if remote.startswith(("http://", "https://")) and "drive.google.com" not in remote.lower():
+        ext = ".webm" if remote.lower().endswith(".webm") else (".gif" if remote.lower().endswith(".gif") else ".mp4")
+        resp = await _stream_remote_url_response(
+            remote,
+            attachment_filename=f"{sess_code}_video{ext}" if as_attachment else None,
+            cache_control="private, max-age=300",
+        )
+        if resp is not None:
+            return resp
+
+    raise HTTPException(status_code=404, detail="Video không tồn tại hoặc đã hết hạn lưu trữ")
+
+
+@app.get("/api/exports/{export_id}/video")
+async def api_stream_export_video(export_id: str, request: Request, download: int = 0):
+    """Inline iOS-Safari-compatible chunked video stream (`Accept-Ranges: bytes`), or attachment with `?download=1`."""
+    bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
+    return await _stream_verified_export_video(
+        bs,
+        rec,
+        request=request,
+        as_attachment=bool(download),
+        export_id=export_id,
     )
 
 
 @app.get("/api/exports/{export_id}/gif")
-async def api_download_export_gif(export_id: str):
-    _, rec = _resolve_session_or_export(export_id)
-    if not rec:
-        raise HTTPException(status_code=404, detail="Không tìm thấy file Boomerang GIF")
-    gif_name = rec.get("gif_filename") or ""
-    gif_path = EXPORTS_DIR / gif_name if gif_name else None
-    if gif_path and gif_path.exists():
-        return FileResponse(
+async def api_download_export_gif(export_id: str, request: Request, download: int = 0):
+    bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
+    sess_code = format_session_code(bs["session_token"]) if bs else f"PB_{export_id[:6].upper()}"
+    gif_name = (rec.get("gif_filename") if rec else "") or ""
+    if not gif_name and bs and (bs.get("process_video_filename") or "").lower().endswith(".gif"):
+        gif_name = bs["process_video_filename"]
+    gif_path = _is_valid_video_local_file(gif_name)
+    if gif_path:
+        return _stream_local_file_response(
             gif_path,
-            media_type="image/gif",
-            filename=f"Photobooth_Boomerang_{export_id}.gif",
-            headers={"Content-Disposition": f'attachment; filename="Photobooth_Boomerang_{export_id}.gif"'},
+            "image/gif",
+            request=request,
+            attachment_filename=f"{sess_code}_boomerang.gif" if download else None,
         )
-    remote = (rec.get("gif_url") or "").strip()
+    drive_vid_id = (bs.get("drive_video_file_id") if bs else "") or ""
+    drive_vname = (bs.get("drive_video_filename") if bs else "") or ""
+    if drive_vid_id and drive_vname.lower().endswith(".gif"):
+        resp = await _stream_drive_file_response(
+            drive_vid_id,
+            request=request,
+            default_media_type="image/gif",
+            attachment_filename=f"{sess_code}_boomerang.gif" if download else None,
+        )
+        if resp is not None:
+            return resp
+    remote = ((rec.get("gif_url") if rec else "") or "").strip()
     if remote.startswith(("http://", "https://")):
-        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+        resp = await _stream_remote_url_response(
+            remote,
+            expected_prefix="image/",
+            attachment_filename=f"{sess_code}_boomerang.gif" if download else None,
+        )
+        if resp is not None:
+            return resp
     raise HTTPException(status_code=404, detail="File Boomerang GIF không tồn tại")
 
 
 @app.get("/api/exports/{export_id}/mp4")
-async def api_download_export_mp4(export_id: str):
-    bs, rec = _resolve_session_or_export(export_id)
-    mp4_name = (rec.get("mp4_filename") if rec else "") or (bs.get("process_video_filename") if bs else "")
-    if mp4_name and mp4_name.lower().endswith(".mp4"):
-        mp4_path = EXPORTS_DIR / mp4_name
-        if mp4_path.exists():
-            return FileResponse(
-                mp4_path,
-                media_type="video/mp4",
-                filename=f"Photobooth_Process_{export_id}.mp4",
-                headers={"Content-Disposition": f'attachment; filename="Photobooth_Process_{export_id}.mp4"'},
-            )
-    remote = ((rec.get("mp4_url") if rec else "") or (bs.get("process_video_url") if bs else "")).strip()
-    if remote.startswith(("http://", "https://")):
-        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
-    drive_vid_id = (bs.get("drive_video_file_id") if bs else "") or ""
-    if drive_vid_id:
-        dl = await asyncio.to_thread(download_drive_file_bytes, drive_vid_id)
-        if dl and dl[0]:
-            mt = dl[1] or "video/mp4"
-            ext = ".mp4" if "mp4" in mt else ".gif"
-            return StreamingResponse(
-                BytesIO(dl[0]),
-                media_type=mt,
-                headers={"Content-Disposition": f'attachment; filename="Photobooth_Process_{export_id}{ext}"'},
-            )
-    raise HTTPException(status_code=404, detail="File Video MP4 không tồn tại")
+async def api_download_export_mp4(export_id: str, request: Request, inline: int = 0):
+    """Chunked MP4/WebM video endpoint (attachment by default, or inline with `?inline=1`, full HTTP Range support)."""
+    bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
+    return await _stream_verified_export_video(
+        bs,
+        rec,
+        request=request,
+        as_attachment=not bool(inline),
+        export_id=export_id,
+    )
 
 
 if __name__ == "__main__":

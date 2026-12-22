@@ -2330,6 +2330,133 @@
     camFilterBadge.textContent = f.label;
   }
 
+  // ---------- MediaRecorder (iOS-first MP4, WebM fallback, zero 0-byte uploads) ----------
+  let activeMediaRecorder = null;
+  let recordedVideoChunks = [];
+  let recordedVideoMime = "";
+  let recordedVideoBlob = null;
+  let recorderStopTimer = null;
+
+  function pickSupportedVideoMimeType() {
+    if (typeof window.MediaRecorder === "undefined" || typeof window.MediaRecorder.isTypeSupported !== "function") {
+      return "";
+    }
+    const candidates = [
+      "video/mp4;codecs=avc1.42E01E",
+      "video/mp4",
+      "video/webm;codecs=vp9",
+      "video/webm;codecs=vp8",
+      "video/webm",
+    ];
+    for (const mime of candidates) {
+      try {
+        if (window.MediaRecorder.isTypeSupported(mime)) return mime;
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  function startSessionVideoRecording(stream) {
+    if (!stream || typeof window.MediaRecorder === "undefined") return;
+    if (activeMediaRecorder && activeMediaRecorder.state === "recording") return;
+    recordedVideoChunks = [];
+    recordedVideoBlob = null;
+    recordedVideoMime = pickSupportedVideoMimeType();
+    try {
+      const opts = recordedVideoMime
+        ? { mimeType: recordedVideoMime, videoBitsPerSecond: 900000 }
+        : { videoBitsPerSecond: 900000 };
+      const mr = new MediaRecorder(stream, opts);
+      if (!recordedVideoMime && mr.mimeType) recordedVideoMime = mr.mimeType;
+      mr.ondataavailable = (ev) => {
+        if (ev && ev.data && ev.data.size > 0) {
+          recordedVideoChunks.push(ev.data);
+        }
+      };
+      mr.onerror = () => {
+        recordedVideoChunks = [];
+        recordedVideoBlob = null;
+      };
+      mr.start(1000);
+      activeMediaRecorder = mr;
+      clearTimeout(recorderStopTimer);
+      // Cap live video at 45s to keep file lightweight (~2-4MB) for fast mobile streaming
+      recorderStopTimer = setTimeout(() => {
+        if (activeMediaRecorder && activeMediaRecorder.state === "recording") {
+          stopAndCollectRecordedVideo().catch(() => {});
+        }
+      }, 45000);
+    } catch (err) {
+      console.warn("[Video] MediaRecorder unavailable:", err);
+      activeMediaRecorder = null;
+    }
+  }
+
+  function stopAndCollectRecordedVideo() {
+    clearTimeout(recorderStopTimer);
+    recorderStopTimer = null;
+    if (recordedVideoBlob && recordedVideoBlob.size > 0) {
+      return Promise.resolve({ blob: recordedVideoBlob, mime: recordedVideoMime || recordedVideoBlob.type || "video/mp4" });
+    }
+    const mr = activeMediaRecorder;
+    if (!mr) {
+      return Promise.resolve(null);
+    }
+    if (mr.state === "inactive") {
+      activeMediaRecorder = null;
+      const mime = recordedVideoMime || mr.mimeType || "video/mp4";
+      const blob = recordedVideoChunks.length ? new Blob(recordedVideoChunks, { type: mime }) : null;
+      recordedVideoChunks = [];
+      if (blob && blob.size > 0) {
+        recordedVideoBlob = blob;
+        return Promise.resolve({ blob, mime });
+      }
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finalize = () => {
+        if (settled) return;
+        settled = true;
+        activeMediaRecorder = null;
+        const mime = recordedVideoMime || mr.mimeType || "video/mp4";
+        const blob = recordedVideoChunks.length ? new Blob(recordedVideoChunks, { type: mime }) : null;
+        recordedVideoChunks = [];
+        if (blob && blob.size > 0) {
+          recordedVideoBlob = blob;
+          resolve({ blob, mime });
+        } else {
+          resolve(null);
+        }
+      };
+      const safetyTimer = setTimeout(finalize, 3000);
+      mr.onstop = () => {
+        clearTimeout(safetyTimer);
+        finalize();
+      };
+      try {
+        mr.stop();
+      } catch (_) {
+        clearTimeout(safetyTimer);
+        finalize();
+      }
+    });
+  }
+
+  function uploadRecordedVideoInBackground(token, collected) {
+    if (!token || !collected || !collected.blob || collected.blob.size <= 0) return;
+    const mime = (collected.mime || collected.blob.type || "video/mp4").split(";")[0].trim().toLowerCase();
+    const ext = mime.includes("webm") ? "webm" : "mp4";
+    const fd = new FormData();
+    fd.append("file", collected.blob, `process_video.${ext}`);
+    fetchWithTimeout(`/api/sessions/${encodeURIComponent(token)}/upload-video`, {
+      method: "POST",
+      body: fd,
+    }, 30000).catch((err) => {
+      console.warn("[Video] Background upload failed (server fallback active):", err);
+    });
+  }
+
   async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showToast("❌ Trình duyệt hoặc kết nối HTTP không hỗ trợ Camera (cần HTTPS hoặc localhost).");
@@ -2356,6 +2483,7 @@
       if (!state.pkgTimerRunning && getSelectedPackage()) {
         startPackageSessionTimer();
       }
+      startSessionVideoRecording(stream);
     } catch (err) {
       console.error(err);
       showToast("❌ Không thể mở Camera: hãy cấp quyền truy cập Camera cho trình duyệt.");
@@ -2363,6 +2491,13 @@
   }
 
   function stopCamera() {
+    clearTimeout(recorderStopTimer);
+    recorderStopTimer = null;
+    if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") {
+      try {
+        activeMediaRecorder.stop();
+      } catch (_) {}
+    }
     state.autoShooting = false;
     if (btnAutoShoot) {
       btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói";
@@ -2962,10 +3097,15 @@
       finishingCapture = true;
       setButtonBusy(btnGoToFrame, true, "Đang khóa Camera...");
       try {
-        // Screen 6 -> Screen 7: Permanently lock capture, turn off camera & start 90s reminder
+        // Screen 6 -> Screen 7: Wait cleanly for MediaRecorder onstop (verify blob.size > 0), then lock Camera
         state.autoShooting = false;
         stopPackageSessionTimer();
+        const collectedVideo = await stopAndCollectRecordedVideo();
         stopCamera();
+        if (state.boothToken && collectedVideo && collectedVideo.blob && collectedVideo.blob.size > 0) {
+          uploadRecordedVideoInBackground(state.boothToken, collectedVideo);
+        }
+        recordedVideoBlob = null;
 
         if (state.boothToken) {
           try {
@@ -3838,8 +3978,24 @@
     }
 
     const applyVideoReady = (d) => {
-      const vidDl = safeUrl(d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
-      const vidExt = (d.process_video_download_url || d.mp4_download_url) ? "mp4" : "gif";
+      const vStatus = String(d.video_status || "").toLowerCase();
+      if (vStatus === "no_video") {
+        if (btnS8VideoDownload) {
+          btnS8VideoDownload.dataset.downloadUrl = "";
+          btnS8VideoDownload.classList.add("hidden");
+        }
+        if (tabS8Gif) tabS8Gif.classList.add("hidden");
+        return true; // Stop polling cleanly — no dead video link
+      }
+      const vidDl = safeUrl(d.video_download_url || d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
+      const vidMime = String(d.video_mime_type || "").toLowerCase();
+      const vidExt = vidMime.includes("webm")
+        ? "webm"
+        : vidMime.includes("gif")
+          ? "gif"
+          : (d.video_download_url || d.mp4_download_url)
+            ? "mp4"
+            : "gif";
       if (btnS8VideoDownload) {
         if (vidDl) {
           btnS8VideoDownload.dataset.downloadUrl = vidDl;

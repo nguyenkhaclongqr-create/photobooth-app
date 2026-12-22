@@ -235,6 +235,7 @@ class BoothSession(Base):
     result_filename = Column(String(255), nullable=True)
     process_video_url = Column(String(1000), nullable=True)
     process_video_filename = Column(String(255), nullable=True)
+    video_status = Column(String(24), default="processing", nullable=False)  # processing / ready / no_video
     format_type = Column(String(32), default="sheet_4x6", nullable=False)
     result_width = Column(Integer, default=1200, nullable=False)
     result_height = Column(Integer, default=1800, nullable=False)
@@ -341,6 +342,7 @@ def init_db() -> None:
         ("sessions", "drive_video_filename", "ALTER TABLE sessions ADD COLUMN drive_video_filename VARCHAR(255)"),
         ("sessions", "drive_original_files_json", "ALTER TABLE sessions ADD COLUMN drive_original_files_json TEXT"),
         ("sessions", "hidden_in_album", "ALTER TABLE sessions ADD COLUMN hidden_in_album BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("sessions", "video_status", "ALTER TABLE sessions ADD COLUMN video_status VARCHAR(24) NOT NULL DEFAULT 'processing'"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
@@ -2340,6 +2342,7 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "drive_composite_file_id": getattr(s, "drive_composite_file_id", None) or "",
         "drive_composite_filename": getattr(s, "drive_composite_filename", None) or f"{sess_code}_final.png",
         "drive_video_file_id": getattr(s, "drive_video_file_id", None) or "",
+        "video_drive_file_id": getattr(s, "drive_video_file_id", None) or "",
         "drive_video_filename": getattr(s, "drive_video_filename", None) or f"{sess_code}_video.mp4",
         "drive_original_files": orig_files,
         "frame_id": s.frame_id or "",
@@ -2351,6 +2354,7 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "result_filename": s.result_filename or "",
         "process_video_url": s.process_video_url or "",
         "process_video_filename": s.process_video_filename or "",
+        "video_status": getattr(s, "video_status", None) or ("ready" if (s.process_video_url or getattr(s, "drive_video_file_id", None)) else "processing"),
         "format_type": s.format_type or "sheet_4x6",
         "result_width": int(s.result_width or 1200),
         "result_height": int(s.result_height or 1800),
@@ -2534,6 +2538,7 @@ def set_booth_session_drive(
         if drive_video_file_id:
             row.drive_video_file_id = drive_video_file_id.strip()
             row.drive_video_filename = (drive_video_filename or "").strip() or f"{sess_code}_video.mp4"
+            row.video_status = "ready"
         if append_original_files:
             try:
                 existing = json.loads(row.drive_original_files_json or "[]")
@@ -2560,8 +2565,9 @@ def update_booth_session_media(
     result_image_url: Optional[str] = None,
     process_video_url: Optional[str] = None,
     process_video_filename: Optional[str] = None,
+    video_status: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update BoothSession composite/video URLs after asynchronous background FFmpeg/Cloudinary finishes."""
+    """Update BoothSession composite/video URLs & video_status after capture upload or background FFmpeg/Cloudinary."""
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
         if not row:
@@ -2572,6 +2578,10 @@ def update_booth_session_media(
             row.process_video_url = process_video_url
         if process_video_filename:
             row.process_video_filename = process_video_filename
+        if video_status in ("processing", "ready", "no_video"):
+            row.video_status = video_status
+        elif process_video_url or process_video_filename:
+            row.video_status = "ready"
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)

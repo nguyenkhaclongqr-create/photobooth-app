@@ -89,7 +89,8 @@
       border-radius: 16px;
       margin-bottom: 16px;
     }
-    .photo-wrap img {
+    .photo-wrap img,
+    .photo-wrap video {
       width: auto;
       max-width: 100%;
       max-height: 520px;
@@ -98,6 +99,35 @@
       margin: 0 auto;
       border-radius: 8px;
       display: block;
+      background: #111111;
+    }
+    .photo-wrap img {
+      background: transparent;
+    }
+    .ios-save-hint {
+      margin: 10px 0 14px;
+      padding: 9px 12px;
+      border-radius: 12px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text);
+      font-weight: 600;
+      line-height: 1.45;
+    }
+    .processing-banner {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: #FFFBEB;
+      border: 1px solid #FDE68A;
+      color: #92400E;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 12px;
     }
     .btn-download {
       display: flex;
@@ -355,109 +385,176 @@
 
         const imgUrl = safeUrl(data.image_url);
         const dlUrl = safeUrl(data.download_url);
-        const psDlUrl = safeUrl(data.print_sheet_download_url);
-        const gifUrl = safeUrl(data.gif_url);
-        const gifDlUrl = safeUrl(data.gif_download_url);
-        const mp4DlUrl = safeUrl(data.mp4_download_url);
-        const processVideoDl = safeUrl(data.process_video_download_url || mp4DlUrl || gifDlUrl);
+        const dlName = data.download_filename || `${data.session_code || exportId}.png`;
 
-        let tabPhoto, tabGif, imgPhoto, imgGif;
-
-        if (gifUrl) {
-          const tabs = document.createElement("div");
-          tabs.className = "media-tabs";
-
-          tabPhoto = document.createElement("button");
-          tabPhoto.className = "media-tab active";
-          tabPhoto.type = "button";
-          tabPhoto.textContent = "Ảnh gốc siêu nét";
-
-          tabGif = document.createElement("button");
-          tabGif.className = "media-tab";
-          tabGif.type = "button";
-          tabGif.textContent = "Video quá trình";
-
-          tabs.append(tabPhoto, tabGif);
-          content.appendChild(tabs);
-        }
+        const tabsSlot = document.createElement("div");
+        content.appendChild(tabsSlot);
 
         const photoWrap = document.createElement("div");
         photoWrap.className = "photo-wrap";
 
-        imgPhoto = document.createElement("img");
-        imgPhoto.src = imgUrl;
-        imgPhoto.alt = "Photobooth Photo";
+        const imgPhoto = document.createElement("img");
+        imgPhoto.src = imgUrl ? `${imgUrl}?_t=${Date.now()}` : "";
+        imgPhoto.alt = "Ảnh Photobooth siêu nét";
         photoWrap.appendChild(imgPhoto);
 
-        if (gifUrl) {
-          imgGif = document.createElement("img");
-          imgGif.className = "hidden";
-          imgGif.src = gifUrl;
-          imgGif.alt = "Video quá trình chụp";
-          photoWrap.appendChild(imgGif);
-        }
+        const videoStageSlot = document.createElement("div");
+        videoStageSlot.className = "hidden";
+        photoWrap.appendChild(videoStageSlot);
         content.appendChild(photoWrap);
+
+        // Prominent iOS / Zalo / FB In-App Browser save tip right below the photo
+        const iosHint = document.createElement("div");
+        iosHint.className = "ios-save-hint";
+        iosHint.textContent = '📱 Trên iPhone / Zalo / FB: nhấn giữ trực tiếp vào ảnh → chọn "Lưu vào Ảnh"';
+        content.appendChild(iosHint);
 
         const dlLink = document.createElement("a");
         dlLink.className = "btn-download";
-        dlLink.href = dlUrl;
-        dlLink.setAttribute("download", "");
+        dlLink.href = dlUrl || "#";
+        dlLink.setAttribute("download", dlName);
         dlLink.textContent = "⬇️ Tải ảnh gốc siêu nét";
         content.appendChild(dlLink);
 
         const vidSlot = document.createElement("div");
         content.appendChild(vidSlot);
 
-        function renderVideoLinks(d) {
-          vidSlot.replaceChildren();
-          const pVid = safeUrl(d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
-          const mDl = safeUrl(d.mp4_download_url);
-          const gDl = safeUrl(d.gif_download_url);
-          if (pVid) {
-            const vidLink = document.createElement("a");
-            vidLink.className = "btn-gif";
-            vidLink.style.marginBottom = "10px";
-            vidLink.href = pVid;
-            vidLink.setAttribute("download", "");
-            vidLink.textContent = "🎬 Tải video quá trình chụp";
-            vidSlot.appendChild(vidLink);
-          }
-          if (mDl && gDl) {
-            const gifLink = document.createElement("a");
-            gifLink.className = "btn-gif";
-            gifLink.style.marginBottom = "10px";
-            gifLink.href = gDl;
-            gifLink.setAttribute("download", "");
-            gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
-            vidSlot.appendChild(gifLink);
-          }
-          return Boolean(pVid);
+        let activeMediaTab = "photo";
+        let renderedVideoKey = "";
+
+        function switchMediaTab(tabName) {
+          activeMediaTab = tabName;
+          const isPhoto = tabName === "photo";
+          imgPhoto.classList.toggle("hidden", !isPhoto);
+          videoStageSlot.classList.toggle("hidden", isPhoto);
+          tabsSlot.querySelectorAll(".media-tab").forEach((b) => {
+            b.classList.toggle("active", b.getAttribute("data-mtab") === tabName);
+          });
         }
 
-        const hasVidNow = renderVideoLinks(data);
-        if (!hasVidNow && data.video_processing) {
-          const pendingVid = document.createElement("div");
-          pendingVid.className = "expiry-badge";
-          pendingVid.style.marginBottom = "10px";
-          pendingVid.textContent = "🎬 Video quá trình chụp đang hoàn thiện (tự hiện sau vài giây)...";
-          vidSlot.appendChild(pendingVid);
+        function renderMediaAndVideoState(d) {
+          vidSlot.replaceChildren();
+          const vStatus = String(d.video_status || "").toLowerCase();
+          const vMime = String(d.video_mime_type || "").toLowerCase();
+          const vStream = safeUrl(d.video_stream_url || d.process_video_url || d.gif_url);
+          const vDl = safeUrl(d.video_download_url || d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
+          const gDl = safeUrl(d.gif_download_url);
+          const sessCode = d.session_code || exportId;
 
-          let vidTries = 0;
-          const vidPoller = setInterval(async () => {
-            vidTries += 1;
-            if (vidTries > 12) {
-              clearInterval(vidPoller);
+          if (vStatus === "ready" && (vStream || vDl)) {
+            // Render media switcher tabs (Photo | Video)
+            const key = `${vMime}|${vStream}|${vDl}`;
+            if (renderedVideoKey !== key) {
+              renderedVideoKey = key;
+              tabsSlot.replaceChildren();
+              const tabs = document.createElement("div");
+              tabs.className = "media-tabs";
+
+              const tabP = document.createElement("button");
+              tabP.className = "media-tab" + (activeMediaTab === "photo" ? " active" : "");
+              tabP.type = "button";
+              tabP.setAttribute("data-mtab", "photo");
+              tabP.textContent = "🖼️ Ảnh gốc siêu nét";
+              tabP.addEventListener("click", () => switchMediaTab("photo"));
+
+              const tabV = document.createElement("button");
+              tabV.className = "media-tab" + (activeMediaTab === "video" ? " active" : "");
+              tabV.type = "button";
+              tabV.setAttribute("data-mtab", "video");
+              tabV.textContent = "🎬 Video kỷ niệm";
+              tabV.addEventListener("click", () => switchMediaTab("video"));
+
+              tabs.append(tabP, tabV);
+              tabsSlot.appendChild(tabs);
+
+              videoStageSlot.replaceChildren();
+              if (vMime.startsWith("video/") && vStream) {
+                const vidEl = document.createElement("video");
+                vidEl.controls = true;
+                vidEl.playsInline = true;
+                vidEl.setAttribute("playsinline", "");
+                vidEl.setAttribute("webkit-playsinline", "");
+                vidEl.preload = "metadata";
+                vidEl.src = vStream;
+                videoStageSlot.appendChild(vidEl);
+              } else if (vStream) {
+                const gifImg = document.createElement("img");
+                gifImg.src = vStream;
+                gifImg.alt = "Video quá trình chụp";
+                videoStageSlot.appendChild(gifImg);
+              }
+            }
+
+            if (vDl) {
+              const vidExt = vMime.includes("webm") ? "webm" : (vMime.includes("gif") ? "gif" : "mp4");
+              const vidLink = document.createElement("a");
+              vidLink.className = "btn-gif";
+              vidLink.style.marginBottom = "10px";
+              vidLink.href = vDl;
+              vidLink.setAttribute("download", `${sessCode}_video.${vidExt}`);
+              vidLink.textContent = "🎬 Tải video quá trình chụp";
+              vidSlot.appendChild(vidLink);
+            }
+            if (gDl && gDl !== vDl) {
+              const gifLink = document.createElement("a");
+              gifLink.className = "btn-gif";
+              gifLink.style.marginBottom = "10px";
+              gifLink.href = gDl;
+              gifLink.setAttribute("download", `${sessCode}_boomerang.gif`);
+              gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
+              vidSlot.appendChild(gifLink);
+            }
+            return "ready";
+          }
+
+          if (vStatus === "no_video") {
+            // Cleanly hide video UI — never show an empty or broken link
+            tabsSlot.replaceChildren();
+            videoStageSlot.replaceChildren();
+            return "no_video";
+          }
+
+          // Processing state: show friendly message while background upload/encoding completes
+          const proc = document.createElement("div");
+          proc.className = "processing-banner";
+          proc.textContent = "⏳ Ảnh/video đang hoàn tất, vui lòng đợi vài giây...";
+          vidSlot.appendChild(proc);
+          return "processing";
+        }
+
+        const initialVideoState = renderMediaAndVideoState(data);
+        const needsMediaPoll = initialVideoState === "processing" || data.image_ready === false;
+        if (needsMediaPoll) {
+          let mediaTries = 0;
+          const MAX_MEDIA_TRIES = 12; // 5s * 12 = max 60s
+          let mediaPollTimer = null;
+
+          const pollMediaOnce = async () => {
+            mediaTries += 1;
+            if (mediaTries > MAX_MEDIA_TRIES) {
+              vidSlot.replaceChildren();
               return;
             }
             try {
-              const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}`, { cache: "no-store" });
-              if (!vr.ok) return;
-              const vd = await vr.json();
-              if (renderVideoLinks(vd)) {
-                clearInterval(vidPoller);
+              const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
+              if (vr.ok) {
+                const vd = await vr.json();
+                if (vd.image_ready && (!imgPhoto.complete || imgPhoto.naturalWidth === 0)) {
+                  imgPhoto.src = `${safeUrl(vd.image_url)}?_t=${Date.now()}`;
+                }
+                const st = renderMediaAndVideoState(vd);
+                if (st !== "processing" && vd.image_ready !== false) {
+                  return; // Done (either ready or no_video)
+                }
               }
             } catch (_) {}
-          }, 2500);
+            if (mediaTries < MAX_MEDIA_TRIES) {
+              mediaPollTimer = setTimeout(pollMediaOnce, 5000);
+            } else {
+              vidSlot.replaceChildren();
+            }
+          };
+          mediaPollTimer = setTimeout(pollMediaOnce, 5000);
         }
 
         // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)
@@ -765,23 +862,8 @@
 
         const tip = document.createElement("div");
         tip.className = "tip";
-        tip.textContent = 'Mẹo trên iPhone/Safari: bạn cũng có thể nhấn giữ trực tiếp vào ảnh rồi chọn "Lưu vào Ảnh".';
+        tip.textContent = "💡 Nếu mở từ Zalo hoặc Facebook mà nút tải không hoạt động, hãy nhấn giữ vào ảnh để Lưu vào Ảnh hoặc chọn \"Mở bằng Safari / Chrome\".";
         content.appendChild(tip);
-
-        if (tabPhoto && tabGif && imgPhoto && imgGif) {
-          tabPhoto.addEventListener("click", () => {
-            tabPhoto.classList.add("active");
-            tabGif.classList.remove("active");
-            imgPhoto.classList.remove("hidden");
-            imgGif.classList.add("hidden");
-          });
-          tabGif.addEventListener("click", () => {
-            tabGif.classList.add("active");
-            tabPhoto.classList.remove("active");
-            imgGif.classList.remove("hidden");
-            imgPhoto.classList.add("hidden");
-          });
-        }
       } catch (err) {
         meta.textContent = "";
         const errDiv = document.createElement("div");
