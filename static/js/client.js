@@ -965,7 +965,10 @@
       userNavigatedPastWelcome = true;
       setButtonBusy(btnStartKiosk, true, "Đang khởi tạo phiên...");
       try {
-        await ensureBoothSessionToken(!state.boothToken || state.captureEnded);
+        await Promise.all([
+          ensureBoothSessionToken(!state.boothToken || state.captureEnded),
+          fetchModes(),
+        ]);
         goToScreen(2);
       } catch (err) {
         const msg = err && err.name === "AbortError"
@@ -1196,13 +1199,34 @@
     }
   }
 
+  function parseStrictBool(val, fallback = false) {
+    if (typeof val === "boolean") return val;
+    if (typeof val === "number") return val !== 0;
+    if (typeof val === "string") {
+      const s = val.trim().toLowerCase();
+      if (["true", "1", "yes", "on"].includes(s)) return true;
+      if (["false", "0", "no", "off"].includes(s)) return false;
+    }
+    return Boolean(fallback);
+  }
+
   async function fetchModes() {
     try {
-      const res = await fetchWithTimeout("/api/modes", { cache: "no-store" }, 25000);
+      const res = await fetchWithTimeout(
+        `/api/modes?_t=${Date.now()}`,
+        { cache: "no-store", headers: { "Cache-Control": "no-store" } },
+        25000
+      );
       if (!res.ok) return;
       const data = await res.json();
-      state.pricingEnabled = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
-      state.freeWatermarkEnabled = Boolean(data.free_watermark_enabled);
+      const rawPricing =
+        data.pricing_enabled !== undefined
+          ? data.pricing_enabled
+          : data.paid_mode !== undefined
+            ? data.paid_mode
+            : true;
+      state.pricingEnabled = parseStrictBool(rawPricing, true);
+      state.freeWatermarkEnabled = parseStrictBool(data.free_watermark_enabled, false);
       state.unlockedFrameIds = new Set(data.unlocked_frame_ids || []);
       state.unlockedPackageIds = new Set(data.unlocked_package_ids || []);
       renderPackages();
@@ -1401,12 +1425,16 @@
 
   async function fetchPackages() {
     try {
-      const res = await fetchWithTimeout("/api/packages", { cache: "no-store" }, 25000);
+      const res = await fetchWithTimeout(
+        `/api/packages?_t=${Date.now()}`,
+        { cache: "no-store", headers: { "Cache-Control": "no-store" } },
+        25000
+      );
       if (!res.ok) return;
       const data = await res.json();
       state.packages = data.packages || [];
       if (data.pricing_enabled !== undefined) {
-        state.pricingEnabled = Boolean(data.pricing_enabled);
+        state.pricingEnabled = parseStrictBool(data.pricing_enabled, true);
       }
       if (Array.isArray(data.unlocked_package_ids)) {
         state.unlockedPackageIds = new Set(data.unlocked_package_ids);
@@ -1438,7 +1466,11 @@
 
   async function fetchPrintPackages(retryCount = 0) {
     try {
-      const res = await fetchWithTimeout("/api/print-packages", { cache: "no-store" }, 25000);
+      const res = await fetchWithTimeout(
+        `/api/print-packages?_t=${Date.now()}`,
+        { cache: "no-store", headers: { "Cache-Control": "no-store" } },
+        25000
+      );
       if (!res.ok) {
         if (retryCount < 1 && res.status >= 500) {
           await new Promise((r) => setTimeout(r, 800));
@@ -1449,7 +1481,7 @@
       const data = await res.json();
       state.printPackages = Array.isArray(data.print_packages) ? data.print_packages : [];
       if (data.pricing_enabled !== undefined) {
-        state.pricingEnabled = Boolean(data.pricing_enabled);
+        state.pricingEnabled = parseStrictBool(data.pricing_enabled, true);
       }
       if (
         state.selectedPrintPackageId &&

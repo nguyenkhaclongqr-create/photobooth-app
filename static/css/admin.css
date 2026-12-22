@@ -127,6 +127,15 @@
   transform: translateX(22px);
 }
 
+.switch-input:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.switch-card.saving {
+  border-color: var(--primary);
+}
+
 /* FREE-Mode Warning Banner */
 .free-mode-banner {
   margin-bottom: 18px;

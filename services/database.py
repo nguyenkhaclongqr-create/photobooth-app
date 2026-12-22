@@ -962,6 +962,20 @@ def delete_db_frame(frame_id: str) -> Optional[Dict[str, Any]]:
 
 # ---------- Persistent Settings & Camera Tether Mode (PostgreSQL / SQLite) ----------
 
+def _parse_bool_setting(raw: Any, default: bool = False) -> bool:
+    """Strict boolean parser: never mis-parses string 'false'/'0' as True."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    text_val = str(raw if raw is not None else "").strip().lower()
+    if text_val in ("true", "1", "yes", "on"):
+        return True
+    if text_val in ("false", "0", "no", "off"):
+        return False
+    return bool(default)
+
+
 def get_db_setting(key: str, default: str = "") -> str:
     with SessionLocal() as db:
         row = db.query(AppSetting).filter(AppSetting.key == key).first()
@@ -982,35 +996,88 @@ def set_db_setting(key: str, value: str) -> str:
         return val_str
 
 
+def get_all_switch_states() -> Dict[str, bool]:
+    """Read all 3 master switches directly from PostgreSQL/SQLite in one fresh query (zero in-memory cache)."""
+    keys = ("camera_tether_mode", "pricing_enabled", "free_watermark_enabled")
+    with SessionLocal() as db:
+        rows = db.query(AppSetting).filter(AppSetting.key.in_(keys)).all()
+        mapping = {r.key: r.value for r in rows}
+    tether_on = _parse_bool_setting(mapping.get("camera_tether_mode"), default=False)
+    pricing_on = _parse_bool_setting(mapping.get("pricing_enabled"), default=True)
+    wm_on = _parse_bool_setting(mapping.get("free_watermark_enabled"), default=False)
+    return {
+        "camera_tether_mode": tether_on,
+        "pricing_enabled": pricing_on,
+        "paid_mode": pricing_on,
+        "online_mode": pricing_on,
+        "free_watermark_enabled": wm_on,
+    }
+
+
+def set_switch_states(
+    camera_tether_mode: Optional[bool] = None,
+    pricing_enabled: Optional[bool] = None,
+    free_watermark_enabled: Optional[bool] = None,
+) -> Dict[str, bool]:
+    """Atomically commit any subset of the 3 master switches to DB and return the freshly committed booleans."""
+    updates: Dict[str, str] = {}
+    if camera_tether_mode is not None:
+        updates["camera_tether_mode"] = "true" if _parse_bool_setting(camera_tether_mode, False) else "false"
+    if pricing_enabled is not None:
+        p_str = "true" if _parse_bool_setting(pricing_enabled, True) else "false"
+        updates["pricing_enabled"] = p_str
+        updates["online_mode"] = p_str
+    if free_watermark_enabled is not None:
+        updates["free_watermark_enabled"] = "true" if _parse_bool_setting(free_watermark_enabled, False) else "false"
+
+    if updates:
+        now = datetime.now(timezone.utc)
+        with SessionLocal() as db:
+            existing = {
+                r.key: r
+                for r in db.query(AppSetting).filter(AppSetting.key.in_(list(updates.keys()))).all()
+            }
+            for k, v in updates.items():
+                if k in existing:
+                    existing[k].value = v
+                    existing[k].updated_at = now
+                else:
+                    db.add(AppSetting(key=k, value=v, updated_at=now))
+            db.commit()
+
+    return get_all_switch_states()
+
+
 def get_camera_tether_mode() -> bool:
-    return get_db_setting("camera_tether_mode", "false").strip().lower() == "true"
+    return _parse_bool_setting(get_db_setting("camera_tether_mode", "false"), default=False)
 
 
 def set_camera_tether_mode(enabled: bool) -> bool:
-    set_db_setting("camera_tether_mode", "true" if enabled else "false")
-    return bool(enabled)
+    val = _parse_bool_setting(enabled, default=False)
+    set_db_setting("camera_tether_mode", "true" if val else "false")
+    return val
 
 
 def get_pricing_enabled() -> bool:
     """Global Paid Mode switch (default True: enforce VietQR pricing for frames with price > 0)."""
-    return get_db_setting("pricing_enabled", "true").strip().lower() == "true"
+    return _parse_bool_setting(get_db_setting("pricing_enabled", "true"), default=True)
 
 
 def set_pricing_enabled(enabled: bool) -> bool:
-    set_db_setting("pricing_enabled", "true" if enabled else "false")
-    # Keep legacy online_mode key in sync
-    set_db_setting("online_mode", "true" if enabled else "false")
-    return bool(enabled)
+    val = _parse_bool_setting(enabled, default=True)
+    set_switch_states(pricing_enabled=val)
+    return val
 
 
 def get_free_watermark_enabled() -> bool:
     """Whether to stamp watermark/logo on free (effective_price == 0) exports (default False: clean photo)."""
-    return get_db_setting("free_watermark_enabled", "false").strip().lower() == "true"
+    return _parse_bool_setting(get_db_setting("free_watermark_enabled", "false"), default=False)
 
 
 def set_free_watermark_enabled(enabled: bool) -> bool:
-    set_db_setting("free_watermark_enabled", "true" if enabled else "false")
-    return bool(enabled)
+    val = _parse_bool_setting(enabled, default=False)
+    set_db_setting("free_watermark_enabled", "true" if val else "false")
+    return val
 
 
 def get_online_mode() -> bool:

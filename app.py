@@ -80,6 +80,7 @@ from services.database import (
     finish_booth_session_capture,
     get_active_tether_frame_id,
     get_active_tether_session_id,
+    get_all_switch_states,
     get_booth_session,
     get_booth_session_by_export_id,
     get_booth_session_by_folder,
@@ -135,6 +136,7 @@ from services.database import (
     set_free_watermark_enabled,
     set_online_mode,
     set_pricing_enabled,
+    set_switch_states,
     set_tether_photo_limit,
     set_tether_session_composed,
     set_tether_session_drive,
@@ -751,56 +753,70 @@ class SettingsPayload(BaseModel):
 
 
 @app.get("/api/info")
-async def api_info(request: Request):
+def api_info(request: Request):
     settings = get_settings()
     is_admin = _get_session_admin(request) is not None
     if not is_admin:
         # Expose only safe public studio branding to unauthenticated / regular users
-        return {
-            "settings": {"studio_name": settings.get("studio_name", "PHOTOBOOTH STUDIO")},
-        }
+        return JSONResponse(
+            {"settings": {"studio_name": settings.get("studio_name", "PHOTOBOOTH STUDIO")}},
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
 
     lan_ip = get_lan_ip()
     port = request.url.port or int(os.environ.get("PORT", 8000))
     auto_url = _resolve_auto_base_url(request)
     is_public = not auto_url.startswith(f"http://{lan_ip}:") and "localhost" not in auto_url and "127.0.0.1" not in auto_url
-    return {
-        "lan_ip": lan_ip,
-        "port": port,
-        "is_public": is_public,
-        "auto_base_url": auto_url,
-        "effective_base_url": settings["public_base_url"] or auto_url,
-        "hot_folder": str(HOT_FOLDER_DIR),
-        "settings": settings,
-    }
+    return JSONResponse(
+        {
+            "lan_ip": lan_ip,
+            "port": port,
+            "is_public": is_public,
+            "auto_base_url": auto_url,
+            "effective_base_url": settings["public_base_url"] or auto_url,
+            "hot_folder": str(HOT_FOLDER_DIR),
+            "settings": settings,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/settings")
-async def api_save_settings(
+def api_save_settings(
     payload: SettingsPayload,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     data = payload.model_dump(exclude_none=True)
-    if "camera_tether_mode" in data:
-        set_camera_tether_mode(bool(data.pop("camera_tether_mode")))
-    if "pricing_enabled" in data:
-        set_pricing_enabled(bool(data.pop("pricing_enabled")))
+    sw_tether = data.pop("camera_tether_mode", None)
+    sw_pricing = data.pop("pricing_enabled", None)
+    if sw_pricing is None and "online_mode" in data:
+        sw_pricing = data.pop("online_mode")
+    else:
         data.pop("online_mode", None)
-    elif "online_mode" in data:
-        set_pricing_enabled(bool(data.pop("online_mode")))
-    if "free_watermark_enabled" in data:
-        set_free_watermark_enabled(bool(data.pop("free_watermark_enabled")))
+    sw_wm = data.pop("free_watermark_enabled", None)
+    if sw_tether is not None or sw_pricing is not None or sw_wm is not None:
+        switches = set_switch_states(
+            camera_tether_mode=sw_tether,
+            pricing_enabled=sw_pricing,
+            free_watermark_enabled=sw_wm,
+        )
+    else:
+        switches = get_all_switch_states()
     if "tether_photo_limit" in data:
         set_tether_photo_limit(int(data.pop("tether_photo_limit")))
     updated = save_settings(data)
-    updated["camera_tether_mode"] = get_camera_tether_mode()
-    updated["pricing_enabled"] = get_pricing_enabled()
-    updated["online_mode"] = get_pricing_enabled()
-    updated["free_watermark_enabled"] = get_free_watermark_enabled()
+    updated["camera_tether_mode"] = switches["camera_tether_mode"]
+    updated["pricing_enabled"] = switches["pricing_enabled"]
+    updated["paid_mode"] = switches["pricing_enabled"]
+    updated["online_mode"] = switches["pricing_enabled"]
+    updated["free_watermark_enabled"] = switches["free_watermark_enabled"]
     updated["tether_photo_limit"] = get_tether_photo_limit()
-    _broadcast_event("settings_updated")
-    _broadcast_event("tether_updated")
-    return {"ok": True, "settings": updated}
+    _broadcast_event("settings_updated", switches)
+    _broadcast_event("tether_updated", switches)
+    return JSONResponse(
+        {"ok": True, "settings": updated, **switches},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 # ---------- Public / User Operating Modes Snapshot ----------
@@ -810,17 +826,18 @@ def api_modes(request: Request):
     user = _get_session_user(request)
     unlocked = list_user_unlocked_frame_ids(user["id"]) if user else []
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
-    pricing_on = get_pricing_enabled()
+    switches = get_all_switch_states()
     return JSONResponse(
         {
-            "camera_tether_mode": get_camera_tether_mode(),
-            "pricing_enabled": pricing_on,
-            "online_mode": pricing_on,
-            "free_watermark_enabled": get_free_watermark_enabled(),
+            "camera_tether_mode": switches["camera_tether_mode"],
+            "pricing_enabled": switches["pricing_enabled"],
+            "paid_mode": switches["pricing_enabled"],
+            "online_mode": switches["pricing_enabled"],
+            "free_watermark_enabled": switches["free_watermark_enabled"],
             "unlocked_frame_ids": unlocked,
             "unlocked_package_ids": unlocked_pkgs,
         },
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
 
 
@@ -833,46 +850,60 @@ class AdminSwitchesPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     camera_tether_mode: Optional[bool] = None
     pricing_enabled: Optional[bool] = None
+    paid_mode: Optional[bool] = None
     free_watermark_enabled: Optional[bool] = None
 
 
 @app.post("/api/admin/online-mode")
-async def api_admin_set_online_mode(
+def api_admin_set_online_mode(
     payload: OnlineModePayload,
     request: Request,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    set_pricing_enabled(payload.enabled)
-    _broadcast_event("settings_updated")
-    _broadcast_event("tether_updated")
-    return {"ok": True, "online_mode": get_pricing_enabled(), "pricing_enabled": get_pricing_enabled()}
+    switches = set_switch_states(pricing_enabled=bool(payload.enabled))
+    _broadcast_event("settings_updated", switches)
+    _broadcast_event("tether_updated", switches)
+    return JSONResponse(
+        {"ok": True, **switches},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/admin/switches")
-async def api_admin_update_switches(
+def api_admin_update_switches(
     payload: AdminSwitchesPayload,
     request: Request,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    """Admin-only endpoint to independently toggle the 3 master switches."""
-    if payload.camera_tether_mode is not None:
-        set_camera_tether_mode(payload.camera_tether_mode)
-        if payload.camera_tether_mode:
-            active_sid = get_active_tether_session_id()
-            if not active_sid or not get_tether_session(active_sid):
-                created = create_tether_session(
-                    photo_limit=get_tether_photo_limit(),
-                    frame_id=get_active_tether_frame_id(),
-                )
-                (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
-    if payload.pricing_enabled is not None:
-        set_pricing_enabled(payload.pricing_enabled)
-    if payload.free_watermark_enabled is not None:
-        set_free_watermark_enabled(payload.free_watermark_enabled)
+    """Admin-only endpoint to independently toggle the 3 master switches directly in PostgreSQL (fast, non-blocking)."""
+    pricing_val = payload.pricing_enabled if payload.pricing_enabled is not None else payload.paid_mode
+    switches = set_switch_states(
+        camera_tether_mode=payload.camera_tether_mode,
+        pricing_enabled=pricing_val,
+        free_watermark_enabled=payload.free_watermark_enabled,
+    )
 
-    _broadcast_event("settings_updated")
-    _broadcast_event("tether_updated")
-    return _build_tether_admin_snapshot(request)
+    if payload.camera_tether_mode is True:
+        active_sid = get_active_tether_session_id()
+        if not active_sid or not get_tether_session(active_sid):
+            created = create_tether_session(
+                photo_limit=get_tether_photo_limit(),
+                frame_id=get_active_tether_frame_id(),
+            )
+            (HOT_FOLDER_DIR / created["id"]).mkdir(parents=True, exist_ok=True)
+
+    _broadcast_event("settings_updated", switches)
+    _broadcast_event("tether_updated", switches)
+
+    # Lightweight response for pricing/watermark toggles (instant <50ms), full snapshot when tether toggled
+    if payload.camera_tether_mode is not None:
+        resp_body = _build_tether_admin_snapshot(request)
+    else:
+        resp_body = {"ok": True, **switches}
+    return JSONResponse(
+        resp_body,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 # ---------- Camera Tether Mode (Admin-Only Control + Watcher Upload APIs) ----------
@@ -925,8 +956,8 @@ def _resolve_tether_composed_url(meta: Dict[str, Any]) -> Optional[str]:
 
 
 def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
-    enabled = get_camera_tether_mode()
-    online_enabled = get_online_mode()
+    switches = get_all_switch_states()
+    enabled = switches["camera_tether_mode"]
     photo_limit = get_tether_photo_limit()
     active_sid = get_active_tether_session_id()
     active_frame_id = get_active_tether_frame_id()
@@ -959,10 +990,11 @@ def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
 
     return {
         "ok": True,
-        "camera_tether_mode": enabled,
-        "pricing_enabled": get_pricing_enabled(),
-        "online_mode": get_pricing_enabled(),
-        "free_watermark_enabled": get_free_watermark_enabled(),
+        "camera_tether_mode": switches["camera_tether_mode"],
+        "pricing_enabled": switches["pricing_enabled"],
+        "paid_mode": switches["pricing_enabled"],
+        "online_mode": switches["pricing_enabled"],
+        "free_watermark_enabled": switches["free_watermark_enabled"],
         "tether_photo_limit": photo_limit,
         "active_frame_id": (active_meta or {}).get("frame_id") or active_frame_id,
         "active_session_id": active_sid if active_meta else "",
@@ -1001,15 +1033,18 @@ class NewTetherSessionPayload(BaseModel):
 
 
 @app.get("/api/admin/tether")
-async def api_admin_get_tether(
+def api_admin_get_tether(
     request: Request,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    return _build_tether_admin_snapshot(request)
+    return JSONResponse(
+        _build_tether_admin_snapshot(request),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/admin/tether-mode")
-async def api_admin_set_tether_mode(
+def api_admin_set_tether_mode(
     payload: TetherModePayload,
     request: Request,
     admin: Dict[str, Any] = Depends(require_admin_user),
@@ -1037,11 +1072,14 @@ async def api_admin_set_tether_mode(
 
     _broadcast_event("tether_updated")
     _broadcast_event("sessions_updated")
-    return _build_tether_admin_snapshot(request)
+    return JSONResponse(
+        _build_tether_admin_snapshot(request),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/admin/tether/new-session")
-async def api_admin_new_tether_session(
+def api_admin_new_tether_session(
     request: Request,
     payload: Optional[NewTetherSessionPayload] = None,
     admin: Dict[str, Any] = Depends(require_admin_user),
@@ -2226,17 +2264,21 @@ def api_list_packages(request: Request):
 
 
 @app.get("/api/admin/packages")
-async def api_admin_list_packages(
+def api_admin_list_packages(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     """Admin-only endpoint: returns ALL shoot packages (including inactive/hidden ones)."""
     pricing_on = get_pricing_enabled()
     raw = list_db_packages(include_inactive=True)
-    return {
-        "ok": True,
-        "packages": _decorate_packages(raw, pricing_on),
-        "pricing_enabled": pricing_on,
-    }
+    return JSONResponse(
+        {
+            "ok": True,
+            "packages": _decorate_packages(raw, pricing_on),
+            "pricing_enabled": pricing_on,
+            "paid_mode": pricing_on,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/admin/packages")

@@ -30,6 +30,11 @@
     packages: [],
     printPackages: [],
     pricingEnabled: true,
+    switches: {
+      camera_tether_mode: false,
+      pricing_enabled: true,
+      free_watermark_enabled: false,
+    },
     sessions: [],
     boothSessions: [],
     pendingFrameOrders: [],
@@ -209,12 +214,57 @@
   const toastEl = document.getElementById("toast");
   let toastTimer = null;
 
+  function parseStrictBool(val, fallback = false) {
+    if (typeof val === "boolean") return val;
+    if (typeof val === "number") return val !== 0;
+    if (typeof val === "string") {
+      const s = val.trim().toLowerCase();
+      if (["true", "1", "yes", "on"].includes(s)) return true;
+      if (["false", "0", "no", "off"].includes(s)) return false;
+    }
+    return Boolean(fallback);
+  }
+
+  async function adminFetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      try {
+        controller.abort(new Error(`timeout_${timeoutMs}ms`));
+      } catch (_) {
+        controller.abort();
+      }
+    }, timeoutMs);
+    try {
+      const mergedHeaders = {
+        "Cache-Control": "no-store",
+        ...(options.headers || {}),
+      };
+      return await fetch(url, {
+        cache: "no-store",
+        ...options,
+        headers: mergedHeaders,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function stopAdminPolling() {
+    if (tetherPollTimer) {
+      clearInterval(tetherPollTimer);
+      tetherPollTimer = null;
+    }
+  }
+
   function handleAdminAuthError(status) {
     if (status === 401 || status === 403) {
+      stopAdminPolling();
       adminAppShell.classList.add("hidden");
       adminLoginGate.classList.remove("hidden");
-      adminLoginAlert.textContent = "⚠️ Phiên Quản trị đã hết hạn hoặc không đủ quyền. Vui lòng đăng nhập lại.";
+      adminLoginAlert.textContent = "⚠️ Phiên đăng nhập Admin đã hết hạn, vui lòng đăng nhập lại.";
       adminLoginAlert.classList.remove("hidden");
+      showToast("⚠️ Phiên đăng nhập Admin đã hết hạn, vui lòng đăng nhập lại");
       return true;
     }
     return false;
@@ -877,13 +927,18 @@
 
   async function fetchFrames() {
     try {
-      const res = await fetch("/api/frames", { cache: "no-store" });
+      const res = await adminFetchWithTimeout(`/api/frames?_t=${Date.now()}`, {}, 15000);
+      if (!res.ok) return;
       const data = await res.json();
       state.frames = data.frames || [];
-      if (data.pricing_enabled !== undefined) {
-        state.pricingEnabled = Boolean(data.pricing_enabled);
+      if (!switchUpdateInFlight && (data.pricing_enabled !== undefined || data.paid_mode !== undefined)) {
+        applyMasterSwitchesUI({
+          pricing_enabled: data.pricing_enabled !== undefined ? data.pricing_enabled : data.paid_mode,
+          free_watermark_enabled: data.free_watermark_enabled,
+        });
+      } else {
+        updateFramesPricingNote();
       }
-      updateFramesPricingNote();
       renderSavedFrames();
     } catch (e) {
       console.error(e);
@@ -1228,8 +1283,90 @@
     }
   });
 
-  // ---------- Camera Tether Mode (Admin Only) ----------
+  // ---------- Camera Tether Mode & 3 Master Switches (Admin Only) ----------
   let tetherPollTimer = null;
+  let switchUpdateInFlight = false;
+  let switchMutationSeq = 0;
+  let tetherPollInFlight = false;
+
+  function applyMasterSwitchesUI(partial = {}, rerenderFramesIfChanged = false) {
+    if (!partial || typeof partial !== "object") return;
+
+    const prevPricing = state.switches.pricing_enabled;
+    const tetherOn =
+      partial.camera_tether_mode !== undefined
+        ? parseStrictBool(partial.camera_tether_mode, state.switches.camera_tether_mode)
+        : state.switches.camera_tether_mode;
+    const rawPricing =
+      partial.pricing_enabled !== undefined
+        ? partial.pricing_enabled
+        : partial.paid_mode !== undefined
+          ? partial.paid_mode
+          : undefined;
+    const pricingOn =
+      rawPricing !== undefined
+        ? parseStrictBool(rawPricing, state.switches.pricing_enabled)
+        : state.switches.pricing_enabled;
+    const wmOn =
+      partial.free_watermark_enabled !== undefined
+        ? parseStrictBool(partial.free_watermark_enabled, state.switches.free_watermark_enabled)
+        : state.switches.free_watermark_enabled;
+
+    state.switches.camera_tether_mode = tetherOn;
+    state.switches.pricing_enabled = pricingOn;
+    state.switches.free_watermark_enabled = wmOn;
+    state.pricingEnabled = pricingOn;
+
+    // 1. Camera Tether Mode — single boolean source of truth
+    if (chkTetherMode) chkTetherMode.checked = tetherOn;
+    if (cardSwitchTether) cardSwitchTether.classList.toggle("on", tetherOn);
+    if (tetherSwitchStatusText) {
+      tetherSwitchStatusText.textContent = tetherOn
+        ? "🟢 BẬT — Sẵn sàng nhận ảnh từ máy ảnh"
+        : "⚪ TẮT — watcher.py đang nằm chờ";
+    }
+    if (tetherHeroBox) tetherHeroBox.classList.toggle("active", tetherOn);
+    if (tetherSwitchLabel) tetherSwitchLabel.textContent = tetherOn ? "🟢 ĐANG BẬT" : "⚪ TẮT";
+    if (tetherModeHeadline) {
+      tetherModeHeadline.textContent = tetherOn
+        ? "🟢 Chế độ chụp bằng máy ảnh đang BẬT — Sẵn sàng nhận ảnh DSLR"
+        : "Chế độ chụp bằng máy ảnh đang TẮT";
+    }
+
+    // 2. Paid Mode (pricing_enabled) — single boolean source of truth for checkbox + badge + banner + notes
+    if (chkPricingEnabled) chkPricingEnabled.checked = pricingOn;
+    if (cardSwitchPricing) {
+      cardSwitchPricing.classList.toggle("on", pricingOn);
+      cardSwitchPricing.classList.toggle("warn-off", !pricingOn);
+    }
+    if (pricingSwitchStatusText) {
+      pricingSwitchStatusText.textContent = pricingOn
+        ? "🟢 BẬT — Thu phí theo giá khung"
+        : "🟡 TẮT — Miễn phí toàn bộ (FREE 0đ)";
+    }
+    if (freeModeWarningBanner) {
+      freeModeWarningBanner.classList.toggle("hidden", pricingOn);
+    }
+
+    // 3. Free Watermark — single boolean source of truth
+    if (chkFreeWatermark) chkFreeWatermark.checked = wmOn;
+    if (cardSwitchWatermark) cardSwitchWatermark.classList.toggle("on", wmOn);
+    if (watermarkSwitchStatusText) {
+      watermarkSwitchStatusText.textContent = wmOn
+        ? "🟢 BẬT — Gắn watermark lên ảnh khung miễn phí"
+        : "⚪ TẮT — Ảnh miễn phí xuất sạch hoàn toàn";
+    }
+
+    updateFramesPricingNote();
+    if (packagesPricingStatusNote) {
+      packagesPricingStatusNote.textContent = pricingOn
+        ? "🟢 Paid Mode đang BẬT — Trang khách và mã VietQR tính tiền theo đúng giá trong bảng dưới theo thời gian thực. Sửa xong bấm Lưu thay đổi là áp dụng ngay."
+        : "⚠️ Paid Mode đang TẮT (FREE toàn bộ) — Trang khách hiển thị FREE (0đ), nhưng giá gốc bạn chỉnh bên dưới vẫn được lưu nguyên trong Database.";
+    }
+    if (rerenderFramesIfChanged && prevPricing !== pricingOn && state.frames.length) {
+      renderSavedFrames();
+    }
+  }
 
   function populateTetherFrameSelect(selectedId) {
     const prev = selectedId !== undefined ? selectedId : tetherFrameSelect.value;
@@ -1252,61 +1389,36 @@
   function renderTetherSnapshot(data) {
     if (!data) return;
 
-    // 1. Camera Tether Mode Switch
-    const tetherOn = Boolean(data.camera_tether_mode);
-    chkTetherMode.checked = tetherOn;
-    cardSwitchTether.classList.toggle("on", tetherOn);
-    tetherSwitchStatusText.textContent = tetherOn
-      ? "🟢 BẬT — Sẵn sàng nhận ảnh từ máy ảnh"
-      : "⚪ TẮT — watcher.py đang nằm chờ";
+    // Bind ALL 3 master switches & badges strictly from the same boolean variables
+    applyMasterSwitchesUI(data, true);
 
-    // 2. Paid Mode (pricing_enabled) Switch
-    const pricingOn = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
-    const pricingChanged = state.pricingEnabled !== pricingOn;
-    state.pricingEnabled = pricingOn;
-    chkPricingEnabled.checked = pricingOn;
-    cardSwitchPricing.classList.toggle("on", pricingOn);
-    cardSwitchPricing.classList.toggle("warn-off", !pricingOn);
-    pricingSwitchStatusText.textContent = pricingOn
-      ? "🟢 BẬT — Thu phí VietQR theo giá từng khung"
-      : "🟡 TẮT — Đang mở FREE toàn bộ khung";
-    freeModeWarningBanner.classList.toggle("hidden", pricingOn);
-    updateFramesPricingNote();
-    if (pricingChanged) {
-      renderSavedFrames();
+    if (data.active_frame_id !== undefined) {
+      populateTetherFrameSelect(data.active_frame_id || "");
     }
 
-    // 3. Free Watermark Switch
-    const wmOn = Boolean(data.free_watermark_enabled);
-    chkFreeWatermark.checked = wmOn;
-    cardSwitchWatermark.classList.toggle("on", wmOn);
-    watermarkSwitchStatusText.textContent = wmOn
-      ? "🟢 BẬT — Gắn watermark lên ảnh khung miễn phí"
-      : "⚪ TẮT — Ảnh miễn phí xuất sạch hoàn toàn";
-
-    populateTetherFrameSelect(data.active_frame_id || "");
-
-    const on = tetherOn;
-    tetherHeroBox.classList.toggle("active", on);
-    tetherSwitchLabel.textContent = on ? "🟢 ĐANG BẬT" : "⚪ TẮT";
-    tetherModeHeadline.textContent = on
-      ? "🟢 Chế độ chụp bằng máy ảnh đang BẬT — Sẵn sàng nhận ảnh DSLR"
-      : "Chế độ chụp bằng máy ảnh đang TẮT";
-
-    if (data.watcher_connected) {
-      tetherWatcherPill.textContent = `🟢 Laptop watcher.py đã kết nối (${data.watcher_last_seen_seconds}s trước)`;
-      tetherWatcherPill.classList.add("ready");
-      tetherConnVal.textContent = on ? "🟢 Đang kết nối máy ảnh" : "🟡 Watcher sẵn sàng (Tether TẮT)";
-    } else {
-      tetherWatcherPill.textContent = "⚪ Đang chờ watcher.py trên laptop...";
-      tetherWatcherPill.classList.remove("ready");
-      tetherConnVal.textContent = on ? "🟡 Chờ watcher.py kết nối" : "⚪ Đang tắt";
+    const on = state.switches.camera_tether_mode;
+    if (data.watcher_connected !== undefined) {
+      if (data.watcher_connected) {
+        tetherWatcherPill.textContent = `🟢 Laptop watcher.py đã kết nối (${data.watcher_last_seen_seconds}s trước)`;
+        tetherWatcherPill.classList.add("ready");
+        tetherConnVal.textContent = on ? "🟢 Đang kết nối máy ảnh" : "🟡 Watcher sẵn sàng (Tether TẮT)";
+      } else {
+        tetherWatcherPill.textContent = "⚪ Đang chờ watcher.py trên laptop...";
+        tetherWatcherPill.classList.remove("ready");
+        tetherConnVal.textContent = on ? "🟡 Chờ watcher.py kết nối" : "⚪ Đang tắt";
+      }
     }
 
-    tetherLimitInput.value = String(data.tether_photo_limit || 6);
-    tetherTokenInput.value = data.tether_token || "";
-    btnRotateTetherToken.disabled = Boolean(data.tether_token_from_env);
-    watcherCmdHint.textContent = `python watcher.py --server ${data.server_base_url || window.location.origin} --token <TETHER_TOKEN>`;
+    if (data.tether_photo_limit !== undefined) {
+      tetherLimitInput.value = String(data.tether_photo_limit || 6);
+    }
+    if (data.tether_token !== undefined) {
+      tetherTokenInput.value = data.tether_token || "";
+      btnRotateTetherToken.disabled = Boolean(data.tether_token_from_env);
+      watcherCmdHint.textContent = `python watcher.py --server ${data.server_base_url || window.location.origin} --token <TETHER_TOKEN>`;
+    }
+
+    if (!("active_session" in data)) return;
 
     const sess = data.active_session;
     tetherPhotosGrid.replaceChildren();
@@ -1356,63 +1468,111 @@
   }
 
   async function fetchTetherStatus() {
+    if (tetherPollInFlight || switchUpdateInFlight) return;
+    tetherPollInFlight = true;
+    const seqAtStart = switchMutationSeq;
     try {
-      const res = await fetch("/api/admin/tether");
+      const res = await adminFetchWithTimeout(`/api/admin/tether?_t=${Date.now()}`, {}, 12000);
       if (handleAdminAuthError(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
+      // Never overwrite a newer user switch toggle with an older in-flight poll response
+      if (seqAtStart !== switchMutationSeq || switchUpdateInFlight) return;
       renderTetherSnapshot(data);
     } catch (e) {
-      console.error(e);
+      if (!e || e.name !== "AbortError") console.error(e);
+    } finally {
+      tetherPollInFlight = false;
     }
   }
 
-  async function updateAdminSwitch(payload, successMsg) {
-    chkTetherMode.disabled = true;
-    chkPricingEnabled.disabled = true;
-    chkFreeWatermark.disabled = true;
+  function setSwitchesLocked(locked, activeCard = null) {
+    if (chkTetherMode) chkTetherMode.disabled = locked;
+    if (chkPricingEnabled) chkPricingEnabled.disabled = locked;
+    if (chkFreeWatermark) chkFreeWatermark.disabled = locked;
+    if (btnQuickReenablePricing) btnQuickReenablePricing.disabled = locked;
+    [cardSwitchTether, cardSwitchPricing, cardSwitchWatermark].forEach((c) => {
+      if (c) c.classList.toggle("saving", Boolean(locked && c === activeCard));
+    });
+  }
+
+  async function updateAdminSwitch(payload, successMsg, activeCard = null) {
+    if (switchUpdateInFlight) return;
+    const prevSwitches = { ...state.switches };
+    switchUpdateInFlight = true;
+    switchMutationSeq += 1;
+
+    // Immediately keep checkbox & badge 100% synchronized during save
+    applyMasterSwitchesUI(payload, false);
+    setSwitchesLocked(true, activeCard);
+
     try {
-      const res = await fetch("/api/admin/switches", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (handleAdminAuthError(res.status)) return;
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Không thể cập nhật cài đặt");
+      const res = await adminFetchWithTimeout(
+        "/api/admin/switches",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        15000
+      );
+
+      if (res.status === 401 || res.status === 403) {
+        applyMasterSwitchesUI(prevSwitches, false);
+        handleAdminAuthError(res.status);
+        return;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Lỗi máy chủ (HTTP ${res.status})`);
+      }
+
+      // Apply authoritative booleans returned straight from PostgreSQL
       renderTetherSnapshot(data);
-      await fetchFrames();
       showToast(successMsg);
+
+      // Refresh frames/packages asynchronously so switch NEVER blocks on heavy DOM updates
+      fetchFrames();
+      fetchPackages();
     } catch (err) {
-      await fetchTetherStatus();
-      showToast("❌ " + err.message);
+      // Rollback toggle & badge immediately to previous state on ANY error/timeout
+      applyMasterSwitchesUI(prevSwitches, false);
+      const errMsg =
+        err && err.name === "AbortError"
+          ? "Quá thời gian chờ (15s) — đã hoàn tác công tắc, vui lòng thử lại!"
+          : (err && err.message) || "Không thể cập nhật cài đặt";
+      showToast("❌ " + errMsg);
     } finally {
-      chkTetherMode.disabled = false;
-      chkPricingEnabled.disabled = false;
-      chkFreeWatermark.disabled = false;
+      switchUpdateInFlight = false;
+      setSwitchesLocked(false, null);
     }
   }
 
   chkPricingEnabled.addEventListener("change", () => {
-    const enabled = chkPricingEnabled.checked;
+    const enabled = Boolean(chkPricingEnabled.checked);
     updateAdminSwitch(
       { pricing_enabled: enabled },
-      enabled ? "💳 Đã BẬT chế độ thu phí khung hình (VietQR)!" : "🎁 Đã TẮT thu phí — Mở FREE toàn bộ khung!"
+      enabled ? "💳 Đã BẬT chế độ thu phí khung hình (VietQR)!" : "🎁 Đã TẮT thu phí — Mở FREE toàn bộ khung!",
+      cardSwitchPricing
     );
   });
 
-  btnQuickReenablePricing.addEventListener("click", () => {
+  btnQuickReenablePricing.addEventListener("click", (e) => {
+    e.preventDefault();
     updateAdminSwitch(
       { pricing_enabled: true },
-      "💳 Đã BẬT lại chế độ thu phí khung hình (VietQR)!"
+      "💳 Đã BẬT lại chế độ thu phí khung hình (VietQR)!",
+      cardSwitchPricing
     );
   });
 
   chkFreeWatermark.addEventListener("change", () => {
-    const enabled = chkFreeWatermark.checked;
+    const enabled = Boolean(chkFreeWatermark.checked);
     updateAdminSwitch(
       { free_watermark_enabled: enabled },
-      enabled ? "🏷️ Đã BẬT gắn watermark cho ảnh miễn phí!" : "✨ Đã TẮT watermark — Ảnh miễn phí sẽ xuất sạch hoàn toàn!"
+      enabled ? "🏷️ Đã BẬT gắn watermark cho ảnh miễn phí!" : "✨ Đã TẮT watermark — Ảnh miễn phí sẽ xuất sạch hoàn toàn!",
+      cardSwitchWatermark
     );
   });
 
@@ -1423,25 +1583,37 @@
       tetherLimitInput.value = String(fr.slots.length);
     }
     if (chkTetherMode.checked) {
-      await fetch("/api/admin/tether-mode", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: true,
-          frame_id: fid,
-          photo_limit: Number(tetherLimitInput.value) || 6,
-        }),
-      });
-      await fetchTetherStatus();
-      showToast("🖼️ Đã cập nhật khung hình cho Chế độ Máy ảnh!");
+      try {
+        const res = await adminFetchWithTimeout(
+          "/api/admin/tether-mode",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled: true,
+              frame_id: fid,
+              photo_limit: Number(tetherLimitInput.value) || 6,
+            }),
+          },
+          15000
+        );
+        if (handleAdminAuthError(res.status)) return;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const d = await res.json();
+        renderTetherSnapshot(d);
+        showToast("🖼️ Đã cập nhật khung hình cho Chế độ Máy ảnh!");
+      } catch (err) {
+        showToast("❌ Không thể cập nhật khung máy ảnh: " + ((err && err.message) || "Lỗi mạng"));
+      }
     }
   });
 
   chkTetherMode.addEventListener("change", () => {
-    const enabled = chkTetherMode.checked;
+    const enabled = Boolean(chkTetherMode.checked);
     updateAdminSwitch(
       { camera_tether_mode: enabled },
-      enabled ? "🟢 Đã BẬT Chế độ chụp bằng máy ảnh!" : "⚪ Đã TẮT Chế độ chụp bằng máy ảnh."
+      enabled ? "🟢 Đã BẬT Chế độ chụp bằng máy ảnh!" : "⚪ Đã TẮT Chế độ chụp bằng máy ảnh.",
+      cardSwitchTether
     );
   });
 
@@ -1512,16 +1684,19 @@
 
   async function fetchPackages() {
     try {
+      const ts = Date.now();
       const [resShoot, resPrint] = await Promise.all([
-        fetch("/api/admin/packages"),
-        fetch("/api/admin/print-packages"),
+        adminFetchWithTimeout(`/api/admin/packages?_t=${ts}`, {}, 15000),
+        adminFetchWithTimeout(`/api/admin/print-packages?_t=${ts}`, {}, 15000),
       ]);
       if (handleAdminAuthError(resShoot.status) || handleAdminAuthError(resPrint.status)) return;
       if (resShoot.ok) {
         const data = await resShoot.json();
         state.packages = data.packages || [];
-        if (data.pricing_enabled !== undefined) {
-          state.pricingEnabled = Boolean(data.pricing_enabled);
+        if (!switchUpdateInFlight && (data.pricing_enabled !== undefined || data.paid_mode !== undefined)) {
+          applyMasterSwitchesUI({
+            pricing_enabled: data.pricing_enabled !== undefined ? data.pricing_enabled : data.paid_mode,
+          });
         }
       }
       if (resPrint.ok) {
@@ -1531,7 +1706,7 @@
       renderAdminPackages();
       renderAdminPrintPackages();
     } catch (e) {
-      console.error(e);
+      if (!e || e.name !== "AbortError") console.error(e);
     }
   }
 
@@ -2109,12 +2284,15 @@
     waitingPaySessionsBadge.classList.toggle("hidden", totalWait <= 0);
   }
 
+  let boothSessionsPollInFlight = false;
   async function fetchBoothSessions() {
-    if (!adminBoothSessionsList) return;
+    if (!adminBoothSessionsList || boothSessionsPollInFlight) return;
+    boothSessionsPollInFlight = true;
     try {
+      const ts = Date.now();
       const [res, fRes] = await Promise.all([
-        fetch("/api/admin/sessions", { cache: "no-store" }),
-        fetch("/api/admin/frame-orders", { cache: "no-store" }),
+        adminFetchWithTimeout(`/api/admin/sessions?_t=${ts}`, {}, 12000),
+        adminFetchWithTimeout(`/api/admin/frame-orders?_t=${ts}`, {}, 12000),
       ]);
       if (handleAdminAuthError(res.status)) return;
       if (res.ok) {
@@ -2129,7 +2307,9 @@
       renderBoothSessions();
       renderPendingFrameOrders();
     } catch (e) {
-      console.error(e);
+      if (!e || e.name !== "AbortError") console.error(e);
+    } finally {
+      boothSessionsPollInFlight = false;
     }
   }
 
@@ -2344,10 +2524,16 @@
     });
   }
 
+  let printQueuePollInFlight = false;
   async function fetchPrintQueue() {
-    if (!printQueueList) return;
+    if (!printQueueList || printQueuePollInFlight) return;
+    printQueuePollInFlight = true;
     try {
-      const res = await fetch(`/api/admin/print-queue?status=${encodeURIComponent(state.printQueueFilter)}`, { cache: "no-store" });
+      const res = await adminFetchWithTimeout(
+        `/api/admin/print-queue?status=${encodeURIComponent(state.printQueueFilter)}&_t=${Date.now()}`,
+        {},
+        12000
+      );
       if (handleAdminAuthError(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
@@ -2397,7 +2583,9 @@
       renderPrintQueue();
       renderAwaitingPrintQueue();
     } catch (e) {
-      console.error(e);
+      if (!e || e.name !== "AbortError") console.error(e);
+    } finally {
+      printQueuePollInFlight = false;
     }
   }
 
@@ -2836,9 +3024,23 @@
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "sessions_updated") fetchSessions();
-        if (msg.type === "frames_updated" || msg.type === "settings_updated") fetchFrames();
-        if (msg.type === "packages_updated" || msg.type === "print_packages_updated" || msg.type === "settings_updated") fetchPackages();
-        if (msg.type === "tether_updated") fetchTetherStatus();
+        if (msg.type === "frames_updated") fetchFrames();
+        if (msg.type === "settings_updated") {
+          if (!switchUpdateInFlight && msg.data && typeof msg.data === "object") {
+            applyMasterSwitchesUI(msg.data, true);
+          } else if (!switchUpdateInFlight) {
+            fetchTetherStatus();
+          }
+          fetchPackages();
+        }
+        if (msg.type === "packages_updated" || msg.type === "print_packages_updated") fetchPackages();
+        if (msg.type === "tether_updated" && !switchUpdateInFlight) {
+          if (msg.data && typeof msg.data === "object" && "camera_tether_mode" in msg.data) {
+            applyMasterSwitchesUI(msg.data, true);
+          } else {
+            fetchTetherStatus();
+          }
+        }
         if (msg.type === "booth_sessions_updated" || msg.type === "order_paid") fetchBoothSessions();
         if (msg.type === "print_queue_updated") {
           if (msg.notify) notifyNewPrintJob(msg);
@@ -2878,12 +3080,12 @@
     }
     if (!tetherPollTimer) {
       tetherPollTimer = setInterval(() => {
-        if (!adminAppShell.classList.contains("hidden")) {
+        if (!adminAppShell.classList.contains("hidden") && !switchUpdateInFlight) {
           fetchTetherStatus();
           fetchPrintQueue();
           fetchBoothSessions();
         }
-      }, 4000);
+      }, 6000);
     }
   }
 
@@ -2920,6 +3122,7 @@
   });
 
   btnAdminLogout.addEventListener("click", async () => {
+    stopAdminPolling();
     try {
       await fetch("/auth/admin-logout", { method: "POST" });
     } catch (_) {}
