@@ -428,17 +428,20 @@
           const curImgUrl = safeUrl(d.image_url);
           const curDlUrl = safeUrl(d.download_url);
           const curDlName = d.download_filename || dlName;
+          const isExternalCdn = curImgUrl.startsWith("https://") || curImgUrl.startsWith("http://");
 
           if (st === "ready" && curImgUrl) {
             imgStatusBanner.className = "hidden";
             imgStatusBanner.textContent = "";
             imgPhoto.classList.remove("hidden");
-            const targetSrc = `${curImgUrl}?v=${ver}`;
-            if (imgPhoto.getAttribute("data-ver") !== ver) {
-              imgPhoto.setAttribute("data-ver", ver);
+            // Point directly to Cloudinary CDN URL (no Render 512MB proxy); append ?v= only for local backend proxy URLs
+            const targetSrc = isExternalCdn ? curImgUrl : `${curImgUrl}?v=${ver}`;
+            if (imgPhoto.getAttribute("data-src-key") !== targetSrc) {
+              imgPhoto.setAttribute("data-src-key", targetSrc);
               imgPhoto.src = targetSrc;
             }
-            dlLink.href = `${curDlUrl}?v=${ver}`;
+            const isDlExternal = curDlUrl.startsWith("https://") || curDlUrl.startsWith("http://");
+            dlLink.href = isDlExternal ? curDlUrl : `${curDlUrl}?v=${ver}`;
             dlLink.setAttribute("download", curDlName);
             dlLink.style.opacity = "1";
             dlLink.style.pointerEvents = "auto";
@@ -449,7 +452,7 @@
             imgPhoto.removeAttribute("src");
             imgStatusBanner.className = "processing-banner";
             imgStatusBanner.style.margin = "16px 0";
-            imgStatusBanner.textContent = "⏳ Ảnh đang hoàn tất và đồng bộ lên Google Drive, vui lòng đợi vài giây...";
+            imgStatusBanner.textContent = "⏳ Ảnh đang hoàn tất và đồng bộ lên máy chủ, vui lòng đợi vài giây...";
             dlLink.href = "#";
             dlLink.removeAttribute("download");
             dlLink.style.opacity = "0.5";

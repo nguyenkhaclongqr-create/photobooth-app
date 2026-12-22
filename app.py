@@ -32,7 +32,9 @@ from starlette.middleware.sessions import SessionMiddleware
 from services.chroma_key import process_uploaded_frame_image
 from services.cloudinary_storage import (
     MAX_FRAME_UPLOAD_BYTES,
+    build_cloudinary_attachment_url,
     delete_frame_asset,
+    destroy_cloudinary_asset,
     is_cloudinary_configured,
     upload_export_gif_to_cloudinary,
     upload_export_image_to_cloudinary,
@@ -123,6 +125,7 @@ from services.database import (
     list_db_packages,
     list_db_print_packages,
     list_db_user_exports,
+    list_expired_cloudinary_sessions,
     list_pending_frame_orders,
     list_print_jobs,
     list_tether_sessions,
@@ -130,6 +133,7 @@ from services.database import (
     list_user_unlocked_frame_ids,
     list_user_unlocked_package_ids,
     mark_booth_session_capturing,
+    mark_booth_session_cloudinary_cleaned,
     mark_order_paid,
     mark_print_jobs_status,
     register_local_user,
@@ -139,6 +143,7 @@ from services.database import (
     seed_default_packages,
     seed_default_print_packages,
     set_active_tether_frame_id,
+    set_booth_session_cloudinary,
     set_booth_session_drive,
     set_camera_tether_mode,
     set_free_watermark_enabled,
@@ -296,13 +301,78 @@ def _cleanup_stale_local_files(max_age_hours: int = 48) -> None:
             pass
 
 
+_last_cloudinary_cleanup_mono: float = 0.0
+_cloudinary_cleanup_lock = threading.Lock()
+
+
+def _is_cloudinary_cdn_url(url: Optional[str]) -> bool:
+    """Return True strictly for real Cloudinary CDN URLs (never local Render/testserver `/exports/` URLs)."""
+    u = (url or "").strip().lower()
+    return u.startswith(("https://res.cloudinary.com/", "http://res.cloudinary.com/"))
+
+
+def _cleanup_expired_cloudinary_assets(limit: int = 25) -> Dict[str, int]:
+    """
+    Auto-cleanup expired (> 24h) Cloudinary images & videos to prevent Free-tier quota exhaustion.
+    Every destroy() call is wrapped in try/except so missing assets or network blips never crash the server.
+    """
+    stats = {"scanned": 0, "destroyed_images": 0, "destroyed_videos": 0, "cleaned_sessions": 0}
+    if not is_cloudinary_configured():
+        return stats
+    try:
+        expired = list_expired_cloudinary_sessions(limit=limit)
+    except Exception as exc:
+        logging.getLogger("photobooth.cloudinary").warning("Could not query expired Cloudinary sessions: %s", exc)
+        return stats
+
+    stats["scanned"] = len(expired)
+    for bs in expired:
+        tok = bs.get("session_token") or ""
+        img_pid = (bs.get("cloudinary_image_public_id") or "").strip()
+        vid_pid = (bs.get("cloudinary_video_public_id") or "").strip()
+        if img_pid:
+            if destroy_cloudinary_asset(img_pid, resource_type="image"):
+                stats["destroyed_images"] += 1
+        if vid_pid:
+            if destroy_cloudinary_asset(vid_pid, resource_type="video"):
+                stats["destroyed_videos"] += 1
+        try:
+            if tok and mark_booth_session_cloudinary_cleaned(tok):
+                stats["cleaned_sessions"] += 1
+        except Exception:
+            pass
+    return stats
+
+
+def _maybe_schedule_cloudinary_cleanup(background_tasks: Optional[BackgroundTasks] = None) -> None:
+    """Throttled lightweight hook: run 24h Cloudinary cleanup at most once per hour in background."""
+    global _last_cloudinary_cleanup_mono
+    if not is_cloudinary_configured():
+        return
+    now_m = time.monotonic()
+    with _cloudinary_cleanup_lock:
+        if now_m - _last_cloudinary_cleanup_mono < 3600.0:
+            return
+        _last_cloudinary_cleanup_mono = now_m
+    if background_tasks is not None:
+        background_tasks.add_task(_cleanup_expired_cloudinary_assets, 25)
+    else:
+        threading.Thread(target=_cleanup_expired_cloudinary_assets, args=(25,), daemon=True).start()
+
+
 def _run_heavy_startup_tasks() -> None:
     """Run non-critical frame seeding & cleanup off the event loop so uvicorn binds $PORT immediately."""
     boot_log = logging.getLogger("photobooth.startup")
+    boot_log.info(
+        "Media storage check: cloudinary=%s, google_drive=%s",
+        "enabled" if is_cloudinary_configured() else "not_configured",
+        "enabled" if is_google_drive_configured() else "not_configured",
+    )
     for label, fn in (
         ("ensure_default_frames", ensure_default_frames),
         ("generate_and_seed_test_frames", lambda: generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)),
         ("cleanup_stale_local_files", lambda: _cleanup_stale_local_files(48)),
+        ("cleanup_expired_cloudinary", lambda: _cleanup_expired_cloudinary_assets(25)),
     ):
         try:
             fn()
@@ -2984,10 +3054,8 @@ class ExportPayload(BaseModel):
     order_code: Optional[str] = None
 
 
-def _cloudinary_attachment_url(url: str) -> str:
-    if url and "/upload/" in url and "/upload/fl_attachment/" not in url:
-        return url.replace("/upload/", "/upload/fl_attachment/", 1)
-    return url
+def _cloudinary_attachment_url(url: str, filename_stem: str = "") -> str:
+    return build_cloudinary_attachment_url(url, filename_stem)
 
 
 def _resolve_export_record(export_id: str) -> Optional[Dict[str, Any]]:
@@ -3404,19 +3472,21 @@ def api_user_album(
             seen_export_ids.add(eid)
 
         rec = get_db_export(eid) if eid else None
-        raw_img_url = (bs.get("result_image_url") or (rec.get("image_url") if rec else "") or "").strip()
+        raw_img_url = (
+            (bs.get("cloudinary_image_url") or "")
+            or bs.get("result_image_url")
+            or (rec.get("image_url") if rec else "")
+            or ""
+        ).strip()
         if _is_blocked_demo_or_frame_url(raw_img_url):
             continue
 
         fname = (bs.get("result_filename") or (rec.get("filename") if rec else "") or "").strip()
         local_fp = _is_valid_composite_local_file(fname)
         drive_fid = (bs.get("drive_composite_file_id") or bs.get("drive_file_id") or "").strip()
-        has_cloud = bool(
-            raw_img_url.startswith(("http://", "https://"))
-            and "drive.google.com" not in raw_img_url.lower()
-        )
-        storage_available = bool(local_fp or drive_fid or has_cloud)
-        storage_source = "local" if local_fp else ("drive" if drive_fid else ("cloudinary" if has_cloud else "expired"))
+        has_cloud = _is_cloudinary_cdn_url(raw_img_url)
+        storage_available = bool(has_cloud or local_fp or drive_fid)
+        storage_source = "cloudinary" if has_cloud else ("local" if local_fp else ("drive" if drive_fid else "expired"))
 
         sess_code = bs.get("session_code") or format_session_code(tok)
         fr = frame_map.get(bs.get("frame_id") or "")
@@ -3426,15 +3496,16 @@ def api_user_album(
 
         mp4_fname = (bs.get("process_video_filename") or (rec.get("mp4_filename") if rec else "") or "").strip()
         drive_vid_id = (bs.get("drive_video_file_id") or "").strip()
+        cloud_vid_album = (bs.get("cloudinary_video_url") or (rec.get("mp4_url") if rec else "") or "").strip()
         has_mp4 = bool(
-            (mp4_fname and mp4_fname.lower().endswith(".mp4") and (EXPORTS_DIR / Path(mp4_fname).name).exists())
+            _is_cloudinary_cdn_url(cloud_vid_album)
+            or (mp4_fname and mp4_fname.lower().endswith((".mp4", ".webm")) and (EXPORTS_DIR / Path(mp4_fname).name).exists())
             or drive_vid_id
-            or ((rec.get("mp4_url") if rec else "") or "").startswith(("http://", "https://"))
         )
         gif_fname = (rec.get("gif_filename") if rec else "") or ""
         has_gif = bool(
             (gif_fname and (EXPORTS_DIR / Path(gif_fname).name).exists())
-            or ((rec.get("gif_url") if rec else "") or "").startswith(("http://", "https://"))
+            or _is_cloudinary_cdn_url((rec.get("gif_url") if rec else "") or "")
         )
 
         qr_url = f"{base_url}/d/{tok}"
@@ -4026,7 +4097,11 @@ def _upload_session_video_to_drive_bg(
     ext: str,
     mime_type: str,
 ) -> None:
-    """Background upload of MediaRecorder video (`> 0 bytes`) to Google Drive with anyone/reader permission."""
+    """
+    Background upload of MediaRecorder video (`> 0 bytes`):
+    1. PRIMARY: Cloudinary (`photobooth/exports`, `resource_type='video'`, NO eager) -> commit `cloudinary_video_url` & `public_id`.
+    2. FALLBACK / ARCHIVE: Google Drive (`share_public=True`) -> commit `drive_video_file_id`.
+    """
     drv_log = logging.getLogger("photobooth.google_drive")
     if not video_path or not video_path.exists():
         return
@@ -4035,19 +4110,38 @@ def _upload_session_video_to_drive_bg(
             return
     except OSError:
         return
+    bs = get_booth_session(session_token)
+    if not bs:
+        return
+    sess_code = format_session_code(session_token)
+    raw_vid = video_path.read_bytes()
+    if not raw_vid:
+        return
+
+    # 1. Primary: Cloudinary video CDN (no eager transformations)
+    if is_cloudinary_configured():
+        try:
+            cv = upload_video_mp4_to_cloudinary(raw_vid, session_token, session_code=sess_code)
+            if cv and cv.get("secure_url"):
+                set_booth_session_cloudinary(
+                    session_token=session_token,
+                    cloudinary_video_url=cv["secure_url"],
+                    cloudinary_video_public_id=cv.get("public_id") or None,
+                    video_status="ready",
+                )
+        except Exception as exc:
+            drv_log.warning("Background Cloudinary video upload failed (%s), falling back to Drive: %s", session_token, exc)
+
+    # 2. Secondary / Fallback: Google Drive archive
     if not is_google_drive_configured():
         return
     try:
-        bs = get_booth_session(session_token)
-        if not bs:
-            return
-        sess_code = format_session_code(session_token)
         grp = f"{bs.get('customer_class') or ''} {bs.get('customer_name') or ''}".strip() or "Khach"
         res = upload_single_file_to_drive(
             session_code=sess_code,
             group_name=grp,
             file_type="video",
-            file_bytes=video_path.read_bytes(),
+            file_bytes=raw_vid,
             ext=ext,
             mime_type=mime_type,
             customer_class=bs.get("customer_class") or "",
@@ -4061,12 +4155,6 @@ def _upload_session_video_to_drive_bg(
                 drive_folder_url=res.get("folder_url") or None,
                 drive_video_file_id=res["file_id"],
                 drive_video_filename=res.get("filename") or f"{sess_code}_video.{ext}",
-            )
-            update_booth_session_media(
-                session_token=session_token,
-                process_video_url=f"/api/exports/{session_token}/video",
-                process_video_filename=video_path.name,
-                video_status="ready",
             )
     except Exception as exc:
         drv_log.warning("Background MediaRecorder video Drive upload failed (%s): %s", session_token, exc)
@@ -4219,62 +4307,80 @@ def _finalize_session_media_bg(
     except Exception as exc:
         bg_log.warning("Background GIF generation failed (%s): %s", session_token, exc)
 
-    cloud_img_url = ""
-    cloud_img_pid = ""
+    cloud_img_url = (bs_cur.get("cloudinary_image_url") if bs_cur else "") or ""
+    cloud_img_pid = (bs_cur.get("cloudinary_image_public_id") if bs_cur else "") or ""
     cloud_ps_url = ""
     cloud_gif_url = ""
-    cloud_mp4_url = ""
+    cloud_mp4_url = (bs_cur.get("cloudinary_video_url") if bs_cur else "") or ""
+    cloud_mp4_pid = (bs_cur.get("cloudinary_video_public_id") if bs_cur else "") or ""
+    sess_code_bg = format_session_code(session_token)
 
     if is_cloudinary_configured():
-        try:
-            if output_path and output_path.exists() and output_path.stat().st_size > 0:
-                ci = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id)
+        if not cloud_img_url:
+            try:
+                if lossless_png_bytes and len(lossless_png_bytes) > MIN_VALID_IMAGE_BYTES:
+                    ci = upload_export_image_to_cloudinary(lossless_png_bytes, export_id, session_code=sess_code_bg)
+                elif output_path and output_path.exists() and output_path.stat().st_size > MIN_VALID_IMAGE_BYTES:
+                    ci = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id, session_code=sess_code_bg)
+                else:
+                    ci = None
                 if ci and ci.get("secure_url"):
                     cloud_img_url = ci["secure_url"]
                     cloud_img_pid = ci.get("public_id", "")
-        except Exception:
-            pass
+            except Exception:
+                pass
         try:
-            if print_sheet_path and print_sheet_path.exists() and print_sheet_path.stat().st_size > 0:
-                cp = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}")
+            if print_sheet_path and print_sheet_path.exists() and print_sheet_path.stat().st_size > MIN_VALID_IMAGE_BYTES:
+                cp = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}", session_code=f"{sess_code_bg}_print2x")
                 if cp and cp.get("secure_url"):
                     cloud_ps_url = cp["secure_url"]
         except Exception:
             pass
         try:
             if gif_path and gif_path.exists() and gif_path.stat().st_size > 0:
-                cg = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id)
+                cg = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id, session_code=sess_code_bg)
                 if cg and cg.get("secure_url"):
                     cloud_gif_url = cg["secure_url"]
         except Exception:
             pass
-        try:
-            if mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0 and mp4_path.suffix.lower() == ".mp4":
-                cm = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}")
-                if cm and cm.get("secure_url"):
-                    cloud_mp4_url = cm["secure_url"]
-        except Exception:
-            pass
+        if not cloud_mp4_url:
+            try:
+                if mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0 and mp4_path.suffix.lower() in (".mp4", ".webm"):
+                    cm = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}", session_code=sess_code_bg)
+                    if cm and cm.get("secure_url"):
+                        cloud_mp4_url = cm["secure_url"]
+                        cloud_mp4_pid = cm.get("public_id", "")
+            except Exception:
+                pass
 
-    has_valid_mp4_or_webm = bool(mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0)
-    has_valid_gif = bool(gif_path and gif_path.exists() and gif_path.stat().st_size > 0)
-    final_mp4_url = cloud_mp4_url or (f"/api/exports/{session_token}/video" if has_valid_mp4_or_webm else "")
-    final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if has_valid_gif else "")
+    has_valid_mp4_or_webm = bool(cloud_mp4_url or (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0))
+    has_valid_gif = bool(cloud_gif_url or (gif_path and gif_path.exists() and gif_path.stat().st_size > 0))
+    final_mp4_url = cloud_mp4_url or (f"/api/exports/{session_token}/video" if (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0) else "")
+    final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if (gif_path and gif_path.exists() and gif_path.stat().st_size > 0) else "")
     process_video_url = final_mp4_url or final_gif_url
     process_video_fname = (
-        mp4_path.name if has_valid_mp4_or_webm else (gif_path.name if has_valid_gif else "")
+        mp4_path.name if (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0) else (gif_path.name if (gif_path and gif_path.exists() and gif_path.stat().st_size > 0) else "")
     )
     resolved_vid_status = "ready" if (has_valid_mp4_or_webm or has_valid_gif or existing_drive_vid) else "no_video"
 
     try:
+        if cloud_img_url or cloud_mp4_url:
+            set_booth_session_cloudinary(
+                session_token=session_token,
+                cloudinary_image_url=cloud_img_url or None,
+                cloudinary_image_public_id=cloud_img_pid or None,
+                cloudinary_video_url=cloud_mp4_url or None,
+                cloudinary_video_public_id=cloud_mp4_pid or None,
+                video_status=resolved_vid_status,
+            )
         update_db_export_media(
             export_id=export_id,
             image_url=cloud_img_url or None,
             cloudinary_public_id=cloud_img_pid or None,
             print_sheet_url=cloud_ps_url or None,
-            gif_filename=gif_path.name if has_valid_gif else None,
+            gif_filename=gif_path.name if (gif_path and gif_path.exists() and gif_path.stat().st_size > 0) else None,
             gif_url=cloud_gif_url or None,
-            mp4_filename=mp4_path.name if has_valid_mp4_or_webm else None,
+            mp4_filename=mp4_path.name if (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0) else None,
             mp4_url=cloud_mp4_url or None,
         )
         update_booth_session_media(
@@ -4476,10 +4582,44 @@ async def api_complete_booth_session(
     if not _validate_image_bytes_strict(lossless_png_bytes):
         raise HTTPException(status_code=500, detail="Ảnh ghép xuất ra không hợp lệ (file rỗng hoặc sai định dạng PNG).")
 
-    # Persist composite PNG to Google Drive IMMEDIATELY before heavy GIF/video encoding so a Render Free restart NEVER loses the photo!
-    if is_google_drive_configured():
+    # PRIMARY STORE: Upload validated PNG directly to Cloudinary (`photobooth/exports`, NO eager) & commit to PostgreSQL BEFORE returning QR!
+    sess_code_now = format_session_code(token)
+    primary_cloud_img_url = ""
+    primary_cloud_img_pid = ""
+    if is_cloudinary_configured():
         try:
-            sess_code_now = format_session_code(token)
+            cl_up = await asyncio.wait_for(
+                asyncio.to_thread(
+                    upload_export_image_to_cloudinary,
+                    lossless_png_bytes,
+                    export_id,
+                    sess_code_now,
+                ),
+                timeout=12.0,
+            )
+            if cl_up and cl_up.get("secure_url"):
+                primary_cloud_img_url = cl_up["secure_url"]
+                primary_cloud_img_pid = cl_up.get("public_id") or ""
+                updated_after_cl = set_booth_session_cloudinary(
+                    session_token=token,
+                    cloudinary_image_url=primary_cloud_img_url,
+                    cloudinary_image_public_id=primary_cloud_img_pid or None,
+                )
+                if updated_after_cl:
+                    completed_bs = updated_after_cl
+                update_db_export_media(
+                    export_id=export_id,
+                    image_url=primary_cloud_img_url,
+                    cloudinary_public_id=primary_cloud_img_pid or None,
+                )
+        except Exception as exc:
+            logging.getLogger("photobooth.cloudinary").warning(
+                "Primary Cloudinary composite upload failed (%s), falling back to Google Drive: %s", token, exc
+            )
+
+    # FALLBACK STORE (when Cloudinary unconfigured or failed): immediately persist composite PNG to Google Drive!
+    if not primary_cloud_img_url and is_google_drive_configured():
+        try:
             grp_now = f"{completed_bs.get('customer_class') or ''} {completed_bs.get('customer_name') or (actor.get('name') or '')}".strip() or "Khach"
             drv_up = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -4509,8 +4649,10 @@ async def api_complete_booth_session(
                     completed_bs = updated_after_drv
         except Exception as exc:
             logging.getLogger("photobooth.google_drive").warning(
-                "Immediate Drive composite upload deferred to background retry (%s): %s", token, exc
+                "Immediate Drive composite fallback deferred to background retry (%s): %s", token, exc
             )
+
+    _maybe_schedule_cloudinary_cleanup(background_tasks)
 
     has_upfront_print = bool(
         completed_bs.get("print_package_id")
@@ -4576,9 +4718,23 @@ async def api_complete_booth_session(
     qr_page_url = f"{base_url}/d/{token}"
     _broadcast_event("booth_sessions_updated", {"session_token": token})
 
+    resp_img_url = primary_cloud_img_url or proxy_img_url
+    resp_dl_url = (
+        build_cloudinary_attachment_url(primary_cloud_img_url, sess_code_now)
+        if primary_cloud_img_url
+        else f"/api/exports/{token}/download"
+    )
+    resp_vid_stream = (completed_bs.get("cloudinary_video_url") or "") or (process_video_url or None)
+    resp_vid_dl = (
+        build_cloudinary_attachment_url(completed_bs["cloudinary_video_url"], f"{sess_code_now}_video")
+        if completed_bs.get("cloudinary_video_url")
+        else (f"/api/exports/{token}/video?download=1" if final_mp4_url else (f"/api/exports/{token}/gif?download=1" if final_gif_url else None))
+    )
+
     return {
         "ok": True,
         "session_token": token,
+        "session_code": sess_code_now,
         "session": _enrich_booth_session(completed_bs, base_url),
         "print_job": auto_print_job,
         "export_id": token,
@@ -4586,19 +4742,20 @@ async def api_complete_booth_session(
         "footer_text": payload.footer_text,
         "created_at": completed_bs.get("completed_at", ""),
         "expires_at": completed_bs.get("expires_at", ""),
-        "image_url": proxy_img_url,
-        "download_url": f"/api/exports/{token}/download",
+        "cloudinary_image_url": primary_cloud_img_url,
+        "cloudinary_video_url": completed_bs.get("cloudinary_video_url") or "",
+        "image_url": resp_img_url,
+        "download_url": resp_dl_url,
+        "download_filename": f"{sess_code_now}.png",
         "print_sheet_url": cloud_ps_url or (f"/exports/{print_sheet_path.name}" if print_sheet_path else None),
         "print_sheet_download_url": f"/api/exports/{token}/print-sheet" if print_sheet_path else None,
         "gif_url": final_gif_url or None,
-        "gif_download_url": f"/api/exports/{token}/gif" if final_gif_url else None,
-        "mp4_url": final_mp4_url or None,
-        "mp4_download_url": f"/api/exports/{token}/mp4" if final_mp4_url else None,
-        "process_video_url": process_video_url or None,
-        "video_processing": not bool(process_video_url),
-        "process_video_download_url": (
-            f"/api/exports/{token}/mp4" if final_mp4_url else (f"/api/exports/{token}/gif" if final_gif_url else None)
-        ),
+        "gif_download_url": f"/api/exports/{token}/gif?download=1" if final_gif_url else None,
+        "mp4_url": resp_vid_stream if (completed_bs.get("cloudinary_video_url") or final_mp4_url) else None,
+        "mp4_download_url": resp_vid_dl if (completed_bs.get("cloudinary_video_url") or final_mp4_url) else None,
+        "process_video_url": resp_vid_stream,
+        "video_processing": not bool(resp_vid_stream),
+        "process_video_download_url": resp_vid_dl,
         "qr_url": qr_page_url,
         "qr_data_uri": generate_qr_data_uri(qr_page_url),
         "width": target_w,
@@ -5452,11 +5609,29 @@ async def _stream_remote_url_response(
         return None
 
 
+@app.post("/api/admin/cleanup-expired-media")
+def api_admin_cleanup_expired_media(
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Admin-only manual trigger to destroy expired (>24h) Cloudinary images & videos immediately."""
+    stats = _cleanup_expired_cloudinary_assets(limit=50)
+    return JSONResponse(
+        {"ok": True, **stats},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
 @app.get("/api/exports/{export_id}")
-def api_get_export(export_id: str):
+def api_get_export(export_id: str, background_tasks: BackgroundTasks):
+    _maybe_schedule_cloudinary_cleanup(background_tasks)
     bs, rec = _resolve_session_or_export(export_id)
     if bs:
-        if bs.get("status") != "completed" and not bs.get("result_filename") and not bs.get("drive_composite_file_id"):
+        if (
+            bs.get("status") != "completed"
+            and not bs.get("cloudinary_image_url")
+            and not bs.get("result_filename")
+            and not bs.get("drive_composite_file_id")
+        ):
             raise HTTPException(status_code=404, detail="Ảnh phiên chụp chưa sẵn sàng.")
 
         tok = bs["session_token"]
@@ -5467,44 +5642,63 @@ def api_get_export(export_id: str):
 
         local_img_raw = _is_valid_composite_local_file((bs.get("result_filename") or (rec.get("filename") if rec else "") or ""))
         local_img_verified = _verify_local_image_file(local_img_raw) if local_img_raw else None
-        raw_cloud_img = ((rec.get("image_url") if rec else "") or bs.get("result_image_url") or "").strip()
+        raw_cloud_img = (
+            (bs.get("cloudinary_image_url") or "")
+            or (rec.get("image_url") if rec else "")
+            or bs.get("result_image_url")
+            or ""
+        ).strip()
         has_cloud_img = bool(
-            raw_cloud_img.startswith(("http://", "https://"))
-            and "drive.google.com" not in raw_cloud_img.lower()
+            _is_cloudinary_cdn_url(raw_cloud_img)
             and not _is_blocked_demo_or_frame_url(raw_cloud_img)
         )
-        image_ready = bool(local_img_verified or drive_comp_id or has_cloud_img)
+        image_ready = bool(has_cloud_img or local_img_verified or drive_comp_id)
+        image_storage = (
+            "cloudinary"
+            if has_cloud_img
+            else ("local" if local_img_verified else ("drive" if drive_comp_id else "expired"))
+        )
         image_status = (
             "ready"
             if image_ready
             else ("processing" if _is_session_recently_processing(bs) else "expired")
         )
         image_version = (
-            drive_comp_id[:12]
-            if drive_comp_id
-            else (local_img_verified[3].strip('"') if local_img_verified else (bs.get("updated_at") or "1"))
+            (bs.get("cloudinary_image_public_id") or "")[-12:]
+            or (drive_comp_id[:12] if drive_comp_id else "")
+            or (local_img_verified[3].strip('"') if local_img_verified else (bs.get("updated_at") or "1"))
         )
 
-        # Resolve video strictly: local >0B -> Drive video_drive_file_id -> Cloudinary HTTPS
+        # Direct Cloudinary CDN URL when available (zero 512MB Render proxy load!), else safe local/Drive chunked proxy
+        resolved_img_url = raw_cloud_img if has_cloud_img else f"/api/exports/{tok}/image"
+        resolved_dl_url = (
+            build_cloudinary_attachment_url(raw_cloud_img, sess_code)
+            if has_cloud_img
+            else f"/api/exports/{tok}/download"
+        )
+
+        # Resolve video strictly: Cloudinary direct CDN -> local >0B -> Drive video_drive_file_id
         local_vid_fname = (bs.get("process_video_filename") or (rec.get("mp4_filename") if rec else "") or "").strip()
         local_vid_path = _is_valid_video_local_file(local_vid_fname)
         local_gif_path = _is_valid_video_local_file((rec.get("gif_filename") if rec else "") or "")
-        cloud_mp4 = ((rec.get("mp4_url") if rec else "") or "").strip()
+        cloud_vid = (bs.get("cloudinary_video_url") or (rec.get("mp4_url") if rec else "") or "").strip()
         cloud_gif = ((rec.get("gif_url") if rec else "") or "").strip()
-        if not cloud_mp4 and (bs.get("process_video_url") or "").startswith(("http://", "https://")) and "drive.google.com" not in (bs.get("process_video_url") or "").lower():
-            if (bs.get("process_video_url") or "").lower().endswith((".mp4", ".webm")):
-                cloud_mp4 = bs["process_video_url"]
+        if not _is_cloudinary_cdn_url(cloud_vid):
+            cand_pv = (bs.get("process_video_url") or "").strip()
+            cloud_vid = cand_pv if _is_cloudinary_cdn_url(cand_pv) else ""
+        has_cloud_vid = _is_cloudinary_cdn_url(cloud_vid)
+        has_cloud_gif = _is_cloudinary_cdn_url(cloud_gif)
 
         has_video_file = bool(
-            (local_vid_path and local_vid_path.suffix.lower() in (".mp4", ".webm"))
+            has_cloud_vid
+            or (local_vid_path and local_vid_path.suffix.lower() in (".mp4", ".webm"))
             or (drive_vid_id and not drive_vid_fname.lower().endswith(".gif"))
-            or cloud_mp4.startswith(("http://", "https://"))
         )
         has_gif_file = bool(
-            local_gif_path
+            has_cloud_gif
+            or local_gif_path
             or (local_vid_path and local_vid_path.suffix.lower() == ".gif")
             or (drive_vid_id and drive_vid_fname.lower().endswith(".gif"))
-            or cloud_gif.startswith(("http://", "https://"))
         )
 
         video_mime_type = ""
@@ -5513,19 +5707,29 @@ def api_get_export(export_id: str):
         gif_url = None
         mp4_url = None
         if has_video_file:
-            v_name_hint = (local_vid_path.name if local_vid_path else "") or drive_vid_fname or cloud_mp4
+            v_name_hint = cloud_vid or (local_vid_path.name if local_vid_path else "") or drive_vid_fname
             video_mime_type = _guess_video_mime(v_name_hint, fallback="video/mp4")
-            video_stream_url = f"/api/exports/{tok}/video"
-            video_download_url = f"/api/exports/{tok}/video?download=1"
-            mp4_url = f"/api/exports/{tok}/mp4"
+            if has_cloud_vid:
+                video_stream_url = cloud_vid
+                video_download_url = build_cloudinary_attachment_url(cloud_vid, f"{sess_code}_video")
+                mp4_url = cloud_vid
+            else:
+                video_stream_url = f"/api/exports/{tok}/video"
+                video_download_url = f"/api/exports/{tok}/video?download=1"
+                mp4_url = f"/api/exports/{tok}/mp4"
         elif has_gif_file:
             video_mime_type = "image/gif"
-            gif_url = f"/api/exports/{tok}/gif"
-            video_stream_url = gif_url
-            video_download_url = f"/api/exports/{tok}/gif?download=1"
+            if has_cloud_gif:
+                gif_url = cloud_gif
+                video_stream_url = cloud_gif
+                video_download_url = build_cloudinary_attachment_url(cloud_gif, f"{sess_code}_boomerang")
+            else:
+                gif_url = f"/api/exports/{tok}/gif"
+                video_stream_url = gif_url
+                video_download_url = f"/api/exports/{tok}/gif?download=1"
 
         if has_gif_file and not gif_url:
-            gif_url = f"/api/exports/{tok}/gif"
+            gif_url = cloud_gif if has_cloud_gif else f"/api/exports/{tok}/gif"
 
         stored_vstatus = (bs.get("video_status") or "").strip().lower()
         if has_video_file or has_gif_file:
@@ -5536,7 +5740,6 @@ def api_get_export(export_id: str):
             video_status = "processing"
 
         ps_url = _resolve_export_print_sheet_url(rec) if rec else None
-        resolved_img_url = f"/api/exports/{tok}/image"
         fr_meta = get_db_frame(bs["frame_id"]) if bs.get("frame_id") else None
         out_w = int(bs.get("result_width") or (fr_meta.get("width") if fr_meta else 1200) or 1200)
         out_h = int(bs.get("result_height") or (fr_meta.get("height") if fr_meta else 1800) or 1800)
@@ -5552,6 +5755,9 @@ def api_get_export(export_id: str):
                 "customer_name": bs.get("customer_name") or "",
                 "customer_class": bs.get("customer_class") or "",
                 "print_paid": bool(bs.get("print_paid")),
+                "cloudinary_image_url": raw_cloud_img if has_cloud_img else "",
+                "cloudinary_video_url": cloud_vid if has_cloud_vid else "",
+                "image_storage": image_storage,
                 "drive_upload_status": bs.get("drive_upload_status") or "pending",
                 "drive_file_id": drive_comp_id,
                 "drive_composite_file_id": drive_comp_id,
@@ -5569,12 +5775,16 @@ def api_get_export(export_id: str):
                 "height": out_h,
                 "format_type": bs.get("format_type") or ("strip_2x6" if out_w <= 700 else "sheet_4x6"),
                 "image_url": resolved_img_url,
-                "download_url": f"/api/exports/{tok}/download",
+                "download_url": resolved_dl_url,
                 "download_filename": f"{sess_code}.png",
                 "print_sheet_url": ps_url,
                 "print_sheet_download_url": f"/api/exports/{tok}/print-sheet" if ps_url else None,
                 "gif_url": gif_url,
-                "gif_download_url": f"/api/exports/{tok}/gif?download=1" if gif_url else None,
+                "gif_download_url": (
+                    build_cloudinary_attachment_url(cloud_gif, f"{sess_code}_boomerang")
+                    if cloud_gif.startswith(("http://", "https://"))
+                    else (f"/api/exports/{tok}/gif?download=1" if gif_url else None)
+                ),
                 "mp4_url": mp4_url,
                 "mp4_download_url": video_download_url if has_video_file else None,
                 "video_status": video_status,
@@ -5714,8 +5924,13 @@ async def _stream_verified_export_image(
         if resp is not None:
             return resp
 
-    remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
-    if remote.startswith(("http://", "https://")) and "drive.google.com" not in remote.lower() and not _is_blocked_demo_or_frame_url(remote):
+    remote = (
+        (bs.get("cloudinary_image_url") if bs else "")
+        or (rec.get("image_url") if rec else "")
+        or (bs.get("result_image_url") if bs else "")
+        or ""
+    ).strip()
+    if _is_cloudinary_cdn_url(remote) and not _is_blocked_demo_or_frame_url(remote):
         ext = ".jpg" if remote.lower().endswith((".jpg", ".jpeg")) else ".png"
         resp = await _stream_remote_url_response(
             remote,
@@ -5804,8 +6019,13 @@ async def _stream_verified_export_video(
             return resp
 
     # 3. Cloudinary HTTPS chunked stream fallback
-    remote = ((rec.get("mp4_url") if rec else "") or (bs.get("process_video_url") if bs else "")).strip()
-    if remote.startswith(("http://", "https://")) and "drive.google.com" not in remote.lower():
+    remote = (
+        (bs.get("cloudinary_video_url") if bs else "")
+        or (rec.get("mp4_url") if rec else "")
+        or (bs.get("process_video_url") if bs else "")
+        or ""
+    ).strip()
+    if _is_cloudinary_cdn_url(remote):
         ext = ".webm" if remote.lower().endswith(".webm") else (".gif" if remote.lower().endswith(".gif") else ".mp4")
         resp = await _stream_remote_url_response(
             remote,

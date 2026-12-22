@@ -233,6 +233,11 @@ class BoothSession(Base):
     export_id = Column(String(64), nullable=True)
     result_image_url = Column(String(1000), nullable=True)
     result_filename = Column(String(255), nullable=True)
+    cloudinary_image_url = Column(String(1000), nullable=True)
+    cloudinary_image_public_id = Column(String(255), nullable=True)
+    cloudinary_video_url = Column(String(1000), nullable=True)
+    cloudinary_video_public_id = Column(String(255), nullable=True)
+    cloudinary_cleaned_at = Column(DateTime, nullable=True)
     process_video_url = Column(String(1000), nullable=True)
     process_video_filename = Column(String(255), nullable=True)
     video_status = Column(String(24), default="processing", nullable=False)  # processing / ready / no_video
@@ -343,6 +348,11 @@ def init_db() -> None:
         ("sessions", "drive_original_files_json", "ALTER TABLE sessions ADD COLUMN drive_original_files_json TEXT"),
         ("sessions", "hidden_in_album", "ALTER TABLE sessions ADD COLUMN hidden_in_album BOOLEAN NOT NULL DEFAULT FALSE"),
         ("sessions", "video_status", "ALTER TABLE sessions ADD COLUMN video_status VARCHAR(24) NOT NULL DEFAULT 'processing'"),
+        ("sessions", "cloudinary_image_url", "ALTER TABLE sessions ADD COLUMN cloudinary_image_url VARCHAR(1000)"),
+        ("sessions", "cloudinary_image_public_id", "ALTER TABLE sessions ADD COLUMN cloudinary_image_public_id VARCHAR(255)"),
+        ("sessions", "cloudinary_video_url", "ALTER TABLE sessions ADD COLUMN cloudinary_video_url VARCHAR(1000)"),
+        ("sessions", "cloudinary_video_public_id", "ALTER TABLE sessions ADD COLUMN cloudinary_video_public_id VARCHAR(255)"),
+        ("sessions", "cloudinary_cleaned_at", "ALTER TABLE sessions ADD COLUMN cloudinary_cleaned_at TIMESTAMP"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
@@ -2199,6 +2209,7 @@ def list_user_completed_booth_sessions(
                 BoothSession.status == "completed",
                 BoothSession.hidden_in_album.is_(False),
                 or_(
+                    BoothSession.cloudinary_image_url.isnot(None),
                     BoothSession.result_filename.isnot(None),
                     BoothSession.result_image_url.isnot(None),
                     BoothSession.drive_composite_file_id.isnot(None),
@@ -2352,6 +2363,11 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "export_id": s.export_id or "",
         "result_image_url": s.result_image_url or "",
         "result_filename": s.result_filename or "",
+        "cloudinary_image_url": getattr(s, "cloudinary_image_url", None) or "",
+        "cloudinary_image_public_id": getattr(s, "cloudinary_image_public_id", None) or "",
+        "cloudinary_video_url": getattr(s, "cloudinary_video_url", None) or "",
+        "cloudinary_video_public_id": getattr(s, "cloudinary_video_public_id", None) or "",
+        "cloudinary_cleaned_at": _iso_utc(getattr(s, "cloudinary_cleaned_at", None)),
         "process_video_url": s.process_video_url or "",
         "process_video_filename": s.process_video_filename or "",
         "video_status": getattr(s, "video_status", None) or ("ready" if (s.process_video_url or getattr(s, "drive_video_file_id", None)) else "processing"),
@@ -2557,6 +2573,78 @@ def set_booth_session_drive(
         db.commit()
         db.refresh(row)
         return _booth_session_to_dict(row)
+
+
+def set_booth_session_cloudinary(
+    session_token: str,
+    *,
+    cloudinary_image_url: Optional[str] = None,
+    cloudinary_image_public_id: Optional[str] = None,
+    cloudinary_video_url: Optional[str] = None,
+    cloudinary_video_public_id: Optional[str] = None,
+    video_status: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist Cloudinary secure URLs & public_ids directly to PostgreSQL with immediate commit."""
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        if cloudinary_image_url:
+            row.cloudinary_image_url = cloudinary_image_url.strip()
+            row.result_image_url = cloudinary_image_url.strip()
+        if cloudinary_image_public_id:
+            row.cloudinary_image_public_id = cloudinary_image_public_id.strip()
+        if cloudinary_video_url:
+            row.cloudinary_video_url = cloudinary_video_url.strip()
+            row.process_video_url = cloudinary_video_url.strip()
+            row.video_status = "ready"
+        if cloudinary_video_public_id:
+            row.cloudinary_video_public_id = cloudinary_video_public_id.strip()
+        if video_status in ("processing", "ready", "no_video"):
+            row.video_status = video_status
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def list_expired_cloudinary_sessions(limit: int = 30) -> List[Dict[str, Any]]:
+    """Return expired BoothSessions (> expires_at) that still hold Cloudinary assets needing 24h cleanup."""
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        rows = (
+            db.query(BoothSession)
+            .filter(
+                BoothSession.expires_at.isnot(None),
+                BoothSession.expires_at < now,
+                BoothSession.cloudinary_cleaned_at.is_(None),
+                or_(
+                    BoothSession.cloudinary_image_public_id.isnot(None),
+                    BoothSession.cloudinary_video_public_id.isnot(None),
+                ),
+            )
+            .order_by(BoothSession.expires_at.asc())
+            .limit(max(1, min(100, int(limit))))
+            .all()
+        )
+        return [_booth_session_to_dict(r) for r in rows]
+
+
+def mark_booth_session_cloudinary_cleaned(session_token: str) -> bool:
+    """Mark an expired session's Cloudinary assets as destroyed so cleanup never repeats."""
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return False
+        now = datetime.now(timezone.utc)
+        row.cloudinary_cleaned_at = now
+        row.cloudinary_image_url = None
+        row.cloudinary_image_public_id = None
+        row.cloudinary_video_url = None
+        row.cloudinary_video_public_id = None
+        row.updated_at = now
+        db.commit()
+        return True
 
 
 def update_booth_session_media(
