@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222c" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222d" />
 </head>
 <body class="kiosk-body">
 
@@ -245,8 +245,12 @@
                 <strong id="screen5Amount" class="vietqr-amount-val">0đ</strong>
               </div>
               <div class="vietqr-info-row">
-                <span style="color:var(--text-muted);">Ngân hàng / STK:</span>
-                <strong id="screen5BankInfo">-</strong>
+                <span style="color:var(--text-muted);">Ngân hàng:</span>
+                <strong id="screen5BankName">-</strong>
+              </div>
+              <div class="vietqr-info-row">
+                <span style="color:var(--text-muted);">Số tài khoản:</span>
+                <strong id="screen5AccountNo" style="letter-spacing:0.4px;">-</strong>
               </div>
               <div class="vietqr-info-row">
                 <span style="color:var(--text-muted);">Chủ tài khoản:</span>
@@ -574,7 +578,7 @@
         </p>
         <div class="buy-print-options" id="buyMorePrintOptions"></div>
         <button class="btn btn-primary btn-xl" id="btnConfirmBuyMorePrint" type="button" style="width:100%; margin-top:14px;">
-          💳 Tiếp tục thanh toán
+          💳 Tạo mã QR thanh toán
         </button>
       </div>
       <div id="buyMorePrintStepQr" class="hidden" style="text-align:center;">
@@ -583,12 +587,24 @@
           <img id="buyMoreQrImg" src="" alt="VietQR mua bản in" />
         </div>
         <div class="vietqr-info-row" style="margin-bottom:6px;">
+          <span>Ngân hàng:</span>
+          <strong id="buyMoreQrBank">-</strong>
+        </div>
+        <div class="vietqr-info-row" style="margin-bottom:6px;">
+          <span>Số tài khoản:</span>
+          <strong id="buyMoreQrAccountNo">-</strong>
+        </div>
+        <div class="vietqr-info-row" style="margin-bottom:6px;">
+          <span>Chủ tài khoản:</span>
+          <strong id="buyMoreQrAccountName">-</strong>
+        </div>
+        <div class="vietqr-info-row" style="margin-bottom:6px;">
           <span>Số tiền:</span>
-          <strong id="buyMoreQrAmount">0đ</strong>
+          <strong id="buyMoreQrAmount" class="vietqr-amount-val">0đ</strong>
         </div>
         <div class="vietqr-info-row highlight" style="margin-bottom:10px;">
-          <span>Nội dung CK:</span>
-          <strong id="buyMoreQrOrderCode">-</strong>
+          <span>Nội dung CK (giữ nguyên):</span>
+          <strong id="buyMoreQrOrderCode" class="vietqr-code-val">-</strong>
         </div>
         <button class="btn btn-primary btn-sm" id="btnCopyBuyMoreCode" type="button" style="width:100%;">📋 Copy nội dung CK</button>
       </div>
@@ -670,6 +686,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222c"></script>
+  <script src="/static/js/client.js?v=20261222d"></script>
 </body>
 </html>

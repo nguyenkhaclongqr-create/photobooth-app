@@ -97,6 +97,7 @@ from services.database import (
     infer_frame_format_type,
     init_db,
     is_admin_env_configured,
+    is_payment_tx_processed,
     list_booth_sessions,
     list_db_frames,
     list_db_packages,
@@ -135,7 +136,9 @@ from services.mock_camera import ensure_default_frames, generate_mock_session
 from scripts.generate_test_frames import generate_and_seed_test_frames
 from services.payments import (
     build_vietqr_payment_info,
+    extract_order_code,
     verify_and_parse_payment_webhook,
+    verify_sepay_authorization,
 )
 from services.rate_limit import rate_limiter
 from services.storage import (
@@ -2293,6 +2296,7 @@ async def api_create_order(
             package_id=print_pkg["id"],
             session_id=payload.session_id or "online_session",
             amount=amount,
+            prefix="PR",
         )
         qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
         return {
@@ -2357,10 +2361,136 @@ async def api_order_status(
     return {"ok": True, "order": order, "unlocked": order["status"] == "paid"}
 
 
+def _apply_verified_order_payment(
+    order_code: str,
+    received_amount: int,
+    provider: str,
+    tx_id: str,
+) -> Dict[str, Any]:
+    """
+    Shared idempotent payment settlement helper for SePay & PayOS webhooks.
+    - Deduplicates transactions by `referenceCode` / `id` (`provider_tx_id`).
+    - Verifies `received_amount >= order.amount`.
+    - Unlocks BoothSession (`PB...`) or PrintJob (`PR...` -> assigns `#Pxx` & pushes to Admin Print Queue).
+    """
+    clean_tx = (tx_id or "").strip()
+    if clean_tx and is_payment_tx_processed(clean_tx):
+        return {"success": True, "ok": True, "duplicate": True, "matched": True, "reference_code": clean_tx}
+
+    order = get_order_by_code(order_code)
+    if not order:
+        return {"success": True, "ok": True, "matched": False, "detail": "Không khớp đơn hàng nào."}
+
+    if order.get("status") == "paid":
+        return {"success": True, "ok": True, "matched": True, "already_paid": True, "order_code": order["order_code"]}
+
+    if int(received_amount) < int(order["amount"]):
+        return {
+            "success": True,
+            "ok": True,
+            "matched": True,
+            "underpaid": True,
+            "order_code": order["order_code"],
+            "expected_amount": int(order["amount"]),
+            "received_amount": int(received_amount),
+            "detail": f"Số tiền chuyển ({received_amount}đ) nhỏ hơn giá trị đơn ({order['amount']}đ).",
+        }
+
+    updated = mark_order_paid(
+        order_code=order["order_code"],
+        received_amount=received_amount,
+        provider=provider,
+        provider_tx_id=clean_tx,
+    )
+    if not updated:
+        return {"success": True, "ok": False, "matched": True, "detail": "Không thể xác nhận thanh toán cho đơn hàng."}
+
+    unlocked_type = "order"
+    print_code = ""
+    linked_bs = get_booth_session_by_order_code(updated["order_code"])
+    if linked_bs:
+        confirm_booth_session_payment(linked_bs["session_token"], updated["order_code"])
+        _broadcast_event("booth_sessions_updated", {"session_token": linked_bs["session_token"]})
+        unlocked_type = "booth_session"
+
+    linked_pj = get_print_job_by_order_code(updated["order_code"])
+    if linked_pj:
+        confirmed_pj = confirm_print_job_payment(linked_pj["id"])
+        if confirmed_pj:
+            print_code = confirmed_pj["print_code"]
+            _broadcast_event("print_queue_updated", {"print_code": print_code})
+            unlocked_type = "print_job"
+
+    _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
+    return {
+        "success": True,
+        "ok": True,
+        "matched": True,
+        "order_code": updated["order_code"],
+        "status": updated["status"],
+        "unlocked_type": unlocked_type,
+        "print_code": print_code,
+    }
+
+
+@app.post("/api/webhooks/sepay")
+async def api_sepay_webhook(request: Request):
+    """
+    Dedicated SePay Automatic VietQR Webhook (`POST /api/webhooks/sepay`):
+    - Verifies `Authorization: Apikey <SEPAY_API_KEY>` (returns 401 on mismatch when SEPAY_API_KEY is set).
+    - Accepts only incoming transfers (`transferType == "in"`).
+    - Deduplicates by `referenceCode` (or `id`).
+    - Matches `PB...` (initial shoot/bundle -> unlocks Camera) or `PR...` (extra print -> unlocks & pushes `#Pxx` to Print Queue).
+    - Always returns 200 OK JSON after auth so SePay does not spam retries.
+    """
+    try:
+        verify_sepay_authorization(dict(request.headers))
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"success": True, "ok": True, "ignored": True, "reason": "invalid_json"}, status_code=200)
+    if not isinstance(payload, dict):
+        return JSONResponse({"success": True, "ok": True, "ignored": True, "reason": "non_object_payload"}, status_code=200)
+
+    transfer_type = str(payload.get("transferType") or "").strip().lower()
+    if transfer_type and transfer_type != "in":
+        return JSONResponse({"success": True, "ok": True, "ignored": True, "reason": "outgoing_transfer"}, status_code=200)
+
+    ref_code = str(payload.get("referenceCode") or payload.get("id") or "").strip()
+    if ref_code and is_payment_tx_processed(ref_code):
+        return JSONResponse({"success": True, "ok": True, "duplicate": True, "reference_code": ref_code}, status_code=200)
+
+    try:
+        amount = int(float(payload.get("transferAmount") or payload.get("amount") or 0))
+    except (TypeError, ValueError):
+        amount = 0
+
+    content_blob = " ".join(
+        str(payload.get(k) or "") for k in ("content", "code", "description")
+    )
+    order_code = extract_order_code(content_blob)
+    if not order_code or amount <= 0:
+        return JSONResponse(
+            {"success": True, "ok": True, "matched": False, "detail": "Không tìm thấy mã đơn PB.../PR... hoặc số tiền hợp lệ."},
+            status_code=200,
+        )
+
+    result = _apply_verified_order_payment(
+        order_code=order_code,
+        received_amount=amount,
+        provider="sepay",
+        tx_id=ref_code,
+    )
+    return JSONResponse(result, status_code=200)
+
+
 @app.post("/api/webhooks/payment")
 async def api_payment_webhook(request: Request):
     """
-    Verified Payment Webhook for PayOS (HMAC-SHA256) and SePay (Apikey header).
+    Unified Verified Payment Webhook for PayOS (HMAC-SHA256) and SePay (Apikey header).
     Never trusts unverified payloads; checks received_amount >= order.amount before unlocking.
     """
     try:
@@ -2382,38 +2512,15 @@ async def api_payment_webhook(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    order = get_order_by_code(order_code)
-    if not order:
-        return {"ok": True, "matched": False, "detail": "Không khớp đơn hàng nào."}
-
-    if received_amount < order["amount"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Số tiền chuyển ({received_amount}đ) nhỏ hơn giá trị đơn ({order['amount']}đ).",
-        )
-
-    updated = mark_order_paid(
+    result = _apply_verified_order_payment(
         order_code=order_code,
         received_amount=received_amount,
         provider=provider,
-        provider_tx_id=tx_id,
+        tx_id=tx_id,
     )
-    if not updated:
-        raise HTTPException(status_code=400, detail="Không thể xác nhận thanh toán cho đơn hàng.")
-
-    linked_bs = get_booth_session_by_order_code(updated["order_code"])
-    if linked_bs:
-        confirm_booth_session_payment(linked_bs["session_token"], updated["order_code"])
-        _broadcast_event("booth_sessions_updated", {"session_token": linked_bs["session_token"]})
-
-    linked_pj = get_print_job_by_order_code(updated["order_code"])
-    if linked_pj:
-        confirmed_pj = confirm_print_job_payment(linked_pj["id"])
-        if confirmed_pj:
-            _broadcast_event("print_queue_updated", {"print_code": confirmed_pj["print_code"]})
-
-    _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
-    return {"ok": True, "matched": True, "order_code": updated["order_code"], "status": updated["status"]}
+    if result.get("underpaid"):
+        raise HTTPException(status_code=400, detail=result.get("detail") or "Số tiền chuyển nhỏ hơn giá trị đơn.")
+    return result
 
 
 # ---------- Export 300 DPI + Boomerang GIF / MP4 + QR (Requires Login + Payment Check) ----------
@@ -3055,6 +3162,38 @@ async def api_select_booth_session_package(
     }
 
 
+@app.get("/api/sessions/{token}/payment-status")
+async def api_get_booth_session_payment_status(token: str, request: Request):
+    """Lightweight 3s polling endpoint for Screen 5 VietQR payment confirmation."""
+    user = _get_session_user(request)
+    admin = _get_session_admin(request)
+    if not user and not admin:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để kiểm tra thanh toán.")
+    bs = get_booth_session(token)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+    if not _can_access_booth_session(bs, user, admin):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập phiên chụp này.")
+    ord_row = get_order_by_code(bs["order_code"]) if bs.get("order_code") else None
+    is_paid = bs["status"] in ("paid", "capturing", "capture_ended", "completed") or (
+        bool(ord_row) and ord_row.get("status") == "paid"
+    )
+    if is_paid and bs["status"] == "package_selected":
+        bs = confirm_booth_session_payment(token, bs.get("order_code") or "") or bs
+    return JSONResponse(
+        {
+            "ok": True,
+            "session_token": token,
+            "status": bs["status"],
+            "paid": is_paid,
+            "order_code": bs.get("order_code") or "",
+            "order_status": ord_row.get("status") if ord_row else ("paid" if is_paid else "pending"),
+            "amount": int(ord_row["amount"]) if ord_row else int((bs.get("shoot_price") or 0) + (bs.get("print_price") or 0)),
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
 @app.post("/api/sessions/{token}/confirm-payment")
 async def api_confirm_booth_session_payment(token: str, request: Request):
     """Unlock session to `paid`: Admin cash confirmation OR verified paid order / Free Mode."""
@@ -3553,6 +3692,7 @@ async def api_request_print_job(token: str, payload: RequestPrintPayload, reques
         package_id=chosen_pp_id or None,
         session_id=bs.get("photo_folder_id") or token,
         amount=raw_print_price,
+        prefix="PR",
     )
     qr_info = build_vietqr_payment_info(order["order_code"], order["amount"], base_url=base_url)
 
@@ -3581,19 +3721,22 @@ async def api_request_print_job(token: str, payload: RequestPrintPayload, reques
 
 @app.get("/api/print-jobs/{job_id}/status")
 async def api_public_print_job_status(job_id: str):
-    """Polled every 3s by `/d/{session_token}` during Pay-to-Print VietQR payment."""
+    """Polled every 3s by Screen 8 & `/d/{session_token}` during Pay-to-Print VietQR payment."""
     job = get_print_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
     unlocked = job["payment_status"] in ("paid", "free_mode")
-    return {
-        "ok": True,
-        "print_job": _enrich_print_job(job),
-        "payment_status": job["payment_status"],
-        "print_code": job["print_code"],
-        "status": job["status"],
-        "unlocked": unlocked,
-    }
+    return JSONResponse(
+        {
+            "ok": True,
+            "print_job": _enrich_print_job(job),
+            "payment_status": job["payment_status"],
+            "print_code": job["print_code"],
+            "status": job["status"],
+            "unlocked": unlocked,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.post("/api/admin/print-queue/{job_id}/confirm-payment")

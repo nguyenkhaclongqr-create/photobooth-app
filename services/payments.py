@@ -9,7 +9,8 @@ import httpx
 
 from .compositor import generate_qr_data_uri
 
-_ORDER_CODE_RE = re.compile(r"\b(PB[A-Z0-9]{4,12})\b", re.IGNORECASE)
+_ORDER_CODE_RE = re.compile(r"\b((?:PB|PR)[A-Z0-9]{4,12})\b", re.IGNORECASE)
+_ORDER_CODE_LOOSE_RE = re.compile(r"((?:PB|PR)[A-Z0-9]{6})", re.IGNORECASE)
 
 
 def _env(name: str, default: str = "") -> str:
@@ -25,14 +26,19 @@ def is_sepay_configured() -> bool:
 
 
 def is_bank_vietqr_configured() -> bool:
-    return bool(_env("BANK_ID") and _env("BANK_ACCOUNT_NO"))
+    return bool(_env("BANK_ACCOUNT_NO"))
 
 
 def extract_order_code(text: str) -> Optional[str]:
     if not text:
         return None
-    m = _ORDER_CODE_RE.search(str(text).upper())
-    return m.group(1).upper() if m else None
+    upper_txt = str(text).upper()
+    m = _ORDER_CODE_RE.search(upper_txt)
+    if m:
+        return m.group(1).upper()
+    # Fallback for banks that strip spaces around transfer memo (e.g. FT24356PB8A2F9C)
+    m2 = _ORDER_CODE_LOOSE_RE.search(upper_txt)
+    return m2.group(1).upper() if m2 else None
 
 
 def _compute_payos_signature(data: Dict[str, Any], checksum_key: str) -> str:
@@ -65,13 +71,13 @@ def build_vietqr_payment_info(
       2. Standard VietQR.io image URL (when BANK_ID + BANK_ACCOUNT_NO are set — works natively with SePay)
       3. Offline fallback QR encoding transfer info (for dev/preview when bank env vars aren't set yet)
     """
-    bank_id = _env("BANK_ID")
+    bank_id = _env("BANK_ID", "BIDV") or "BIDV"
     account_no = _env("BANK_ACCOUNT_NO")
     account_name = _env("BANK_ACCOUNT_NAME")
-    template = _env("VIETQR_TEMPLATE", "compact2")
+    template = _env("VIETQR_TEMPLATE", "compact2") or "compact2"
 
-    # 1. Try PayOS official payment-requests API if fully configured
-    if is_payos_configured():
+    # 1. Try PayOS official payment-requests API if fully configured (and SePay is NOT primary)
+    if is_payos_configured() and not is_sepay_configured():
         try:
             numeric_code = int(re.sub(r"\D", "", order_code) or "100001")
             return_url = f"{base_url}/?paid={order_code}" if base_url else "https://example.com"
@@ -214,9 +220,32 @@ def verify_and_parse_payment_webhook(
         )
         order_code = extract_order_code(content_blob)
         amount = int(payload.get("transferAmount") or payload.get("amount") or 0)
-        tx_id = str(payload.get("id") or payload.get("referenceCode") or "")
+        tx_id = str(payload.get("referenceCode") or payload.get("id") or "")
         if not order_code or amount <= 0:
-            raise ValueError("Không tìm thấy mã đơn hàng (PBxxxx) hoặc số tiền hợp lệ trong giao dịch SePay.")
+            raise ValueError("Không tìm thấy mã đơn hàng (PB.../PR...) hoặc số tiền hợp lệ trong giao dịch SePay.")
         return ("sepay", order_code, amount, tx_id)
 
     raise PermissionError("Thiếu hoặc sai chữ ký xác thực Webhook (PayOS HMAC / SePay Apikey).")
+
+
+def verify_sepay_authorization(headers: Dict[str, str]) -> None:
+    """
+    Validate `Authorization: Apikey <SEPAY_API_KEY>` when SEPAY_API_KEY env var is configured.
+    Raises PermissionError (401) on mismatch or missing header.
+    """
+    sepay_key = _env("SEPAY_API_KEY")
+    if not sepay_key:
+        return
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    auth_header = lower_headers.get("authorization", "").strip()
+    x_api_key = lower_headers.get("x-api-key", "").strip()
+    provided = ""
+    if auth_header.lower().startswith("apikey "):
+        provided = auth_header[7:].strip()
+    elif auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    elif x_api_key:
+        provided = x_api_key
+
+    if not provided or not hmac.compare_digest(provided, sepay_key):
+        raise PermissionError("Authorization Apikey SePay không hợp lệ.")

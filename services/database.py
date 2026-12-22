@@ -1178,23 +1178,31 @@ def _is_order_expired(o: Order) -> bool:
     return delta > ORDER_EXPIRY_MINUTES * 60
 
 
+_ORDER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
 def create_payment_order(
     user_id: str,
     frame_id: str,
     session_id: str,
     amount: int,
     package_id: Optional[str] = None,
+    prefix: str = "PB",
 ) -> Dict[str, Any]:
     import secrets as _secrets
     pkg_id = (package_id or "").strip() or None
+    pfx = (prefix or "PB").strip().upper()
+    if pfx not in ("PB", "PR"):
+        pfx = "PB"
     with SessionLocal() as db:
-        # Reuse existing valid pending order for the same (user, frame/package, session, amount) to avoid clutter
+        # Reuse existing valid pending order for the same (user, frame/package, session, amount, prefix)
         q = db.query(Order).filter(
             Order.user_id == user_id,
             Order.frame_id == frame_id,
             Order.session_id == session_id,
             Order.amount == int(amount),
             Order.status == "pending",
+            Order.order_code.like(f"{pfx}%"),
         )
         if pkg_id:
             q = q.filter(Order.package_id == pkg_id)
@@ -1202,15 +1210,16 @@ def create_payment_order(
         if existing_pending and not _is_order_expired(existing_pending):
             return _order_to_dict(existing_pending)
 
-        # Generate unique short numeric bank-safe transfer memo: PB + 6 digits
+        # Generate short, unique, uppercase bank-safe memo: PB + 6 chars (or PR + 6 chars for print-later)
         order_code = ""
-        for _ in range(20):
-            cand = f"PB{_secrets.randbelow(900000) + 100000}"
+        for _ in range(30):
+            suffix = "".join(_secrets.choice(_ORDER_CODE_ALPHABET) for _ in range(6))
+            cand = f"{pfx}{suffix}"
             if not db.query(Order).filter(Order.order_code == cand).first():
                 order_code = cand
                 break
         if not order_code:
-            order_code = f"PB{uuid.uuid4().hex[:6].upper()}"
+            order_code = f"{pfx}{uuid.uuid4().hex[:6].upper()}"
 
         row = Order(
             id=f"ord_{uuid.uuid4().hex[:12]}",
@@ -1226,6 +1235,19 @@ def create_payment_order(
         db.commit()
         db.refresh(row)
         return _order_to_dict(row)
+
+
+def is_payment_tx_processed(provider_tx_id: str) -> bool:
+    """Return True if a transaction referenceCode/id has already been applied to a paid order."""
+    tx = (provider_tx_id or "").strip()
+    if not tx:
+        return False
+    with SessionLocal() as db:
+        found = db.query(Order).filter(
+            Order.provider_tx_id == tx,
+            Order.status == "paid",
+        ).first()
+        return found is not None
 
 
 def get_order_by_code(order_code: str) -> Optional[Dict[str, Any]]:

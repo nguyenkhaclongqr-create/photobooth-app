@@ -492,10 +492,21 @@
 
             const rowPkg = document.createElement("div");
             rowPkg.className = "qr-info-line";
-            rowPkg.innerHTML = "";
             const r1L = document.createElement("span"); r1L.textContent = "Gói in:";
             const r1R = document.createElement("strong"); r1R.textContent = `${(pkgObj && pkgObj.name) || ""} (${job.copies} bản)`;
             rowPkg.append(r1L, r1R);
+
+            const rowBank = document.createElement("div");
+            rowBank.className = "qr-info-line";
+            const rbL = document.createElement("span"); rbL.textContent = "Ngân hàng / STK:";
+            const rbR = document.createElement("strong"); rbR.textContent = `${pay.bank_id || "BIDV"} • ${pay.account_no || "-"}`;
+            rowBank.append(rbL, rbR);
+
+            const rowAcc = document.createElement("div");
+            rowAcc.className = "qr-info-line";
+            const raL = document.createElement("span"); raL.textContent = "Chủ tài khoản:";
+            const raR = document.createElement("strong"); raR.textContent = pay.account_name || "-";
+            rowAcc.append(raL, raR);
 
             const rowAmt = document.createElement("div");
             rowAmt.className = "qr-info-line";
@@ -533,7 +544,7 @@
               backdrop.remove();
             });
 
-            mcard.append(h, stPill, qImg, rowPkg, rowAmt, rowCode, copyBtn, closeBtn);
+            mcard.append(h, stPill, qImg, rowPkg, rowBank, rowAcc, rowAmt, rowCode, copyBtn, closeBtn);
             backdrop.appendChild(mcard);
             document.body.appendChild(backdrop);
 
@@ -545,11 +556,14 @@
                 const sd = await sr.json();
                 if (sd.unlocked && sd.print_job) {
                   stopPrintPoll();
-                  stPill.textContent = `✅ Đã thanh toán! Mã đơn in: #${sd.print_job.print_code}`;
+                  stPill.style.background = "#ECFDF5";
+                  stPill.style.borderColor = "#A7F3D0";
+                  stPill.style.color = "#065F46";
+                  stPill.textContent = `✅ Đã thanh toán • Đang chờ in #${sd.print_job.print_code}`;
                   setTimeout(() => {
                     backdrop.remove();
                     renderPrintReadyStatus(sd.print_job);
-                  }, 650);
+                  }, 1000);
                 }
               } catch (_) {}
             }, 3000);
@@ -645,7 +659,7 @@
               const payPrintBtn = document.createElement("button");
               payPrintBtn.type = "button";
               payPrintBtn.className = "btn-print-req";
-              payPrintBtn.textContent = printPricingOn ? "💳 Tiếp tục thanh toán" : "🖨️ Gửi lệnh in ngay (FREE)";
+              payPrintBtn.textContent = printPricingOn ? "💳 Tạo mã QR thanh toán" : "🖨️ Gửi lệnh in ngay (FREE)";
               const msgEl = document.createElement("div");
               msgEl.style.fontSize = "12.5px";
               msgEl.style.marginTop = "8px";
@@ -673,7 +687,7 @@
                   if (!pr.ok) throw new Error(pd.detail || "Không thể gửi yêu cầu in.");
                   if (pd.requires_payment && pd.order && pd.payment) {
                     payPrintBtn.disabled = false;
-                    payPrintBtn.textContent = "💳 Tiếp tục thanh toán";
+                    payPrintBtn.textContent = "💳 Tạo mã QR thanh toán";
                     openPayToPrintQrModal(pd.print_job, pd.order, pd.payment, pd.print_package);
                   } else {
                     renderPrintReadyStatus(pd.print_job);
@@ -681,7 +695,7 @@
                 } catch (e) {
                   msgEl.textContent = "⚠️ " + e.message;
                   payPrintBtn.disabled = false;
-                  payPrintBtn.textContent = printPricingOn ? "💳 Tiếp tục thanh toán" : "🖨️ Gửi lệnh in ngay (FREE)";
+                  payPrintBtn.textContent = printPricingOn ? "💳 Tạo mã QR thanh toán" : "🖨️ Gửi lệnh in ngay (FREE)";
                 }
               });
 

@@ -175,7 +175,8 @@
   const screen5QrImg = document.getElementById("screen5QrImg");
   const screen5ItemLabel = document.getElementById("screen5ItemLabel");
   const screen5Amount = document.getElementById("screen5Amount");
-  const screen5BankInfo = document.getElementById("screen5BankInfo");
+  const screen5BankName = document.getElementById("screen5BankName");
+  const screen5AccountNo = document.getElementById("screen5AccountNo");
   const screen5AccountName = document.getElementById("screen5AccountName");
   const screen5OrderCode = document.getElementById("screen5OrderCode");
   const btnScreen5CopyCode = document.getElementById("btnScreen5CopyCode");
@@ -295,6 +296,9 @@
   const buyMorePrintStepQr = document.getElementById("buyMorePrintStepQr");
   const buyMoreQrStatusPill = document.getElementById("buyMoreQrStatusPill");
   const buyMoreQrImg = document.getElementById("buyMoreQrImg");
+  const buyMoreQrBank = document.getElementById("buyMoreQrBank");
+  const buyMoreQrAccountNo = document.getElementById("buyMoreQrAccountNo");
+  const buyMoreQrAccountName = document.getElementById("buyMoreQrAccountName");
   const buyMoreQrAmount = document.getElementById("buyMoreQrAmount");
   const buyMoreQrOrderCode = document.getElementById("buyMoreQrOrderCode");
   const btnCopyBuyMoreCode = document.getElementById("btnCopyBuyMoreCode");
@@ -1370,7 +1374,8 @@
     if (screen5QrImg) screen5QrImg.src = safeUrl(pay.qr_image_url) || pay.qr_image_url;
     if (screen5ItemLabel) screen5ItemLabel.textContent = itemLabel || pkg.name;
     if (screen5Amount) screen5Amount.textContent = `${Number(ord.amount).toLocaleString("vi-VN")}đ`;
-    if (screen5BankInfo) screen5BankInfo.textContent = `${pay.bank_id || ""} • ${pay.account_no || ""}`.trim();
+    if (screen5BankName) screen5BankName.textContent = pay.bank_id || "BIDV";
+    if (screen5AccountNo) screen5AccountNo.textContent = pay.account_no || "-";
     if (screen5AccountName) screen5AccountName.textContent = pay.account_name || "-";
     if (screen5OrderCode) screen5OrderCode.textContent = ord.order_code;
     if (screen5StatusPill) {
@@ -1400,14 +1405,21 @@
     try {
       let paidNow = false;
       if (state.pendingOrder.booth_token) {
-        const sRes = await fetch(`/api/sessions/${encodeURIComponent(state.pendingOrder.booth_token)}`, { cache: "no-store" });
-        if (sRes.ok) {
-          const sData = await sRes.json();
-          if (sData.session) {
-            state.boothSession = sData.session;
-            if (["paid", "capturing", "capture_ended", "completed"].includes(sData.session.status)) {
-              paidNow = true;
-            }
+        const pRes = await fetch(
+          `/api/sessions/${encodeURIComponent(state.pendingOrder.booth_token)}/payment-status`,
+          { cache: "no-store" }
+        );
+        if (pRes.ok) {
+          const pData = await pRes.json();
+          if (state.boothSession && pData.status) {
+            state.boothSession.status = pData.status;
+          }
+          if (pData.paid) {
+            paidNow = true;
+          } else if (pData.order_status === "expired") {
+            if (screen5StatusPill) screen5StatusPill.textContent = "⚠️ Mã QR đã hết hạn — bấm Quay lại để tạo mã mới.";
+            stopScreen5Polling();
+            return;
           }
         }
       }
@@ -3347,7 +3359,7 @@
       btnConfirmBuyMorePrint.textContent =
         !state.pricingEnabled || eff <= 0
           ? `🖨️ Gửi lệnh in ngay (${sel.copies} bản • FREE)`
-          : `💳 Thanh toán ${eff.toLocaleString("vi-VN")}đ (${sel.copies} bản)`;
+          : `💳 Tạo mã QR thanh toán (${eff.toLocaleString("vi-VN")}đ)`;
     }
   }
 
@@ -3360,14 +3372,14 @@
       if (d.unlocked && d.print_job) {
         stopBuyMorePolling();
         if (buyMoreQrStatusPill) {
-          buyMoreQrStatusPill.textContent = `✅ Đã nhận thanh toán! Mã đơn in #${d.print_job.print_code}`;
+          buyMoreQrStatusPill.textContent = `✅ Đã thanh toán • Đang chờ in #${d.print_job.print_code}`;
           buyMoreQrStatusPill.classList.add("ready");
         }
         setTimeout(() => {
           closeBuyMorePrintModal();
           updateS8PrintBox(d.print_job);
-          showToast(`🎉 Đã thanh toán in ảnh! Mã đơn in của bạn là #${d.print_job.print_code}`);
-        }, 650);
+          showToast(`🎉 Đã thanh toán • Đang chờ in #${d.print_job.print_code}!`);
+        }, 1000);
       }
     } catch (_) {}
   }
@@ -3430,6 +3442,9 @@
         if (data.requires_payment && data.order && data.payment && data.print_job) {
           state.buyMoreJobId = data.print_job.id;
           if (buyMoreQrImg) buyMoreQrImg.src = safeUrl(data.payment.qr_image_url) || data.payment.qr_image_url;
+          if (buyMoreQrBank) buyMoreQrBank.textContent = data.payment.bank_id || "BIDV";
+          if (buyMoreQrAccountNo) buyMoreQrAccountNo.textContent = data.payment.account_no || "-";
+          if (buyMoreQrAccountName) buyMoreQrAccountName.textContent = data.payment.account_name || "-";
           if (buyMoreQrAmount) buyMoreQrAmount.textContent = `${Number(data.order.amount || 0).toLocaleString("vi-VN")}đ`;
           if (buyMoreQrOrderCode) buyMoreQrOrderCode.textContent = data.order.order_code || "";
           if (buyMoreQrStatusPill) {
