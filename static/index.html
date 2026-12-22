@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222g" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222k" />
 </head>
 <body class="kiosk-body">
 
@@ -317,12 +317,20 @@
                 <button class="btn btn-primary" id="btnStartCamera" type="button">📷 Bật Camera ngay</button>
               </div>
             </div>
+
+            <!-- Prominent Pinned Shutter Bar directly under Camera Preview (always visible on 16:9 laptop, zero scroll) -->
+            <div class="shutter-action-group kiosk-cam-shutter-bar">
+              <button class="shutter-btn" id="btnCapture" type="button" disabled>📸 CHỤP 1 TẤM</button>
+              <button class="btn btn-accent btn-sm" id="btnAutoShoot" type="button" disabled>
+                🎬 Chụp tự động đủ gói
+              </button>
+            </div>
             <canvas id="captureCanvas" class="hidden"></canvas>
           </div>
 
-          <!-- Right: Compact Controls + Filmstrip Tray + Lock & Go to Frame CTA -->
+          <!-- Right: Compact Controls (No Nested Scrollbar) + Filmstrip Tray + Lock & Go to Frame CTA -->
           <div class="kiosk-cam-right">
-            <div class="mode-tabs" style="margin-bottom:10px;">
+            <div class="mode-tabs kiosk-cam-mode-tabs">
               <button class="mode-tab active" data-mode="camera" type="button">📷 Chụp trực tiếp</button>
               <button class="mode-tab" data-mode="upload" type="button">📤 Tải ảnh lên</button>
             </div>
@@ -357,18 +365,11 @@
                   <button class="chip-btn" data-cam-filter="cool_tone" type="button">❄️ Cool Tone</button>
                 </div>
               </div>
-
-              <div class="shutter-action-group">
-                <button class="shutter-btn" id="btnCapture" type="button" disabled>📸 CHỤP 1 TẤM</button>
-                <button class="btn btn-accent btn-sm" id="btnAutoShoot" type="button" disabled style="width:100%; min-height:42px;">
-                  🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)
-                </button>
-              </div>
             </div>
 
-            <div id="paneUpload" class="hidden" style="margin-bottom:10px;">
-              <div class="upload-zone" id="uploadDropzone" style="padding:20px 14px;">
-                <div class="uz-icon" style="font-size:28px;">📤</div>
+            <div id="paneUpload" class="hidden" style="margin-bottom:4px;">
+              <div class="upload-zone" id="uploadDropzone" style="padding:18px 14px;">
+                <div class="uz-icon" style="font-size:26px;">📤</div>
                 <strong style="font-size:13.5px;">Chọn nhiều ảnh từ máy tính / điện thoại</strong>
                 <span style="font-size:12px;">Hỗ trợ JPG, PNG, WEBP</span>
                 <input type="file" id="uploadPhotosInput" accept="image/*" multiple style="display:none" />
@@ -376,23 +377,26 @@
               <div class="sessions-mini-bar" id="sessionsMiniBar" style="margin-top:8px;"></div>
             </div>
 
-            <!-- Compact Captured Photo Tray -->
+            <!-- Compact Captured & Uploaded Photo Tray -->
             <div class="kiosk-tray-box">
               <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px;">
-                <strong style="font-size:13px;" id="pickPhotosHeading">Khay ảnh đã chụp</strong>
-                <span class="pill" id="trayStatusPill" style="font-size:11.5px; padding:3px 9px;">0 ảnh</span>
+                <strong style="font-size:12.5px;" id="pickPhotosHeading">Khay ảnh đã chụp</strong>
+                <span class="pill" id="trayStatusPill" style="font-size:11.5px; padding:2px 9px;">0 ảnh</span>
               </div>
               <div class="photo-grid kiosk-filmstrip-grid" id="photoGrid"></div>
             </div>
 
-            <!-- Lock Camera & Proceed to Screen 7 -->
+            <!-- Lock Camera & Proceed to Frame Selection -->
             <div class="kiosk-cam-bottom-cta">
-              <div id="readyToFrameBanner" class="hidden" style="font-size:12px; font-weight:700; color:var(--success); text-align:center; margin-bottom:6px;">
+              <div id="readyToFrameBanner" class="hidden" style="font-size:12px; font-weight:700; color:var(--success); text-align:center; margin-bottom:5px;">
                 <span id="readyBannerTitle">🎉 Đã đủ ảnh đẹp rồi!</span>
               </div>
-              <button class="btn btn-primary btn-xl" id="btnGoToFrame" type="button" style="width:100%;">
+              <button class="btn btn-primary btn-xl" id="btnGoToFrame" type="button" disabled title="Hãy chụp hoặc tải lên ít nhất 1 ảnh" style="width:100%;">
                 ✨ Chọn khung (Khóa Camera) →
               </button>
+              <div class="go-to-frame-hint" id="goToFrameHint">
+                Hãy chụp hoặc tải lên ít nhất 1 ảnh để mở khóa bước chọn khung
+              </div>
             </div>
           </div>
         </div>
@@ -691,6 +695,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222j"></script>
+  <script src="/static/js/client.js?v=20261222k"></script>
 </body>
 </html>

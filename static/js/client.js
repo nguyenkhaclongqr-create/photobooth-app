@@ -239,6 +239,7 @@
   const readyToFrameBanner = document.getElementById("readyToFrameBanner");
   const readyBannerTitle = document.getElementById("readyBannerTitle");
   const btnGoToFrame = document.getElementById("btnGoToFrame");
+  const goToFrameHint = document.getElementById("goToFrameHint");
 
   // DOM: Studio (Frames, Filters, Caption, Stickers, Preview)
   const stepStudio = document.getElementById("stepStudio");
@@ -656,6 +657,34 @@
     }, 1000);
   }
 
+  function getVisibleStepSequence(activeScreen = state.currentScreen) {
+    // Screen 5 (VietQR payment) is skipped when Paid Mode is OFF (unless explicitly on Screen 5)
+    const showPaymentStep = Boolean(state.pricingEnabled || activeScreen === 5);
+    return showPaymentStep ? [1, 2, 3, 4, 5, 6, 7, 8] : [1, 2, 3, 4, 6, 7, 8];
+  }
+
+  function updateStepIndicatorUI(activeScreen = state.currentScreen) {
+    const seq = getVisibleStepSequence(activeScreen);
+    const curIdx = Math.max(0, seq.indexOf(activeScreen));
+    const displayStep = curIdx + 1;
+    const displayTotal = seq.length;
+
+    if (kioskDots) {
+      kioskDots.querySelectorAll(".kdot").forEach((dot) => {
+        const s = Number(dot.getAttribute("data-kstep") || 1);
+        const idx = seq.indexOf(s);
+        const isVisible = idx !== -1;
+        dot.classList.toggle("hidden", !isVisible);
+        dot.classList.toggle("done", isVisible && idx < curIdx);
+        dot.classList.toggle("active", isVisible && idx === curIdx);
+      });
+    }
+
+    if (kioskStepLabel) {
+      kioskStepLabel.textContent = `Bước ${displayStep} / ${displayTotal} • ${SCREEN_TITLES[activeScreen] || ""}`;
+    }
+  }
+
   function goToScreen(n) {
     const target = Math.max(1, Math.min(8, Number(n) || 1));
     const prev = state.currentScreen;
@@ -690,17 +719,7 @@
       el.classList.toggle("active", isTarget);
     }
 
-    if (kioskDots) {
-      kioskDots.querySelectorAll(".kdot").forEach((dot) => {
-        const s = Number(dot.getAttribute("data-kstep") || 1);
-        dot.classList.toggle("done", s < target);
-        dot.classList.toggle("active", s === target);
-      });
-    }
-
-    if (kioskStepLabel) {
-      kioskStepLabel.textContent = `Bước ${target} / 8 • ${SCREEN_TITLES[target] || ""}`;
-    }
+    updateStepIndicatorUI(target);
 
     if (btnWizardBack) {
       const canGoBack = target >= 2 && target <= 5 && !state.captureEnded;
@@ -1128,6 +1147,7 @@
       renderPackages();
       renderPrintPackages();
       updatePackageCheckoutBar();
+      updateStepIndicatorUI(state.currentScreen);
       renderFrames();
       updateExportButton();
       renderPreview();
@@ -2252,7 +2272,7 @@
   function stopCamera() {
     state.autoShooting = false;
     if (btnAutoShoot) {
-      btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)";
+      btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói";
       btnAutoShoot.disabled = true;
     }
     if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
@@ -2457,7 +2477,7 @@
       if (!state.mediaStream || state.captureEnded) return;
       if (state.autoShooting) {
         state.autoShooting = false;
-        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)";
+        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói";
         showToast("⏸ Đã dừng chụp tự động.");
         return;
       }
@@ -2476,7 +2496,7 @@
         }
       } finally {
         state.autoShooting = false;
-        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói (xem lại 1.5s/tấm)";
+        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói";
       }
     });
   }
@@ -2520,7 +2540,12 @@
       }
       await fetchSessions(false);
       const needed = getRequiredSlotCount();
-      state.selectedPhotos = (data.files || []).slice(0, needed);
+      // Preserve existing camera shots & append uploaded files cleanly up to slot limit
+      (data.files || []).forEach((fn) => {
+        if (fn && !state.selectedPhotos.includes(fn) && state.selectedPhotos.length < needed) {
+          state.selectedPhotos.push(fn);
+        }
+      });
       state.swapSlotIndex = null;
       renderSessionsBar();
       renderPhotos();
@@ -2670,22 +2695,42 @@
     });
   }
 
+  let finishingCapture = false;
+
+  function updateGoToFrameButtonState(totalInTray) {
+    if (!btnGoToFrame) return;
+    const hasPhotos = Number(totalInTray || 0) >= 1;
+    btnGoToFrame.disabled = !hasPhotos || finishingCapture;
+    btnGoToFrame.title = hasPhotos
+      ? "Khóa Camera và chuyển sang bước chọn khung ảnh"
+      : "Hãy chụp hoặc tải lên ít nhất 1 ảnh";
+    if (goToFrameHint) {
+      goToFrameHint.classList.toggle("hidden", hasPhotos);
+    }
+  }
+
   function renderPhotos() {
     const needed = getRequiredSlotCount();
     const session = getSelectedSession();
-    const totalInTray = session ? session.photos.length : 0;
+    const totalInTray = session && Array.isArray(session.photos) ? session.photos.length : 0;
     const count = state.selectedPhotos.length;
 
-    trayStatusPill.textContent = `Khay ảnh: ${totalInTray} ảnh`;
-    pickPhotosHeading.textContent = `Khay ảnh phiên chụp (chọn ${needed} ảnh để ghép khung)`;
-    selectedCountPill.textContent = `Đã chọn ${count} / ${needed}`;
-    selectedCountPill.classList.toggle("ready", count === needed);
+    if (trayStatusPill) trayStatusPill.textContent = `Khay ảnh: ${totalInTray} ảnh`;
+    if (pickPhotosHeading) pickPhotosHeading.textContent = `Khay ảnh phiên chụp (chọn ${needed} ảnh để ghép khung)`;
+    if (selectedCountPill) {
+      selectedCountPill.textContent = `Đã chọn ${count} / ${needed}`;
+      selectedCountPill.classList.toggle("ready", count === needed);
+    }
 
-    if (totalInTray >= needed) {
-      readyBannerTitle.textContent = `🎉 Đã có ${totalInTray} ảnh (đủ ${needed} tấm cho khung)!`;
-      readyToFrameBanner.classList.remove("hidden");
-    } else {
-      readyToFrameBanner.classList.add("hidden");
+    updateGoToFrameButtonState(totalInTray);
+
+    if (readyToFrameBanner && readyBannerTitle) {
+      if (totalInTray >= needed) {
+        readyBannerTitle.textContent = `🎉 Đã có ${totalInTray} ảnh (đủ ${needed} tấm cho khung)!`;
+        readyToFrameBanner.classList.remove("hidden");
+      } else {
+        readyToFrameBanner.classList.add("hidden");
+      }
     }
 
     photoGrid.replaceChildren();
@@ -2811,7 +2856,6 @@
     renderPreview();
   });
 
-  let finishingCapture = false;
   if (btnGoToFrame) {
     btnGoToFrame.addEventListener("click", async (e) => {
       e.preventDefault();
@@ -2861,6 +2905,8 @@
       } finally {
         finishingCapture = false;
         setButtonBusy(btnGoToFrame, false);
+        const curS = getSelectedSession();
+        updateGoToFrameButtonState(curS && Array.isArray(curS.photos) ? curS.photos.length : 0);
       }
     });
   }
