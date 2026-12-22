@@ -81,6 +81,7 @@ from services.database import (
     get_active_tether_frame_id,
     get_active_tether_session_id,
     get_booth_session,
+    get_booth_session_by_export_id,
     get_booth_session_by_folder,
     get_booth_session_by_order_code,
     get_camera_tether_mode,
@@ -116,6 +117,7 @@ from services.database import (
     list_pending_frame_orders,
     list_print_jobs,
     list_tether_sessions,
+    list_user_completed_booth_sessions,
     list_user_unlocked_frame_ids,
     list_user_unlocked_package_ids,
     mark_booth_session_capturing,
@@ -137,6 +139,7 @@ from services.database import (
     set_tether_session_composed,
     set_tether_session_drive,
     set_tether_session_video,
+    soft_hide_album_item,
     update_booth_session_media,
     update_booth_session_package,
     update_db_export_media,
@@ -3212,61 +3215,213 @@ async def api_export(
 
 # ---------- Personal Album ("Album của tôi", Requires Google Login -> 401) ----------
 
+def _is_valid_composite_local_file(fname: str) -> Optional[Path]:
+    """Return local export Path ONLY if it exists inside EXPORTS_DIR and is strictly > 0 bytes."""
+    clean = (fname or "").strip()
+    if not clean:
+        return None
+    base = Path(clean).name
+    if base != clean or base.startswith("."):
+        return None
+    # Prefer lossless PNG master if present and non-empty
+    png_cand = (EXPORTS_DIR / Path(base).with_suffix(".png").name).resolve()
+    if png_cand.parent == EXPORTS_DIR.resolve() and png_cand.is_file():
+        try:
+            if png_cand.stat().st_size > 0:
+                return png_cand
+        except OSError:
+            pass
+    fp = (EXPORTS_DIR / base).resolve()
+    if fp.parent == EXPORTS_DIR.resolve() and fp.is_file():
+        try:
+            if fp.stat().st_size > 0:
+                return fp
+        except OSError:
+            pass
+    return None
+
+
+def _is_blocked_demo_or_frame_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not u:
+        return False
+    return (
+        "/frames/" in u
+        or "gemini_generated" in u
+        or "gemini generated" in u
+        or "sample_demo" in u
+    )
+
+
 @app.get("/api/album")
 def api_user_album(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    uid = user["id"]
+    """
+    Personal Album ("Album của tôi"):
+    - Returns ONLY this authenticated user's completed sessions/exports that have a real composite final image.
+    - NEVER returns frame PNGs (`/frames/...`), mock/demo images, or other users' photos.
+    - Checks real storage availability in order: (1) local file > 0 bytes -> (2) Google Drive `drive_file_id` -> (3) Cloudinary HTTPS.
+      If none exist, marks `storage_expired = True` so UI shows "File đã hết hạn lưu trữ" & disables Download (never serves 0-byte/blank files!).
+    """
+    uid = str(user["id"])
     uemail = user.get("email") or user.get("identifier", "")
-    ugid = user.get("google_id", "")
+    ugid = str(user.get("google_id") or "")
 
-    seen = set()
-    merged: List[Dict[str, Any]] = []
-    for rec in list_db_user_exports(uid, uemail, ugid):
-        has_remote = bool((rec.get("image_url") or "").startswith(("http://", "https://")))
-        has_local = bool(rec.get("filename") and (EXPORTS_DIR / rec["filename"]).exists())
-        if (has_remote or has_local) and rec["id"] not in seen:
-            seen.add(rec["id"])
-            merged.append(rec)
-    for rec in list_user_exports(uid, uemail, ugid):
-        if rec["id"] not in seen:
-            seen.add(rec["id"])
-            merged.append(rec)
-    merged.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-    merged = merged[:30]
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
-    # Single query for all frame dimensions instead of N+1 DB queries per album item
-    frame_dims_map = {
-        f["id"]: (int(f.get("width") or 1200), int(f.get("height") or 1800))
-        for f in list_db_frames()
-    }
+    all_frames = list_db_frames()
+    frame_map = {f["id"]: f for f in all_frames}
+
+    items: List[Dict[str, Any]] = []
+    seen_export_ids: set[str] = set()
+    seen_tokens: set[str] = set()
+
+    # 1. Primary source: User's completed BoothSessions (newest first, not hidden_in_album)
+    for bs in list_user_completed_booth_sessions(uid, ugid, limit=30):
+        tok = bs["session_token"]
+        if tok in seen_tokens:
+            continue
+        seen_tokens.add(tok)
+        eid = (bs.get("export_id") or "").strip()
+        if eid:
+            seen_export_ids.add(eid)
+
+        rec = get_db_export(eid) if eid else None
+        raw_img_url = (bs.get("result_image_url") or (rec.get("image_url") if rec else "") or "").strip()
+        if _is_blocked_demo_or_frame_url(raw_img_url):
+            continue
+
+        fname = (bs.get("result_filename") or (rec.get("filename") if rec else "") or "").strip()
+        local_fp = _is_valid_composite_local_file(fname)
+        drive_fid = (bs.get("drive_composite_file_id") or bs.get("drive_file_id") or "").strip()
+        has_cloud = bool(
+            raw_img_url.startswith(("http://", "https://"))
+            and "drive.google.com" not in raw_img_url.lower()
+        )
+        storage_available = bool(local_fp or drive_fid or has_cloud)
+        storage_source = "local" if local_fp else ("drive" if drive_fid else ("cloudinary" if has_cloud else "expired"))
+
+        sess_code = bs.get("session_code") or format_session_code(tok)
+        fr = frame_map.get(bs.get("frame_id") or "")
+        frame_name = (fr.get("name") if fr else "") or (rec.get("frame_name") if rec else "") or f"Phiên {sess_code}"
+        out_w = int(bs.get("result_width") or (fr.get("width") if fr else 1200) or 1200)
+        out_h = int(bs.get("result_height") or (fr.get("height") if fr else 1800) or 1800)
+
+        mp4_fname = (bs.get("process_video_filename") or (rec.get("mp4_filename") if rec else "") or "").strip()
+        drive_vid_id = (bs.get("drive_video_file_id") or "").strip()
+        has_mp4 = bool(
+            (mp4_fname and mp4_fname.lower().endswith(".mp4") and (EXPORTS_DIR / Path(mp4_fname).name).exists())
+            or drive_vid_id
+            or ((rec.get("mp4_url") if rec else "") or "").startswith(("http://", "https://"))
+        )
+        gif_fname = (rec.get("gif_filename") if rec else "") or ""
+        has_gif = bool(
+            (gif_fname and (EXPORTS_DIR / Path(gif_fname).name).exists())
+            or ((rec.get("gif_url") if rec else "") or "").startswith(("http://", "https://"))
+        )
+
+        qr_url = f"{base_url}/d/{tok}"
+        items.append({
+            "export_id": tok,
+            "session_token": tok,
+            "session_code": sess_code,
+            "frame_name": frame_name,
+            "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else "") or "",
+            "created_at": bs.get("completed_at") or bs.get("created_at") or "",
+            "image_url": f"/api/exports/{tok}/image" if storage_available else "",
+            "download_url": f"/api/exports/{tok}/download" if storage_available else "",
+            "download_filename": f"{sess_code}_final.png",
+            "mp4_download_url": f"/api/exports/{tok}/mp4" if has_mp4 else None,
+            "gif_url": f"/api/exports/{tok}/gif" if has_gif else None,
+            "gif_download_url": f"/api/exports/{tok}/gif" if has_gif else None,
+            "qr_url": qr_url,
+            "qr_data_uri": generate_qr_data_uri(qr_url) if storage_available else "",
+            "width": out_w,
+            "height": out_h,
+            "storage_available": storage_available,
+            "storage_expired": not storage_available,
+            "storage_source": storage_source,
+            "storage_status_label": "" if storage_available else "File đã hết hạn lưu trữ",
+        })
+
+    # 2. Secondary source: Legacy direct `/api/export` records owned by this user (not hidden, not already linked to a BoothSession)
+    for rec in list_db_user_exports(uid, uemail, ugid):
+        eid = rec["id"]
+        if eid in seen_export_ids:
+            continue
+        raw_img_url = (rec.get("image_url") or "").strip()
+        if _is_blocked_demo_or_frame_url(raw_img_url):
+            continue
+        linked_bs = get_booth_session_by_export_id(eid)
+        if linked_bs:
+            if linked_bs.get("hidden_in_album") or linked_bs["session_token"] in seen_tokens:
+                continue
+        local_fp = _is_valid_composite_local_file(rec.get("filename") or "")
+        drive_fid = (linked_bs.get("drive_composite_file_id") if linked_bs else "") or ""
+        has_cloud = bool(
+            raw_img_url.startswith(("http://", "https://"))
+            and "drive.google.com" not in raw_img_url.lower()
+        )
+        storage_available = bool(local_fp or drive_fid or has_cloud)
+        storage_source = "local" if local_fp else ("drive" if drive_fid else ("cloudinary" if has_cloud else "expired"))
+        fr = frame_map.get(rec.get("frame_id") or "")
+        out_w = int((fr.get("width") if fr else 1200) or 1200)
+        out_h = int((fr.get("height") if fr else 1800) or 1800)
+        qr_url = f"{base_url}/d/{eid}"
+        items.append({
+            "export_id": eid,
+            "session_token": linked_bs["session_token"] if linked_bs else "",
+            "session_code": format_session_code(linked_bs["session_token"]) if linked_bs else f"PB_{eid[:6].upper()}",
+            "frame_name": rec.get("frame_name") or (fr.get("name") if fr else "Photobooth"),
+            "footer_text": rec.get("footer_text") or "",
+            "created_at": rec.get("created_at") or "",
+            "image_url": f"/api/exports/{eid}/image" if storage_available else "",
+            "download_url": f"/api/exports/{eid}/download" if storage_available else "",
+            "download_filename": f"PB_{eid[:6].upper()}_final.png",
+            "mp4_download_url": f"/api/exports/{eid}/mp4" if _resolve_export_mp4_url(rec) else None,
+            "gif_url": _resolve_export_gif_url(rec),
+            "gif_download_url": f"/api/exports/{eid}/gif" if _resolve_export_gif_url(rec) else None,
+            "qr_url": qr_url,
+            "qr_data_uri": generate_qr_data_uri(qr_url) if storage_available else "",
+            "width": out_w,
+            "height": out_h,
+            "storage_available": storage_available,
+            "storage_expired": not storage_available,
+            "storage_source": storage_source,
+            "storage_status_label": "" if storage_available else "File đã hết hạn lưu trữ",
+        })
+
+    items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    items = items[:30]
     return {
         "ok": True,
-        "count": len(merged),
-        "items": [
-            _format_export_response(rec, request, base_url_override=base_url, frame_dims_map=frame_dims_map)
-            for rec in merged
-        ],
+        "count": len(items),
+        "items": items,
     }
 
 
 @app.delete("/api/album/{export_id}")
-async def api_delete_album_item(
+def api_delete_album_item(
     export_id: str,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
-    uid = user["id"]
-    uemail = user.get("email") or user.get("identifier", "")
-    ugid = user.get("google_id", "")
-    deleted_db = delete_db_export(export_id, uid, uemail, ugid)
-    deleted_json = delete_user_export(export_id, uid, uemail, ugid)
-    if not deleted_db and not deleted_json:
+    """
+    Soft-delete from user's personal Album ONLY (`hidden_in_album = True`).
+    NEVER deletes local/Drive `{session_code}_final.png` or Cloudinary asset so any pending `PR_...` print job stays 100% intact!
+    """
+    uid = str(user["id"])
+    ugid = str(user.get("google_id") or "")
+    res = soft_hide_album_item(export_id, uid, ugid)
+    if not res.get("found"):
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh trong Album của bạn")
-    if deleted_db and deleted_db.get("cloudinary_public_id"):
-        delete_frame_asset(cloudinary_public_id=deleted_db["cloudinary_public_id"])
-    return {"ok": True}
+    return {
+        "ok": True,
+        "soft_deleted": True,
+        "has_pending_print": bool(res.get("has_pending_print")),
+        "protected_pending_print": bool(res.get("has_pending_print")),
+    }
 
 
 # ---------- Mall Photobooth Session State Machine (`/api/sessions/...`) ----------
@@ -4570,15 +4725,19 @@ async def api_admin_cancel_print_job(
 
 # ---------- Public QR Download Landing Data (/d/{export_id_or_session_token}) ----------
 
-def _resolve_session_or_export(identifier: str) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+def _resolve_session_or_export(
+    identifier: str,
+    *,
+    enforce_qr_expiry: bool = True,
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
-    Resolve `/d/{identifier}`:
-    - First checks `BoothSession` by `session_token` (enforces 24h expiration -> 410 Gone).
+    Resolve `/d/{identifier}` or `/api/exports/{identifier}/...`:
+    - Checks `BoothSession` by `session_token` or `export_id` (enforces 24h expiration on public QR page).
     - Falls back to legacy `ExportRecord` by `export_id`.
     """
-    bs = get_booth_session(identifier)
+    bs = get_booth_session(identifier) or get_booth_session_by_export_id(identifier)
     if bs:
-        if bs.get("is_expired"):
+        if enforce_qr_expiry and bs.get("is_expired"):
             raise HTTPException(status_code=410, detail="Mã QR / Link đã hết hạn (sau 24 giờ).")
         linked = _resolve_export_record(bs["export_id"]) if bs.get("export_id") else None
         return bs, linked
@@ -4719,57 +4878,88 @@ async def api_download_export_print_sheet(export_id: str):
     raise HTTPException(status_code=404, detail="Bản in ghép đôi 1200×1800 chỉ áp dụng cho khung dải strip 600×1800")
 
 
-@app.get("/api/exports/{export_id}/image")
-async def api_view_export_image(export_id: str):
-    """Inline restart-proof preview endpoint: Local -> Cloudinary -> Google Drive `drive_composite_file_id`."""
-    bs, rec = _resolve_session_or_export(export_id)
-    fname = (rec.get("filename") if rec else "") or (bs.get("result_filename") if bs else "")
-    if fname:
-        fp = EXPORTS_DIR / fname
-        if fp.exists():
-            mt = "image/png" if fp.suffix.lower() == ".png" else "image/jpeg"
-            return FileResponse(fp, media_type=mt)
-    remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
-    if remote.startswith(("http://", "https://")):
-        return RedirectResponse(url=remote, status_code=302)
-    drive_fid = (bs.get("drive_composite_file_id") if bs else "") or ""
+async def _load_verified_export_image_bytes(
+    bs: Optional[Dict[str, Any]],
+    rec: Optional[Dict[str, Any]],
+) -> Optional[tuple[bytes, str]]:
+    """
+    Load verified non-empty composite image bytes in strict priority order:
+    (1) Local file in EXPORTS_DIR with size > 0 bytes
+    (2) Google Drive `drive_file_id` via Service Account (verified > 0 bytes)
+    (3) Cloudinary HTTPS URL (verified HTTP 200, image/* content-type, > 0 bytes)
+    NEVER returns empty/0-byte data!
+    """
+    fname = (bs.get("result_filename") if bs else "") or (rec.get("filename") if rec else "")
+    local_fp = _is_valid_composite_local_file(fname)
+    if local_fp:
+        raw = local_fp.read_bytes()
+        if raw:
+            mt = "image/png" if local_fp.suffix.lower() == ".png" else "image/jpeg"
+            return raw, mt
+
+    drive_fid = (
+        (bs.get("drive_composite_file_id") if bs else "")
+        or (bs.get("drive_file_id") if bs else "")
+        or ""
+    ).strip()
     if drive_fid:
         dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
-        if dl and dl[0]:
-            return StreamingResponse(BytesIO(dl[0]), media_type=dl[1] or "image/png")
-    raise HTTPException(status_code=404, detail="Không tìm thấy ảnh thành phẩm")
+        if dl and dl[0] and len(dl[0]) > 0:
+            mt = (dl[1] or "image/png").lower()
+            if not mt.startswith("image/"):
+                mt = "image/png"
+            return dl[0], mt
+
+    remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
+    if remote.startswith(("http://", "https://")) and "drive.google.com" not in remote.lower() and not _is_blocked_demo_or_frame_url(remote):
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                resp = await client.get(remote)
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if resp.status_code == 200 and len(resp.content) > 0 and ctype.startswith("image/"):
+                    return resp.content, ctype
+        except Exception:
+            pass
+    return None
+
+
+@app.get("/api/exports/{export_id}/image")
+async def api_view_export_image(export_id: str):
+    """Inline restart-proof preview proxy: Local (>0B) -> Google Drive Service Account -> Cloudinary (never 0-byte!)."""
+    bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
+    loaded = await _load_verified_export_image_bytes(bs, rec)
+    if not loaded:
+        raise HTTPException(status_code=404, detail="File đã hết hạn lưu trữ")
+    raw, mt = loaded
+    return StreamingResponse(
+        BytesIO(raw),
+        media_type=mt,
+        headers={
+            "Content-Length": str(len(raw)),
+            "Cache-Control": "private, max-age=300",
+        },
+    )
 
 
 @app.get("/api/exports/{export_id}/download")
 async def api_download_export(export_id: str):
-    bs, rec = _resolve_session_or_export(export_id)
-    fname = (rec.get("filename") if rec else "") or (bs.get("result_filename") if bs else "")
-    if fname:
-        file_path = EXPORTS_DIR / fname
-        if file_path.exists():
-            ext = file_path.suffix.lower() or ".jpg"
-            mt = "image/png" if ext == ".png" else "image/jpeg"
-            return FileResponse(
-                file_path,
-                media_type=mt,
-                filename=f"Photobooth_{export_id}{ext}",
-                headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}{ext}"'},
-            )
-    remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
-    if remote.startswith(("http://", "https://")):
-        return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
-    drive_fid = (bs.get("drive_composite_file_id") if bs else "") or ""
-    if drive_fid:
-        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
-        if dl and dl[0]:
-            mt = dl[1] or "image/png"
-            ext = ".png" if "png" in mt else ".jpg"
-            return StreamingResponse(
-                BytesIO(dl[0]),
-                media_type=mt,
-                headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}{ext}"'},
-            )
-    raise HTTPException(status_code=404, detail="Không tìm thấy file ảnh thành phẩm")
+    """Verified non-empty download proxy returning `{session_code}_final.png` with strict Content-Type & >0 bytes."""
+    bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
+    loaded = await _load_verified_export_image_bytes(bs, rec)
+    if not loaded:
+        raise HTTPException(status_code=404, detail="File đã hết hạn lưu trữ")
+    raw, mt = loaded
+    sess_code = format_session_code(bs["session_token"]) if bs else f"PB_{export_id[:6].upper()}"
+    ext = ".png" if "png" in mt else ".jpg"
+    fname = f"{sess_code}_final{ext}"
+    return StreamingResponse(
+        BytesIO(raw),
+        media_type=mt,
+        headers={
+            "Content-Length": str(len(raw)),
+            "Content-Disposition": f'attachment; filename="{fname}"',
+        },
+    )
 
 
 @app.get("/api/exports/{export_id}/gif")

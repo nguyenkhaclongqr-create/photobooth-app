@@ -421,12 +421,74 @@
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => {
-        imageCache.set(url, img);
-        resolve(img);
+        if (img.complete && img.naturalWidth > 0) {
+          imageCache.set(url, img);
+          resolve(img);
+        } else {
+          reject(new Error("Ảnh không hợp lệ (0px)"));
+        }
       };
       img.onerror = reject;
       img.src = url;
     });
+  }
+
+  async function downloadVerifiedFile(url, fallbackFilename = "photobooth_final.png", triggerBtn = null) {
+    const cleanUrl = safeUrl(url);
+    if (!cleanUrl || cleanUrl === "#") {
+      showToast("⚠️ File đã hết hạn lưu trữ hoặc không còn tồn tại.");
+      return false;
+    }
+    const prevDisabled = triggerBtn ? triggerBtn.disabled : false;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const res = await fetchWithTimeout(cleanUrl, { cache: "no-store" }, 25000);
+      if (handleAuthFailure(res.status)) return false;
+      if (res.status === 404 || res.status === 410) {
+        showToast("⚠️ File đã hết hạn lưu trữ hoặc không còn tồn tại.");
+        return false;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Không thể tải file (HTTP ${res.status})`);
+      }
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (ctype.includes("text/html") || ctype.includes("application/json")) {
+        throw new Error("File tải về không hợp lệ (không phải ảnh/video).");
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size <= 0) {
+        throw new Error("File tải về bị trống (0 byte).");
+      }
+      let filename = fallbackFilename;
+      const cd = res.headers.get("content-disposition") || "";
+      const fnMatch = cd.match(/filename\*=UTF-8''([^;\n]+)|filename="?([^";\n]+)"?/i);
+      if (fnMatch) {
+        const parsed = decodeURIComponent((fnMatch[1] || fnMatch[2] || "").trim());
+        if (parsed) filename = parsed;
+      }
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(objUrl);
+      }, 1500);
+      return true;
+    } catch (err) {
+      const msg =
+        err && err.name === "AbortError"
+          ? "Tải file quá thời gian, vui lòng bấm thử lại!"
+          : (err && err.message) || "Không thể tải file!";
+      showToast("❌ " + msg);
+      return false;
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = prevDisabled;
+    }
   }
 
   function getSelectedSession() {
@@ -624,37 +686,13 @@
     }
   }
 
-  function startS8AutoResetTimer(resetSec = 60) {
+  function startS8AutoResetTimer() {
+    // Auto-reset on Screen 8 is PERMANENTLY disabled: user stays on QR screen until clicking "Quay về trang chủ".
     stopS8AutoResetTimer();
-    state.s8ResetLeftSec = resetSec;
-    s8ResetPaused = false;
-    const renderS8Tick = () => {
-      if (s8AutoResetNote) {
-        s8AutoResetNote.textContent = s8ResetPaused
-          ? "Đang tạm dừng đếm ngược để bạn thanh toán bản in..."
-          : `Tự động về màn hình chính sau ${state.s8ResetLeftSec} giây`;
-      }
-    };
-    renderS8Tick();
-    s8ResetTimer = setInterval(() => {
-      if (state.currentScreen !== 8) {
-        stopS8AutoResetTimer();
-        return;
-      }
-      if (s8ResetPaused) {
-        renderS8Tick();
-        return;
-      }
-      if (state.s8ResetLeftSec <= 1) {
-        state.s8ResetLeftSec = 0;
-        renderS8Tick();
-        stopS8AutoResetTimer();
-        resetKioskToWelcome();
-        return;
-      }
-      state.s8ResetLeftSec -= 1;
-      renderS8Tick();
-    }, 1000);
+    s8ResetPaused = true;
+    if (s8AutoResetNote) {
+      s8AutoResetNote.textContent = 'Màn hình giữ nguyên cho đến khi bạn bấm "Quay về trang chủ"';
+    }
   }
 
   function getVisibleStepSequence(activeScreen = state.currentScreen) {
@@ -747,7 +785,10 @@
       renderPreview();
       updateExportButton();
     } else if (target === 8) {
-      startS8AutoResetTimer(60);
+      stopS8AutoResetTimer();
+      if (s8AutoResetNote) {
+        s8AutoResetNote.textContent = 'Màn hình giữ nguyên cho đến khi bạn bấm "Quay về trang chủ"';
+      }
     }
   }
 
@@ -1078,16 +1119,36 @@
             stopCamera();
             syncBoothStepperUI();
             try {
-              const exRes = await fetchWithTimeout(`/api/exports/${encodeURIComponent(state.boothToken)}`, { cache: "no-store" }, 8000);
+              const exRes = await fetchWithTimeout(`/api/exports/${encodeURIComponent(state.boothToken)}`, { cache: "no-store" }, 25000);
               if (exRes.ok) {
                 const exData = await exRes.json();
                 showScreen8WithData(exData);
                 goToScreen(8);
-              } else if (state.currentScreen <= 1) {
-                goToScreen(1);
+              } else if (exRes.status === 404 || exRes.status === 410) {
+                saveActiveBoothToken("");
+                if (state.currentScreen <= 1) goToScreen(1);
+              } else {
+                // Keep user on Screen 8 with fallback data instead of kicking to Step 1 on transient 5xx
+                showScreen8WithData({
+                  session_token: state.boothToken,
+                  session_code: data.session.session_code || "",
+                  image_url: `/api/exports/${encodeURIComponent(state.boothToken)}/image`,
+                  download_url: `/api/exports/${encodeURIComponent(state.boothToken)}/download`,
+                  qr_url: `${window.location.origin}/d/${encodeURIComponent(state.boothToken)}`,
+                  print_job: data.print_job || null,
+                });
+                goToScreen(8);
               }
             } catch (_) {
-              if (state.currentScreen <= 1) goToScreen(1);
+              showScreen8WithData({
+                session_token: state.boothToken,
+                session_code: data.session.session_code || "",
+                image_url: `/api/exports/${encodeURIComponent(state.boothToken)}/image`,
+                download_url: `/api/exports/${encodeURIComponent(state.boothToken)}/download`,
+                qr_url: `${window.location.origin}/d/${encodeURIComponent(state.boothToken)}`,
+                print_job: data.print_job || null,
+              });
+              goToScreen(8);
             }
           } else if (st === "capture_ended") {
             state.captureEnded = true;
@@ -3726,19 +3787,35 @@
 
   function showScreen8WithData(data) {
     stopS8VideoPolling();
+    stopS8AutoResetTimer();
     state.s8CompletedData = data;
-    if (s8ResultImg) s8ResultImg.src = safeUrl(data.image_url) || data.image_url || "";
+    const scode = data.session_code || (data.session && data.session.session_code) || "photobooth";
+    const dlUrl = safeUrl(data.download_url) || "";
+    const dlName = data.download_filename || `${scode}_final.png`;
+
+    if (s8ResultImg) {
+      s8ResultImg.crossOrigin = "anonymous";
+      s8ResultImg.src = safeUrl(data.image_url) || data.image_url || "";
+    }
     if (s8QrImg) s8QrImg.src = data.qr_data_uri || "";
     if (s8QrUrl) s8QrUrl.textContent = data.qr_url || "";
-    if (btnS8DirectDownload) btnS8DirectDownload.href = safeUrl(data.download_url) || "#";
+    if (btnS8DirectDownload) {
+      btnS8DirectDownload.dataset.downloadUrl = dlUrl;
+      btnS8DirectDownload.dataset.filename = dlName;
+      btnS8DirectDownload.disabled = !dlUrl;
+    }
 
     const applyVideoReady = (d) => {
       const vidDl = safeUrl(d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
+      const vidExt = (d.process_video_download_url || d.mp4_download_url) ? "mp4" : "gif";
       if (btnS8VideoDownload) {
         if (vidDl) {
-          btnS8VideoDownload.href = vidDl;
+          btnS8VideoDownload.dataset.downloadUrl = vidDl;
+          btnS8VideoDownload.dataset.filename = `${scode}_video.${vidExt}`;
+          btnS8VideoDownload.disabled = false;
           btnS8VideoDownload.classList.remove("hidden");
         } else {
+          btnS8VideoDownload.dataset.downloadUrl = "";
           btnS8VideoDownload.classList.add("hidden");
         }
       }
@@ -3761,17 +3838,18 @@
     updateS8PrintBox(data.print_job || null);
 
     // Non-blocking background poll for FFmpeg video if it's still encoding in background
+    // NEVER re-renders away from Screen 8 or resets session on success or error.
     const tok = data.session_token || data.export_id || state.boothToken;
     if (!hasVideoNow && data.video_processing && tok) {
       let tries = 0;
       s8VideoPollTimer = setInterval(async () => {
         tries += 1;
-        if (state.currentScreen !== 8 || tries > 10) {
+        if (state.currentScreen !== 8 || tries > 12) {
           stopS8VideoPolling();
           return;
         }
         try {
-          const vr = await fetchWithTimeout(`/api/exports/${encodeURIComponent(tok)}`, { cache: "no-store" }, 8000);
+          const vr = await fetchWithTimeout(`/api/exports/${encodeURIComponent(tok)}`, { cache: "no-store" }, 12000);
           if (!vr.ok) return;
           const vd = await vr.json();
           if (applyVideoReady(vd)) {
@@ -3782,8 +3860,29 @@
     }
   }
 
+  if (btnS8DirectDownload) {
+    btnS8DirectDownload.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const url = btnS8DirectDownload.dataset.downloadUrl || (state.s8CompletedData && state.s8CompletedData.download_url) || "";
+      const fn = btnS8DirectDownload.dataset.filename || "photobooth_final.png";
+      downloadVerifiedFile(url, fn, btnS8DirectDownload);
+    });
+  }
+
+  if (btnS8VideoDownload) {
+    btnS8VideoDownload.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const url = btnS8VideoDownload.dataset.downloadUrl || "";
+      const fn = btnS8VideoDownload.dataset.filename || "photobooth_video.mp4";
+      downloadVerifiedFile(url, fn, btnS8VideoDownload);
+    });
+  }
+
   if (tabS8Photo) {
-    tabS8Photo.addEventListener("click", () => {
+    tabS8Photo.addEventListener("click", (e) => {
+      e.preventDefault();
       tabS8Photo.classList.add("active");
       if (tabS8Gif) tabS8Gif.classList.remove("active");
       if (s8ResultImg) s8ResultImg.classList.remove("hidden");
@@ -3791,7 +3890,8 @@
     });
   }
   if (tabS8Gif) {
-    tabS8Gif.addEventListener("click", () => {
+    tabS8Gif.addEventListener("click", (e) => {
+      e.preventDefault();
       tabS8Gif.classList.add("active");
       if (tabS8Photo) tabS8Photo.classList.remove("active");
       if (s8GifImg) s8GifImg.classList.remove("hidden");
@@ -3802,7 +3902,11 @@
   if (btnS8FinishHome) {
     btnS8FinishHome.addEventListener("click", (e) => {
       e.preventDefault();
+      e.stopPropagation();
       stopS8VideoPolling();
+      stopBuyMorePolling();
+      stopScreen5Polling();
+      stopS8AutoResetTimer();
       resetKioskToWelcome();
     });
   }
@@ -3908,7 +4012,9 @@
   }
 
   if (btnS8BuyMorePrint) {
-    btnS8BuyMorePrint.addEventListener("click", async () => {
+    btnS8BuyMorePrint.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       s8ResetPaused = true;
       await Promise.all([fetchModes(), fetchPrintPackages()]);
       renderBuyMorePrintOptions();
@@ -4000,10 +4106,21 @@
 
   function showExportModalWithData(data, titleText = "🎉 Ảnh & Video kỷ niệm đã sẵn sàng!") {
     exportModalTitle.textContent = titleText;
-    exportResultImg.src = data.image_url;
-    exportQrImg.src = data.qr_data_uri;
-    exportQrUrl.textContent = data.qr_url;
-    btnDirectDownload.href = data.download_url;
+    const isExpired = Boolean(data.storage_expired || data.storage_available === false);
+    const scode = data.session_code || data.export_id || "photobooth";
+    const dlName = data.download_filename || `${scode}_final.png`;
+
+    exportResultImg.crossOrigin = "anonymous";
+    exportResultImg.src = isExpired ? "" : (safeUrl(data.image_url) || data.image_url || "");
+    exportQrImg.src = data.qr_data_uri || "";
+    exportQrUrl.textContent = data.qr_url || "";
+
+    if (btnDirectDownload) {
+      btnDirectDownload.dataset.downloadUrl = isExpired ? "" : (safeUrl(data.download_url) || "");
+      btnDirectDownload.dataset.filename = dlName;
+      btnDirectDownload.disabled = isExpired || !btnDirectDownload.dataset.downloadUrl;
+      btnDirectDownload.textContent = isExpired ? "⚠️ File đã hết hạn lưu trữ" : "⬇️ Tải ảnh gốc siêu nét";
+    }
 
     tabExportPhoto.classList.add("active");
     tabExportGif.classList.remove("active");
@@ -4011,30 +4128,80 @@
     exportGifImg.classList.add("hidden");
 
     if (exportSizePill) {
-      exportSizePill.textContent = "✓ Ảnh gốc siêu nét & Video kỷ niệm";
+      exportSizePill.textContent = isExpired
+        ? "⚠️ File đã hết hạn lưu trữ"
+        : "✓ Ảnh gốc siêu nét & Video kỷ niệm";
     }
     if (exportExpiryBadge) {
       exportExpiryBadge.textContent = "⏳ Link có hiệu lực 24 giờ";
     }
 
-    if (data.mp4_download_url) {
-      btnMp4Download.href = data.mp4_download_url;
-      btnMp4Download.classList.remove("hidden");
-    } else {
-      btnMp4Download.classList.add("hidden");
+    const mp4Url = safeUrl(data.mp4_download_url || data.process_video_download_url);
+    if (btnMp4Download) {
+      if (mp4Url) {
+        btnMp4Download.dataset.downloadUrl = mp4Url;
+        btnMp4Download.dataset.filename = `${scode}_video.mp4`;
+        btnMp4Download.disabled = false;
+        btnMp4Download.classList.remove("hidden");
+      } else {
+        btnMp4Download.dataset.downloadUrl = "";
+        btnMp4Download.classList.add("hidden");
+      }
     }
 
-    if (data.gif_url) {
-      exportGifImg.src = data.gif_url;
+    const gifDl = safeUrl(data.gif_download_url);
+    if (data.gif_url && gifDl) {
+      exportGifImg.src = safeUrl(data.gif_url) || data.gif_url;
       tabExportGif.classList.remove("hidden");
-      btnGifDownload.classList.remove("hidden");
-      btnGifDownload.href = data.gif_download_url;
+      if (btnGifDownload) {
+        btnGifDownload.dataset.downloadUrl = gifDl;
+        btnGifDownload.dataset.filename = `${scode}_video.gif`;
+        btnGifDownload.disabled = false;
+        btnGifDownload.classList.remove("hidden");
+      }
     } else {
       tabExportGif.classList.add("hidden");
-      btnGifDownload.classList.add("hidden");
+      if (btnGifDownload) {
+        btnGifDownload.dataset.downloadUrl = "";
+        btnGifDownload.classList.add("hidden");
+      }
     }
 
     exportModal.classList.remove("hidden");
+  }
+
+  if (btnDirectDownload) {
+    btnDirectDownload.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadVerifiedFile(
+        btnDirectDownload.dataset.downloadUrl || "",
+        btnDirectDownload.dataset.filename || "photobooth_final.png",
+        btnDirectDownload
+      );
+    });
+  }
+  if (btnMp4Download) {
+    btnMp4Download.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadVerifiedFile(
+        btnMp4Download.dataset.downloadUrl || "",
+        btnMp4Download.dataset.filename || "photobooth_video.mp4",
+        btnMp4Download
+      );
+    });
+  }
+  if (btnGifDownload) {
+    btnGifDownload.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadVerifiedFile(
+        btnGifDownload.dataset.downloadUrl || "",
+        btnGifDownload.dataset.filename || "photobooth_video.gif",
+        btnGifDownload
+      );
+    });
   }
 
   tabExportPhoto.addEventListener("click", () => {
@@ -4123,7 +4290,7 @@
       } catch (err) {
         const msg =
           err && err.name === "AbortError"
-            ? "Ghép ảnh quá thời gian (10s) — vui lòng bấm thử lại!"
+            ? "Ghép ảnh quá thời gian (30s) — vui lòng bấm thử lại!"
             : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
         showToast("❌ " + msg);
       } finally {
@@ -4140,6 +4307,19 @@
   });
 
   // ---------- My Album Modal ----------
+  function buildAlbumExpiredPlaceholder(label = "File đã hết hạn lưu trữ") {
+    const box = document.createElement("div");
+    box.className = "album-expired-box";
+    const icon = document.createElement("div");
+    icon.style.fontSize = "28px";
+    icon.textContent = "🗂️";
+    const badge = document.createElement("span");
+    badge.className = "album-expired-badge";
+    badge.textContent = label;
+    box.append(icon, badge);
+    return box;
+  }
+
   function renderAlbumGrid() {
     albumGrid.replaceChildren();
     if (!state.album.length) {
@@ -4154,64 +4334,127 @@
 
     state.album.forEach((item) => {
       const dt = (item.created_at || "").replace("T", " • ");
+      const isExpired = Boolean(item.storage_expired || item.storage_available === false);
+      const statusLabel = item.storage_status_label || "File đã hết hạn lưu trữ";
+      const sessionCode = item.session_code || "";
+      const downloadFilename = item.download_filename || `${sessionCode || item.export_id}_final.png`;
+
       const card = document.createElement("div");
-      card.className = "album-card";
+      card.className = "album-card" + (isExpired ? " expired" : "");
 
       const thumb = document.createElement("div");
-      thumb.className = "album-thumb";
-      const img = document.createElement("img");
-      img.src = safeUrl(item.image_url);
-      img.alt = item.frame_name || "";
-      img.loading = "lazy";
-      thumb.appendChild(img);
-      thumb.addEventListener("click", () => {
-        albumModal.classList.add("hidden");
-        showExportModalWithData(item, `📁 ${item.frame_name}`);
-      });
+      thumb.className = "album-thumb" + (isExpired ? " is-expired" : "");
 
+      const dlBtn = document.createElement("button");
+      dlBtn.className = "btn btn-sm btn-primary";
+      dlBtn.type = "button";
+      dlBtn.textContent = "⬇️ Tải ảnh";
+
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn btn-sm btn-secondary";
+      openBtn.type = "button";
+      openBtn.textContent = "🔍 QR";
+
+      const markCardExpired = () => {
+        card.classList.add("expired");
+        thumb.classList.add("is-expired");
+        thumb.replaceChildren(buildAlbumExpiredPlaceholder(statusLabel));
+        dlBtn.disabled = true;
+        dlBtn.title = statusLabel;
+        openBtn.disabled = true;
+        openBtn.title = statusLabel;
+      };
+
+      if (isExpired) {
+        markCardExpired();
+      } else {
+        const img = document.createElement("img");
+        img.crossOrigin = "anonymous";
+        img.src = safeUrl(item.image_url);
+        img.alt = item.frame_name || "Ảnh ghép Photobooth";
+        img.loading = "lazy";
+        img.onerror = () => markCardExpired();
+        thumb.appendChild(img);
+        thumb.addEventListener("click", (e) => {
+          e.preventDefault();
+          if (openBtn.disabled) return;
+          albumModal.classList.add("hidden");
+          showExportModalWithData(item, `📁 ${item.frame_name || "Ảnh kỷ niệm"}`);
+        });
+      }
+
+      const headerRow = document.createElement("div");
+      headerRow.className = "album-title-row";
       const title = document.createElement("div");
       title.style.fontWeight = "800";
       title.style.fontSize = "13.5px";
       title.style.whiteSpace = "nowrap";
       title.style.overflow = "hidden";
       title.style.textOverflow = "ellipsis";
-      title.textContent = item.frame_name || "";
+      title.textContent = item.frame_name || "Ảnh Photobooth";
+      headerRow.appendChild(title);
+
+      if (sessionCode) {
+        const codeBadge = document.createElement("span");
+        codeBadge.className = "album-code-badge";
+        codeBadge.textContent = sessionCode;
+        headerRow.appendChild(codeBadge);
+      }
 
       const meta = document.createElement("div");
       meta.className = "album-meta";
-      meta.textContent = dt;
+      meta.textContent = isExpired ? `${dt} • ${statusLabel}` : dt;
 
       const actions = document.createElement("div");
       actions.className = "album-actions";
 
-      const openBtn = document.createElement("button");
-      openBtn.className = "btn btn-sm btn-primary";
-      openBtn.type = "button";
-      openBtn.textContent = "🔍 Xem & QR";
-      openBtn.addEventListener("click", () => {
+      dlBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (dlBtn.disabled) return;
+        downloadVerifiedFile(item.download_url, downloadFilename, dlBtn);
+      });
+
+      openBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (openBtn.disabled) return;
         albumModal.classList.add("hidden");
-        showExportModalWithData(item, `📁 ${item.frame_name}`);
+        showExportModalWithData(item, `📁 ${item.frame_name || "Ảnh kỷ niệm"}`);
       });
 
       const delBtn = document.createElement("button");
       delBtn.className = "btn btn-sm btn-danger";
       delBtn.type = "button";
       delBtn.textContent = "🗑️ Xóa";
-      delBtn.addEventListener("click", async () => {
-        if (!confirm("Xóa bộ ảnh này khỏi Album của bạn?")) return;
+      delBtn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!confirm("Ẩn bộ ảnh này khỏi Album của bạn? (Các đơn in đang chờ vẫn được giữ an toàn)")) return;
+        delBtn.disabled = true;
         try {
-          const res = await fetch(`/api/album/${encodeURIComponent(item.export_id)}`, { method: "DELETE" });
+          const res = await fetchWithTimeout(
+            `/api/album/${encodeURIComponent(item.export_id)}`,
+            { method: "DELETE" },
+            15000
+          );
           if (handleAuthFailure(res.status)) return;
-          if (!res.ok) throw new Error("Xóa thất bại");
-          showToast("🗑️ Đã xóa khỏi Album!");
+          const resData = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(resData.detail || "Xóa thất bại");
+          showToast(
+            resData.has_pending_print
+              ? "🗑️ Đã ẩn khỏi Album (đơn in đang chờ vẫn được bảo toàn)!"
+              : "🗑️ Đã xóa khỏi Album!"
+          );
           await fetchAlbum();
         } catch (err) {
-          showToast("❌ " + err.message);
+          showToast("❌ " + ((err && err.message) || "Xóa thất bại"));
+          delBtn.disabled = false;
         }
       });
 
-      actions.append(openBtn, delBtn);
-      card.append(thumb, title, meta, actions);
+      actions.append(dlBtn, openBtn, delBtn);
+      card.append(thumb, headerRow, meta, actions);
       albumGrid.appendChild(card);
     });
   }

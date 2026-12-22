@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222m" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222n" />
 </head>
 <body class="kiosk-body">
 
@@ -552,15 +552,15 @@
               </div>
 
               <div class="qr-actions" style="flex-direction:row; flex-wrap:wrap; justify-content:center;">
-                <a class="btn btn-primary btn-sm" id="btnS8DirectDownload" href="#" download>⬇️ Tải ảnh gốc siêu nét</a>
-                <a class="btn btn-accent btn-sm hidden" id="btnS8VideoDownload" href="#" download>🎬 Tải video quá trình chụp</a>
+                <button class="btn btn-primary btn-sm" id="btnS8DirectDownload" type="button">⬇️ Tải ảnh gốc siêu nét</button>
+                <button class="btn btn-accent btn-sm hidden" id="btnS8VideoDownload" type="button">🎬 Tải video quá trình chụp</button>
               </div>
 
               <div class="s8-finish-bar">
                 <button class="btn btn-primary btn-xl" id="btnS8FinishHome" type="button" style="width:100%;">
-                  🏠 Hoàn tất / Về màn hình chính
+                  🏠 Quay về trang chủ
                 </button>
-                <div class="s8-auto-reset-note" id="s8AutoResetNote">Tự động về màn hình chính sau 60 giây</div>
+                <div class="s8-auto-reset-note" id="s8AutoResetNote">Màn hình giữ nguyên cho đến khi bạn bấm "Quay về trang chủ"</div>
               </div>
             </div>
           </div>
@@ -642,9 +642,9 @@
           </div>
           <div class="qr-url" id="exportQrUrl"></div>
           <div class="qr-actions">
-            <a class="btn btn-primary" id="btnDirectDownload" href="#" download>⬇️ Tải ảnh gốc siêu nét</a>
-            <a class="btn btn-success hidden" id="btnMp4Download" href="#" download>🎬 Tải video quá trình chụp</a>
-            <a class="btn btn-accent hidden" id="btnGifDownload" href="#" download>🎞️ Tải video động (GIF)</a>
+            <button class="btn btn-primary" id="btnDirectDownload" type="button">⬇️ Tải ảnh gốc siêu nét</button>
+            <button class="btn btn-success hidden" id="btnMp4Download" type="button">🎬 Tải video quá trình chụp</button>
+            <button class="btn btn-accent hidden" id="btnGifDownload" type="button">🎞️ Tải video động (GIF)</button>
           </div>
         </div>
       </div>
@@ -695,6 +695,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222m"></script>
+  <script src="/static/js/client.js?v=20261222n"></script>
 </body>
 </html>

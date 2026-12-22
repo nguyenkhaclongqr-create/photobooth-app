@@ -197,6 +197,7 @@ class ExportRecord(Base):
     user_email = Column(String(200), nullable=True)
     user_name = Column(String(150), nullable=True)
     footer_text = Column(String(200), nullable=True)
+    hidden_in_album = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
@@ -236,6 +237,7 @@ class BoothSession(Base):
     result_width = Column(Integer, default=1200, nullable=False)
     result_height = Column(Integer, default=1800, nullable=False)
     footer_text = Column(String(200), nullable=True)
+    hidden_in_album = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
         DateTime,
@@ -309,6 +311,7 @@ def init_db() -> None:
         ("frames", "format_type", "ALTER TABLE frames ADD COLUMN format_type VARCHAR(32) NOT NULL DEFAULT 'sheet_4x6'"),
         ("exports", "print_sheet_filename", "ALTER TABLE exports ADD COLUMN print_sheet_filename VARCHAR(255)"),
         ("exports", "print_sheet_url", "ALTER TABLE exports ADD COLUMN print_sheet_url VARCHAR(1000)"),
+        ("exports", "hidden_in_album", "ALTER TABLE exports ADD COLUMN hidden_in_album BOOLEAN NOT NULL DEFAULT FALSE"),
         ("tether_sessions", "frame_id", "ALTER TABLE tether_sessions ADD COLUMN frame_id VARCHAR(64)"),
         ("tether_sessions", "video_url", "ALTER TABLE tether_sessions ADD COLUMN video_url VARCHAR(1000)"),
         ("tether_sessions", "video_public_id", "ALTER TABLE tether_sessions ADD COLUMN video_public_id VARCHAR(255)"),
@@ -335,6 +338,7 @@ def init_db() -> None:
         ("sessions", "drive_video_file_id", "ALTER TABLE sessions ADD COLUMN drive_video_file_id VARCHAR(255)"),
         ("sessions", "drive_video_filename", "ALTER TABLE sessions ADD COLUMN drive_video_filename VARCHAR(255)"),
         ("sessions", "drive_original_files_json", "ALTER TABLE sessions ADD COLUMN drive_original_files_json TEXT"),
+        ("sessions", "hidden_in_album", "ALTER TABLE sessions ADD COLUMN hidden_in_album BOOLEAN NOT NULL DEFAULT FALSE"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
@@ -2075,12 +2079,107 @@ def list_db_user_exports(user_id: str, user_email: str = "", google_id: str = ""
             conds.append(ExportRecord.user_id == gid)
         rows = (
             db.query(ExportRecord)
-            .filter(or_(*conds))
+            .filter(or_(*conds), ExportRecord.hidden_in_album.is_(False))
             .order_by(ExportRecord.created_at.desc())
             .limit(200)
             .all()
         )
         return [_export_to_dict(r) for r in rows]
+
+
+def list_user_completed_booth_sessions(
+    user_id: str,
+    google_id: str = "",
+    limit: int = 30,
+) -> List[Dict[str, Any]]:
+    """Return ONLY this user's completed BoothSessions that have a final composite and are not hidden in Album."""
+    uid = str(user_id or "").strip()
+    gid = str(google_id or "").strip()
+    if not uid and not gid:
+        return []
+    with SessionLocal() as db:
+        conds = []
+        if uid:
+            conds.append(BoothSession.user_id == uid)
+        if gid:
+            conds.append(BoothSession.user_id == gid)
+        rows = (
+            db.query(BoothSession)
+            .filter(
+                or_(*conds),
+                BoothSession.status == "completed",
+                BoothSession.hidden_in_album.is_(False),
+                or_(
+                    BoothSession.result_filename.isnot(None),
+                    BoothSession.result_image_url.isnot(None),
+                    BoothSession.drive_composite_file_id.isnot(None),
+                    BoothSession.drive_file_id.isnot(None),
+                ),
+            )
+            .order_by(BoothSession.completed_at.desc(), BoothSession.created_at.desc())
+            .limit(max(1, min(100, int(limit))))
+            .all()
+        )
+        return [_booth_session_to_dict(r) for r in rows]
+
+
+def get_booth_session_by_export_id(export_id: str) -> Optional[Dict[str, Any]]:
+    eid = (export_id or "").strip()
+    if not eid:
+        return None
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.export_id == eid).first()
+        return _booth_session_to_dict(row) if row else None
+
+
+def soft_hide_album_item(
+    identifier: str,
+    user_id: str,
+    google_id: str = "",
+) -> Dict[str, Any]:
+    """
+    Soft-delete an item from the user's Album (`hidden_in_album = True`) WITHOUT deleting
+    local files, Google Drive `{session_code}_final.png`, or PrintJobs!
+    Protects any pending `PR_...` / bundled print job from losing its source image.
+    """
+    ident = (identifier or "").strip()
+    uid = str(user_id or "").strip()
+    gid = str(google_id or "").strip()
+    if not ident or (not uid and not gid):
+        return {"found": False, "has_pending_print": False}
+    owner_ids = {x for x in (uid, gid) if x}
+    with SessionLocal() as db:
+        found = False
+        has_pending_print = False
+        bs = (
+            db.query(BoothSession)
+            .filter(or_(BoothSession.session_token == ident, BoothSession.export_id == ident))
+            .first()
+        )
+        if bs and str(bs.user_id or "") in owner_ids:
+            bs.hidden_in_album = True
+            bs.updated_at = datetime.now(timezone.utc)
+            found = True
+            pj = (
+                db.query(PrintJob)
+                .filter(PrintJob.session_token == bs.session_token, PrintJob.status == "pending")
+                .first()
+            )
+            if pj is not None:
+                has_pending_print = True
+            if bs.export_id:
+                exp_linked = db.query(ExportRecord).filter(ExportRecord.id == bs.export_id).first()
+                if exp_linked and str(exp_linked.user_id or "") in owner_ids:
+                    exp_linked.hidden_in_album = True
+
+        exp = db.query(ExportRecord).filter(ExportRecord.id == ident).first()
+        if exp and str(exp.user_id or "") in owner_ids:
+            exp.hidden_in_album = True
+            found = True
+
+        if found:
+            db.commit()
+        return {"found": found, "has_pending_print": has_pending_print}
 
 
 def delete_db_export(export_id: str, user_id: str, user_email: str = "", google_id: str = "") -> Optional[Dict[str, Any]]:
@@ -2159,6 +2258,7 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "result_width": int(s.result_width or 1200),
         "result_height": int(s.result_height or 1800),
         "footer_text": s.footer_text or "",
+        "hidden_in_album": bool(getattr(s, "hidden_in_album", False)),
         "created_at": _iso_utc(s.created_at),
         "updated_at": _iso_utc(s.updated_at),
         "paid_at": _iso_utc(s.paid_at),
