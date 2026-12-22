@@ -2408,7 +2408,7 @@
 
       const thumb = document.createElement("img");
       thumb.className = "print-job-thumb";
-      thumb.src = safeUrl(job.image_url);
+      thumb.src = safeUrl(job.thumb_url || job.image_url);
       thumb.alt = job.print_code;
       thumb.loading = "lazy";
 
@@ -2529,9 +2529,14 @@
 
       const thumb = document.createElement("img");
       thumb.className = "print-job-thumb";
-      thumb.src = safeUrl(job.image_url);
+      thumb.src = safeUrl(job.thumb_url || job.image_url);
       thumb.alt = job.print_code;
       thumb.loading = "lazy";
+      thumb.style.cursor = "pointer";
+      thumb.title = "Bấm để xem ảnh in phóng lớn";
+      thumb.addEventListener("click", () => {
+        window.open(safeUrl(job.thumb_url || job.image_url), "_blank", "noopener");
+      });
 
       const info = document.createElement("div");
       const topLine = document.createElement("div");
@@ -2544,9 +2549,10 @@
       codeEl.className = "print-code-badge";
       codeEl.textContent = `#${job.print_code}`;
 
+      const sessCode = job.session_code || (job.session_token || "").slice(0, 6).toUpperCase();
       const custEl = document.createElement("strong");
       custEl.style.fontSize = "14px";
-      custEl.textContent = job.customer_label || `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()}`;
+      custEl.textContent = job.customer_label || `Phiên #${sessCode}`;
 
       const fmtEl = document.createElement("span");
       fmtEl.className = "pill";
@@ -2555,16 +2561,24 @@
 
       const copiesEl = document.createElement("strong");
       copiesEl.style.fontSize = "13.5px";
-      copiesEl.textContent = `x${job.copies} bản`;
+      copiesEl.textContent = `🖨️ x${job.copies} bản`;
 
       const payEl = document.createElement("span");
       payEl.className = "status-badge paid";
-      payEl.textContent = job.payment_status === "free_mode" ? "🎁 Free Mode" : "💳 Đã thanh toán";
+      const srcTag = job.source_kind === "print_later" && job.order_code
+        ? ` (${job.order_code})`
+        : job.source_kind === "bundled"
+        ? " (Kèm gói)"
+        : "";
+      payEl.textContent =
+        job.payment_status === "free_mode"
+          ? "🎁 Free Mode"
+          : `💳 Đã thanh toán${srcTag}`;
 
       const stEl = document.createElement("span");
       stEl.className = `status-badge ${job.status}`;
       stEl.textContent =
-        job.status === "pending" ? "⏳ Đang chờ" : job.status === "printed" ? "✅ Đã in" : "✕ Đã hủy";
+        job.status === "pending" ? "⏳ Chờ in" : job.status === "printed" ? "✅ Đã in" : "✕ Đã hủy";
 
       topLine.append(codeEl, custEl, fmtEl, copiesEl, payEl, stEl);
 
@@ -2573,7 +2587,8 @@
       subLine.style.color = "var(--text-muted)";
       subLine.style.marginTop = "4px";
       const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
-      subLine.textContent = `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()} • ${job.print_package_name || ""} • 🕒 ${createdFmt}`;
+      const drvTag = job.drive_file_id ? " • ☁️ Đã đồng bộ Drive" : "";
+      subLine.textContent = `Mã phiên: #${sessCode} • ${job.print_package_name || ""}${drvTag} • 🕒 ${createdFmt}`;
 
       info.append(topLine, subLine);
       left.append(cb, thumb, info);
@@ -2581,22 +2596,22 @@
       const right = document.createElement("div");
       right.className = "btn-row";
 
+      const dlSingle = document.createElement("a");
+      dlSingle.className = "btn btn-primary btn-sm";
+      dlSingle.href = safeUrl(job.direct_download_url || `/api/admin/print-queue/${encodeURIComponent(job.id)}/download`);
+      dlSingle.setAttribute("download", "");
+      dlSingle.textContent = "⬇️ Tải file ảnh in trực tiếp";
+      right.appendChild(dlSingle);
+
       if (job.drive_folder_url) {
         const driveBtn = document.createElement("a");
         driveBtn.className = "btn btn-sm";
         driveBtn.href = safeUrl(job.drive_folder_url);
         driveBtn.target = "_blank";
         driveBtn.rel = "noopener";
-        driveBtn.textContent = "📂 Mở Drive";
+        driveBtn.textContent = "📂 Drive";
         right.appendChild(driveBtn);
       }
-
-      const dlSingle = document.createElement("a");
-      dlSingle.className = "btn btn-sm";
-      dlSingle.href = `/api/admin/print-queue/${encodeURIComponent(job.id)}/download`;
-      dlSingle.setAttribute("download", "");
-      dlSingle.textContent = "⬇️ Tải lẻ";
-      right.appendChild(dlSingle);
 
       if (job.status === "pending") {
         const markOneBtn = document.createElement("button");

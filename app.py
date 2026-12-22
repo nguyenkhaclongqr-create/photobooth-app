@@ -3436,12 +3436,13 @@ async def api_select_booth_session_package(
             "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
         }
 
-    # Check if already paid for this exact session, package & print_package combination
+    # Check if THIS EXACT session is already paid for this exact package & print_package combination
+    # (Never reuse another session's payment on a shared Kiosk tablet!)
     already_paid = (
         bs["status"] in ("paid", "capturing")
         and bs.get("package_id") == pkg["id"]
         and (bs.get("print_package_id") or "") == chosen_print_id
-    ) or (not chosen_print_id and bool(has_paid_package_order(actor_uid, pkg["id"], bs["photo_folder_id"])))
+    )
     if already_paid:
         updated = update_booth_session_package(
             session_token=token,
@@ -3903,7 +3904,7 @@ def _strip_cloudinary_transforms(url: str) -> str:
 
 
 async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
-    # 1. Prefer 100% lossless local PNG master if available
+    # 1. Prefer 100% lossless local PNG master if still on local disk
     fname = (job.get("filename") or "").strip()
     if fname:
         base_name = Path(fname).name
@@ -3922,19 +3923,25 @@ async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
         p = (EXPORTS_DIR / base_name).resolve()
         if p.parent == EXPORTS_DIR.resolve() and p.exists():
             return p.read_bytes()
+
+    # 2. Prioritize Google Drive original lossless composite when local file is absent (e.g. after Render restart)
+    drive_fid = (job.get("drive_file_id") or "").strip()
+    if not drive_fid:
+        bs = get_booth_session(job.get("session_token") or "")
+        drive_fid = (bs.get("drive_composite_file_id") if bs else "") or ""
+    if drive_fid:
+        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
+        if dl and dl[0]:
+            return dl[0]
+
+    # 3. Fallback to Cloudinary original URL if configured
     if url.startswith(("http://", "https://")):
         clean_url = _strip_cloudinary_transforms(url)
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
             resp = await client.get(clean_url)
             resp.raise_for_status()
             return resp.content
-    # Permanent fallback after Render restart: download original lossless PNG directly from Google Drive
-    bs = get_booth_session(job.get("session_token") or "")
-    drive_comp_id = (bs.get("drive_composite_file_id") if bs else "") or ""
-    if drive_comp_id:
-        dl = await asyncio.to_thread(download_drive_file_bytes, drive_comp_id)
-        if dl and dl[0]:
-            return dl[0]
+
     raise FileNotFoundError(f"Không tìm thấy ảnh gốc cho đơn in {job.get('print_code')}")
 
 
@@ -3943,13 +3950,25 @@ def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
     pp = get_db_print_package(job["print_package_id"]) if job.get("print_package_id") else None
     cls_str = (bs.get("customer_class") if bs else "") or ""
     name_str = (bs.get("customer_name") if bs else "") or ""
-    customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên #{(job.get('session_token') or '')[:6].upper()}"
+    tok = (job.get("session_token") or "").strip()
+    session_code = tok[:6].upper() if tok else ""
+    customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên #{session_code}"
+    drive_fid = (job.get("drive_file_id") or "") or ((bs.get("drive_composite_file_id") if bs else "") or "")
+    drive_file_url = (job.get("drive_file_url") or "") or build_drive_view_url(drive_fid)
+    ord_code = (job.get("order_code") or "").strip().upper()
+    source_kind = "print_later" if ord_code.startswith("PR") else "bundled"
     return {
         **job,
+        "session_code": session_code,
         "customer_class": cls_str,
         "customer_name": name_str,
         "customer_label": customer_label,
         "drive_folder_url": (bs.get("drive_folder_url") if bs else "") or "",
+        "drive_file_id": drive_fid,
+        "drive_file_url": drive_file_url,
+        "thumb_url": f"/api/admin/print-queue/{job['id']}/preview",
+        "direct_download_url": f"/api/admin/print-queue/{job['id']}/download",
+        "source_kind": source_kind,
         "print_package_name": pp["name"] if pp else f"In {job.get('copies', 1)} bản",
     }
 
@@ -4213,6 +4232,27 @@ async def api_admin_export_print_queue_zip(
     )
 
 
+@app.get("/api/admin/print-queue/{job_id}/preview")
+async def api_admin_preview_print_job(
+    job_id: str,
+    admin: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Restart-proof Admin thumbnail/preview endpoint: Local -> Google Drive -> Cloudinary."""
+    job = get_print_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+    try:
+        raw_bytes = await _fetch_print_job_image_bytes(job)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Không thể tải ảnh xem trước: {exc}")
+    media_type = "image/png" if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    return StreamingResponse(
+        BytesIO(raw_bytes),
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
 @app.get("/api/admin/print-queue/{job_id}/download")
 async def api_admin_download_single_print_job(
     job_id: str,
@@ -4229,10 +4269,10 @@ async def api_admin_download_single_print_job(
     code = job["print_code"]
     copies = max(1, min(20, int(job.get("copies") or 1)))
     if job.get("format_type") == "strip_2x6":
-        png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
+        png_bytes = await asyncio.to_thread(render_paired_strip_png_bytes, raw_bytes, 300)
         fname = f"{code}_strip_paired_x{copies}.png"
     else:
-        png_bytes = render_sheet_4x6_png_bytes(raw_bytes, dpi=300)
+        png_bytes = await asyncio.to_thread(render_sheet_4x6_png_bytes, raw_bytes, 300)
         fname = f"{code}_4x6_x{copies}.png"
 
     return StreamingResponse(

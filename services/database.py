@@ -277,6 +277,8 @@ class PrintJob(Base):
     order_code = Column(String(32), nullable=True)
     image_url = Column(String(1000), nullable=False)
     filename = Column(String(255), nullable=True)
+    drive_file_id = Column(String(255), nullable=True)
+    drive_file_url = Column(String(1000), nullable=True)
     format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
     copies = Column(Integer, default=1, nullable=False)
     payment_status = Column(String(24), default="paid", index=True, nullable=False)  # awaiting_payment / paid / free_mode
@@ -326,6 +328,8 @@ def init_db() -> None:
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
         ("print_jobs", "payment_status", "ALTER TABLE print_jobs ADD COLUMN payment_status VARCHAR(24) NOT NULL DEFAULT 'paid'"),
+        ("print_jobs", "drive_file_id", "ALTER TABLE print_jobs ADD COLUMN drive_file_id VARCHAR(255)"),
+        ("print_jobs", "drive_file_url", "ALTER TABLE print_jobs ADD COLUMN drive_file_url VARCHAR(1000)"),
     ]
     try:
         insp = inspect(engine)
@@ -2261,7 +2265,14 @@ def set_booth_session_drive(
         if drive_folder_url:
             row.drive_folder_url = drive_folder_url.strip()
         if drive_composite_file_id:
-            row.drive_composite_file_id = drive_composite_file_id.strip()
+            clean_comp_id = drive_composite_file_id.strip()
+            row.drive_composite_file_id = clean_comp_id
+            comp_url = f"https://drive.google.com/file/d/{clean_comp_id}/view"
+            # Automatically backfill drive_file_id onto all existing PrintJobs for this session (e.g. bundled prints)
+            linked_jobs = db.query(PrintJob).filter(PrintJob.session_token == session_token).all()
+            for pj in linked_jobs:
+                pj.drive_file_id = clean_comp_id
+                pj.drive_file_url = comp_url
         if drive_video_file_id:
             row.drive_video_file_id = drive_video_file_id.strip()
         if append_original_files:
@@ -2383,6 +2394,8 @@ def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
         "order_code": getattr(j, "order_code", None) or "",
         "image_url": j.image_url,
         "filename": j.filename or "",
+        "drive_file_id": getattr(j, "drive_file_id", None) or "",
+        "drive_file_url": getattr(j, "drive_file_url", None) or "",
         "format_type": j.format_type or "sheet_4x6",
         "copies": max(1, min(20, int(j.copies or 1))),
         "payment_status": pay_st,
@@ -2437,6 +2450,8 @@ def create_print_job(
     price: int = 0,
     order_code: str = "",
     payment_status: str = "paid",
+    drive_file_id: Optional[str] = None,
+    drive_file_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     clamped_copies = max(1, min(20, int(copies or 1)))
     fmt = "strip_2x6" if (format_type or "").strip().lower() == "strip_2x6" else "sheet_4x6"
@@ -2450,6 +2465,15 @@ def create_print_job(
             # Temporary code while awaiting VietQR / cash payment; real #Pxx issued upon payment!
             code = f"W{uuid.uuid4().hex[:6].upper()}"
 
+        resolved_drive_id = (drive_file_id or "").strip()
+        resolved_drive_url = (drive_file_url or "").strip()
+        if not resolved_drive_id:
+            bs_row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+            if bs_row and getattr(bs_row, "drive_composite_file_id", None):
+                resolved_drive_id = bs_row.drive_composite_file_id.strip()
+        if resolved_drive_id and not resolved_drive_url:
+            resolved_drive_url = f"https://drive.google.com/file/d/{resolved_drive_id}/view"
+
         row = PrintJob(
             id=f"pj_{uuid.uuid4().hex[:12]}",
             print_code=code,
@@ -2459,6 +2483,8 @@ def create_print_job(
             order_code=(order_code or "").strip().upper() or None,
             image_url=image_url,
             filename=filename or None,
+            drive_file_id=resolved_drive_id or None,
+            drive_file_url=resolved_drive_url or None,
             format_type=fmt,
             copies=clamped_copies,
             payment_status=pay_st,
