@@ -803,7 +803,7 @@ async def api_save_settings(
 # ---------- Public / User Operating Modes Snapshot ----------
 
 @app.get("/api/modes")
-async def api_modes(request: Request):
+def api_modes(request: Request):
     user = _get_session_user(request)
     unlocked = list_user_unlocked_frame_ids(user["id"]) if user else []
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
@@ -1660,7 +1660,7 @@ def _make_safe_session_dir(prefix: str, existing_session_id: Optional[str] = Non
 
 
 @app.get("/api/user/sessions")
-async def api_user_sessions(user: Dict[str, Any] = Depends(require_google_user)):
+def api_user_sessions(user: Dict[str, Any] = Depends(require_google_user)):
     all_sessions = scan_sessions()
     visible = [s for s in all_sessions if _can_read_session(s["id"], user, None)]
     return {"sessions": visible, "user": user}
@@ -1923,7 +1923,7 @@ async def api_preview_process_frame(
 
 
 @app.get("/api/frames")
-async def api_list_frames(category: Optional[str] = None):
+def api_list_frames(category: Optional[str] = None):
     pricing_on = get_pricing_enabled()
     frames = []
     for f in list_db_frames(category=category):
@@ -2204,7 +2204,7 @@ def _decorate_packages(raw_packages: List[Dict[str, Any]], pricing_on: bool) -> 
 
 
 @app.get("/api/packages")
-async def api_list_packages(request: Request):
+def api_list_packages(request: Request):
     """Public/customer endpoint: always returns fresh active (`is_active=True`) shoot packages from DB (no cache)."""
     from fastapi.responses import JSONResponse
     pricing_on = get_pricing_enabled()
@@ -2322,7 +2322,7 @@ async def api_admin_reset_packages(
 # ---------- Print Packages CRUD (`print_packages` — Separated Hardcopy Printing) ----------
 
 @app.get("/api/print-packages")
-async def api_list_print_packages():
+def api_list_print_packages():
     """Public endpoint for customer page & `/d/{token}`: always returns fresh active print packages from DB (no cache)."""
     from fastapi.responses import JSONResponse
     pricing_on = get_pricing_enabled()
@@ -2919,9 +2919,18 @@ def _resolve_export_print_sheet_url(rec: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, Any]:
-    settings = get_settings()
-    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+def _format_export_response(
+    rec: Dict[str, Any],
+    request: Request,
+    *,
+    base_url_override: Optional[str] = None,
+    frame_dims_map: Optional[Dict[str, tuple[int, int]]] = None,
+) -> Dict[str, Any]:
+    if base_url_override:
+        base_url = base_url_override
+    else:
+        settings = get_settings()
+        base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     eid = rec["id"]
     download_page_url = f"{base_url}/d/{eid}"
     gif_url = _resolve_export_gif_url(rec)
@@ -2929,11 +2938,16 @@ def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, 
     ps_url = _resolve_export_print_sheet_url(rec)
     out_w = 600 if ps_url else 1200
     out_h = 1800
-    if rec.get("frame_id"):
-        fr_meta = get_db_frame(rec["frame_id"])
-        if fr_meta:
-            out_w = int(fr_meta.get("width") or out_w)
-            out_h = int(fr_meta.get("height") or out_h)
+    fid = rec.get("frame_id")
+    if fid:
+        if frame_dims_map is not None:
+            if fid in frame_dims_map:
+                out_w, out_h = frame_dims_map[fid]
+        else:
+            fr_meta = get_db_frame(fid)
+            if fr_meta:
+                out_w = int(fr_meta.get("width") or out_w)
+                out_h = int(fr_meta.get("height") or out_h)
     return {
         "export_id": eid,
         "frame_name": rec.get("frame_name", ""),
@@ -3199,7 +3213,7 @@ async def api_export(
 # ---------- Personal Album ("Album của tôi", Requires Google Login -> 401) ----------
 
 @app.get("/api/album")
-async def api_user_album(
+def api_user_album(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
@@ -3220,10 +3234,21 @@ async def api_user_album(
             seen.add(rec["id"])
             merged.append(rec)
     merged.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    merged = merged[:30]
+    settings = get_settings()
+    base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
+    # Single query for all frame dimensions instead of N+1 DB queries per album item
+    frame_dims_map = {
+        f["id"]: (int(f.get("width") or 1200), int(f.get("height") or 1800))
+        for f in list_db_frames()
+    }
     return {
         "ok": True,
         "count": len(merged),
-        "items": [_format_export_response(rec, request) for rec in merged],
+        "items": [
+            _format_export_response(rec, request, base_url_override=base_url, frame_dims_map=frame_dims_map)
+            for rec in merged
+        ],
     }
 
 
@@ -3367,7 +3392,7 @@ async def api_admin_list_booth_sessions(
 
 
 @app.post("/api/sessions/start")
-async def api_student_start_booth_session(
+def api_student_start_booth_session(
     request: Request,
     user: Dict[str, Any] = Depends(require_google_user),
 ):
@@ -3384,7 +3409,7 @@ async def api_student_start_booth_session(
 
 
 @app.get("/api/sessions/{token}")
-async def api_get_booth_session_detail(token: str, request: Request):
+def api_get_booth_session_detail(token: str, request: Request):
     user = _get_session_user(request)
     admin = _get_session_admin(request)
     if not user and not admin:
@@ -3424,7 +3449,7 @@ async def api_get_booth_session_detail(token: str, request: Request):
 
 
 @app.post("/api/sessions/{token}/select-package")
-async def api_select_booth_session_package(
+def api_select_booth_session_package(
     token: str,
     payload: SelectSessionPackagePayload,
     request: Request,

@@ -356,9 +356,16 @@
     }
   }
 
-  async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
+    // Dedicated per-request AbortController (never shared across requests) with explicit timeout reason
     const controller = new AbortController();
-    const tid = setTimeout(() => controller.abort(), timeoutMs);
+    const tid = setTimeout(() => {
+      try {
+        controller.abort(new Error(`Request timeout (${timeoutMs}ms): ${url}`));
+      } catch (_) {
+        controller.abort();
+      }
+    }, timeoutMs);
     try {
       return await fetch(url, { ...options, signal: controller.signal });
     } finally {
@@ -552,14 +559,15 @@
     loginGate.classList.add("hidden");
     appShell.classList.remove("hidden");
 
+    // Load lightweight Step 1-4 data first; load heavier frames/sessions/album in background so they NEVER delay session boot!
     await Promise.all([
       fetchModes(),
       fetchPackages(),
       fetchPrintPackages(),
-      fetchFrames(),
-      fetchSessions(false),
-      fetchAlbum(),
     ]);
+    fetchFrames();
+    fetchSessions(false);
+    fetchAlbum();
     await initBoothSession(false);
     if (!sseConnected) {
       sseConnected = true;
@@ -833,32 +841,44 @@
     }
   }
 
+  let _ensureSessionPromise = null;
   async function ensureBoothSessionToken(forceFresh = false) {
     if (!forceFresh && state.boothToken && !state.captureEnded) {
       return state.boothToken;
     }
-    console.log("[Kiosk] ensureBoothSessionToken: creating fresh session...", { forceFresh });
-    const res = await fetchWithTimeout("/api/sessions/start", { method: "POST" }, 10000);
-    if (handleAuthFailure(res.status)) return "";
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.detail || `Không thể khởi tạo phiên chụp mới (HTTP ${res.status}).`);
+    if (!forceFresh && _ensureSessionPromise) {
+      return _ensureSessionPromise;
     }
-    const data = await res.json();
-    if (!data.session || !data.session.session_token) {
-      throw new Error("Máy chủ không trả về mã phiên chụp.");
+    const run = (async () => {
+      console.log("[Kiosk] ensureBoothSessionToken: creating fresh session...", { forceFresh });
+      const res = await fetchWithTimeout("/api/sessions/start", { method: "POST" }, 25000);
+      if (handleAuthFailure(res.status)) return "";
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Không thể khởi tạo phiên chụp mới (HTTP ${res.status}).`);
+      }
+      const data = await res.json();
+      if (!data.session || !data.session.session_token) {
+        throw new Error("Máy chủ không trả về mã phiên chụp.");
+      }
+      state.boothSession = data.session;
+      state.boothToken = data.session.session_token;
+      state.captureEnded = false;
+      saveActiveBoothToken(state.boothToken);
+      if (data.session.photo_folder_id) {
+        state.cameraSessionId = data.session.photo_folder_id;
+        state.selectedSessionId = data.session.photo_folder_id;
+      }
+      syncBoothStepperUI();
+      console.log("[Kiosk] ensureBoothSessionToken: ready", state.boothToken);
+      return state.boothToken;
+    })();
+    _ensureSessionPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (_ensureSessionPromise === run) _ensureSessionPromise = null;
     }
-    state.boothSession = data.session;
-    state.boothToken = data.session.session_token;
-    state.captureEnded = false;
-    saveActiveBoothToken(state.boothToken);
-    if (data.session.photo_folder_id) {
-      state.cameraSessionId = data.session.photo_folder_id;
-      state.selectedSessionId = data.session.photo_folder_id;
-    }
-    syncBoothStepperUI();
-    console.log("[Kiosk] ensureBoothSessionToken: ready", state.boothToken);
-    return state.boothToken;
   }
 
   if (btnWizardBack) {
@@ -1002,7 +1022,7 @@
 
     try {
       if (urlBooth) {
-        const res = await fetchWithTimeout(`/api/sessions/${encodeURIComponent(urlBooth)}`, { cache: "no-store" }, 8000);
+        const res = await fetchWithTimeout(`/api/sessions/${encodeURIComponent(urlBooth)}`, { cache: "no-store" }, 25000);
         if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) {
           console.log("[Kiosk] initBoothSession aborted after fetch: user already at Screen", state.currentScreen);
           return;
@@ -1077,7 +1097,7 @@
       }
 
       if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) return;
-      const res = await fetchWithTimeout("/api/sessions/start", { method: "POST" }, 8000);
+      const res = await fetchWithTimeout("/api/sessions/start", { method: "POST" }, 25000);
       if (handleAuthFailure(res.status)) return;
       if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) return;
       if (res.ok) {
@@ -1098,7 +1118,7 @@
 
   async function fetchModes() {
     try {
-      const res = await fetchWithTimeout("/api/modes", { cache: "no-store" }, 10000);
+      const res = await fetchWithTimeout("/api/modes", { cache: "no-store" }, 25000);
       if (!res.ok) return;
       const data = await res.json();
       state.pricingEnabled = data.pricing_enabled !== undefined ? Boolean(data.pricing_enabled) : true;
@@ -1300,7 +1320,7 @@
 
   async function fetchPackages() {
     try {
-      const res = await fetchWithTimeout("/api/packages", { cache: "no-store" }, 10000);
+      const res = await fetchWithTimeout("/api/packages", { cache: "no-store" }, 25000);
       if (!res.ok) return;
       const data = await res.json();
       state.packages = data.packages || [];
@@ -1337,7 +1357,7 @@
 
   async function fetchPrintPackages(retryCount = 0) {
     try {
-      const res = await fetchWithTimeout("/api/print-packages", { cache: "no-store" }, 12000);
+      const res = await fetchWithTimeout("/api/print-packages", { cache: "no-store" }, 25000);
       if (!res.ok) {
         if (retryCount < 1 && res.status >= 500) {
           await new Promise((r) => setTimeout(r, 800));
@@ -1615,7 +1635,7 @@
           headers: { "Content-Type": "application/json" },
           body: reqBody,
         },
-        10000
+        25000
       );
       console.log("[Step4] select-package HTTP status:", res.status);
 
@@ -1634,7 +1654,7 @@
             headers: { "Content-Type": "application/json" },
             body: reqBody,
           },
-          10000
+          25000
         );
         console.log("[Step4] Retry select-package HTTP status:", res.status);
       }
@@ -1650,7 +1670,7 @@
             headers: { "Content-Type": "application/json" },
             body: reqBody,
           },
-          10000
+          25000
         );
       }
 
@@ -1686,10 +1706,10 @@
       openScreen5Vietqr(pkg, data.order, data.payment, data.item_label || pkg.name);
     } catch (err) {
       // NEVER reset or redirect to Screen 1 on error — stay strictly on Screen 4 and show clear toast!
-      const msg =
-        err && err.name === "AbortError"
-          ? "Kết nối máy chủ quá 10 giây — vui lòng bấm thử lại!"
-          : (err && err.message) || "Không thể xác nhận gói chụp, vui lòng thử lại!";
+      const isTimeout = err && (err.name === "AbortError" || String(err.message || "").includes("Request timeout"));
+      const msg = isTimeout
+        ? "Kết nối máy chủ quá thời gian (25s) — vui lòng bấm thử lại!"
+        : (err && err.message) || "Không thể xác nhận gói chụp, vui lòng thử lại!";
       console.error("[Step4] Error (staying on Screen 4):", err);
       showToast("❌ " + msg);
     } finally {
@@ -2529,7 +2549,7 @@
   // ---------- Data Fetching ----------
   async function fetchFrames() {
     try {
-      const res = await fetchWithTimeout("/api/frames", { cache: "no-store" }, 10000);
+      const res = await fetchWithTimeout("/api/frames", { cache: "no-store" }, 25000);
       if (!res.ok) return;
       const data = await res.json();
       state.frames = data.frames || [];
@@ -2557,7 +2577,7 @@
   async function fetchSessions(autoSelectNewest = false) {
     try {
       const prevNewest = state.sessions.length ? state.sessions[0].id : null;
-      const res = await fetchWithTimeout("/api/user/sessions", { cache: "no-store" }, 15000);
+      const res = await fetchWithTimeout("/api/user/sessions", { cache: "no-store" }, 25000);
       if (handleAuthFailure(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
@@ -2592,7 +2612,7 @@
 
   async function fetchAlbum() {
     try {
-      const res = await fetchWithTimeout("/api/album", { cache: "no-store" }, 15000);
+      const res = await fetchWithTimeout("/api/album", { cache: "no-store" }, 25000);
       if (handleAuthFailure(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
@@ -4036,7 +4056,7 @@
               order_code: state.activeOrderCodeByFrame[frame.id] || null,
             }),
           },
-          10000
+          30000
         );
         if (handleAuthFailure(res.status)) return;
         if (res.status === 402) {
