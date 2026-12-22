@@ -2376,11 +2376,68 @@
       // Keep only selections still visible
       const visibleIds = new Set(state.printJobs.map((j) => j.id));
       state.selectedPrintJobIds = new Set([...state.selectedPrintJobIds].filter((id) => visibleIds.has(id)));
+      // Detect newly arrived paid/pending print jobs during 4s auto-refresh (fallback if SSE missed)
+      if (hasLoadedPrintQueueOnce) {
+        state.printJobs.forEach((job) => {
+          if (job.status === "pending" && !notifiedPrintJobIds.has(job.id)) {
+            notifyNewPrintJob({
+              job_id: job.id,
+              print_code: job.print_code,
+              session_code: job.session_code || `PB_${(job.session_token || "").slice(0, 6).toUpperCase()}`,
+              order_code: job.source_kind === "print_later" ? job.order_code : null,
+              copies: job.copies,
+              payment_status: job.payment_status,
+            });
+          }
+        });
+      } else {
+        state.printJobs.forEach((job) => notifiedPrintJobIds.add(job.id));
+        hasLoadedPrintQueueOnce = true;
+      }
       renderPrintQueue();
       renderAwaitingPrintQueue();
     } catch (e) {
       console.error(e);
     }
+  }
+
+  const notifiedPrintJobIds = new Set();
+  let hasLoadedPrintQueueOnce = false;
+
+  function playAdminPrintChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      [880, 1174.66].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.12);
+        gain.gain.exponentialRampToValueAtTime(0.12, now + idx * 0.12 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.12 + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.12);
+        osc.stop(now + idx * 0.12 + 0.24);
+      });
+      setTimeout(() => ctx.close().catch(() => {}), 700);
+    } catch (_) {}
+  }
+
+  function notifyNewPrintJob(payload) {
+    if (!payload) return;
+    const key = payload.job_id || payload.print_code;
+    if (key && notifiedPrintJobIds.has(key)) return;
+    if (key) notifiedPrintJobIds.add(key);
+    playAdminPrintChime();
+    const sess = payload.session_code || "PB_SESSION";
+    const pCode = payload.print_code ? `#${payload.print_code}` : "";
+    const ordTag = payload.order_code ? ` (${payload.order_code})` : "";
+    const payLabel = payload.payment_status === "free_mode" ? "Free Mode" : "Đã thanh toán";
+    showToast(`🖨️ ĐƠN IN MỚI • ${sess} ${pCode}${ordTag} • x${payload.copies || 1} bản • ${payLabel}`);
   }
 
   function renderAwaitingPrintQueue() {
@@ -2419,15 +2476,23 @@
       topLine.style.gap = "8px";
       topLine.style.flexWrap = "wrap";
 
+      const awaitSessCode = job.session_code || `PB_${(job.session_token || "").slice(0, 6).toUpperCase()}`;
+      const awaitSessEl = document.createElement("span");
+      awaitSessEl.className = "print-code-badge";
+      awaitSessEl.style.background = "#1A1A1A";
+      awaitSessEl.style.color = "#FFFFFF";
+      awaitSessEl.style.letterSpacing = "0.03em";
+      awaitSessEl.textContent = awaitSessCode;
+
       const custStrong = document.createElement("strong");
       custStrong.style.fontSize = "14px";
-      custStrong.textContent = job.customer_label || `Phiên #${(job.session_token || "").slice(0, 6).toUpperCase()}`;
+      custStrong.textContent = job.customer_label || `Phiên ${awaitSessCode}`;
 
       const amtPill = document.createElement("span");
       amtPill.className = "status-badge pending";
       amtPill.textContent = `⏳ Chờ ${Number(job.price || 0).toLocaleString("vi-VN")}đ (${job.copies} bản)`;
 
-      topLine.append(custStrong, amtPill);
+      topLine.append(awaitSessEl, custStrong, amtPill);
 
       const subLine = document.createElement("div");
       subLine.style.fontSize = "12px";
@@ -2545,14 +2610,33 @@
       topLine.style.gap = "8px";
       topLine.style.flexWrap = "wrap";
 
+      const sessCode = job.session_code || `PB_${(job.session_token || "").slice(0, 6).toUpperCase()}`;
+      const sessBadge = document.createElement("strong");
+      sessBadge.className = "print-code-badge";
+      sessBadge.style.background = "#1A1A1A";
+      sessBadge.style.color = "#FFFFFF";
+      sessBadge.style.fontWeight = "800";
+      sessBadge.style.letterSpacing = "0.03em";
+      sessBadge.textContent = sessCode;
+
       const codeEl = document.createElement("span");
       codeEl.className = "print-code-badge";
       codeEl.textContent = `#${job.print_code}`;
 
-      const sessCode = job.session_code || (job.session_token || "").slice(0, 6).toUpperCase();
+      topLine.append(sessBadge, codeEl);
+
+      if (job.source_kind === "print_later" && job.order_code) {
+        const orderBadge = document.createElement("span");
+        orderBadge.className = "pill";
+        orderBadge.style.fontSize = "11.5px";
+        orderBadge.style.fontWeight = "700";
+        orderBadge.textContent = `🧾 ${job.order_code}`;
+        topLine.appendChild(orderBadge);
+      }
+
       const custEl = document.createElement("strong");
       custEl.style.fontSize = "14px";
-      custEl.textContent = job.customer_label || `Phiên #${sessCode}`;
+      custEl.textContent = job.customer_label || `Phiên ${sessCode}`;
 
       const fmtEl = document.createElement("span");
       fmtEl.className = "pill";
@@ -2565,30 +2649,27 @@
 
       const payEl = document.createElement("span");
       payEl.className = "status-badge paid";
-      const srcTag = job.source_kind === "print_later" && job.order_code
-        ? ` (${job.order_code})`
-        : job.source_kind === "bundled"
-        ? " (Kèm gói)"
-        : "";
+      const srcTag = job.source_kind === "bundled" ? " • Kèm gói" : job.source_kind === "print_later" ? " • Mua thêm" : "";
       payEl.textContent =
         job.payment_status === "free_mode"
           ? "🎁 Free Mode"
-          : `💳 Đã thanh toán${srcTag}`;
+          : `✅ Đã thanh toán${srcTag}`;
 
       const stEl = document.createElement("span");
       stEl.className = `status-badge ${job.status}`;
       stEl.textContent =
         job.status === "pending" ? "⏳ Chờ in" : job.status === "printed" ? "✅ Đã in" : "✕ Đã hủy";
 
-      topLine.append(codeEl, custEl, fmtEl, copiesEl, payEl, stEl);
+      topLine.append(custEl, fmtEl, copiesEl, payEl, stEl);
 
       const subLine = document.createElement("div");
       subLine.style.fontSize = "12px";
       subLine.style.color = "var(--text-muted)";
       subLine.style.marginTop = "4px";
       const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
-      const drvTag = job.drive_file_id ? " • ☁️ Đã đồng bộ Drive" : "";
-      subLine.textContent = `Mã phiên: #${sessCode} • ${job.print_package_name || ""}${drvTag} • 🕒 ${createdFmt}`;
+      const fileLabel = job.drive_file_name || `${sessCode}_final.png`;
+      const drvTag = job.drive_file_id ? " • ☁️ Đã lưu Drive" : "";
+      subLine.textContent = `📄 ${fileLabel}${drvTag}${job.print_package_name ? ` • ${job.print_package_name}` : ""} • 🕒 ${createdFmt}`;
 
       info.append(topLine, subLine);
       left.append(cb, thumb, info);
@@ -2600,7 +2681,7 @@
       dlSingle.className = "btn btn-primary btn-sm";
       dlSingle.href = safeUrl(job.direct_download_url || `/api/admin/print-queue/${encodeURIComponent(job.id)}/download`);
       dlSingle.setAttribute("download", "");
-      dlSingle.textContent = "⬇️ Tải file ảnh in trực tiếp";
+      dlSingle.textContent = "⬇️ Tải ảnh in";
       right.appendChild(dlSingle);
 
       if (job.drive_folder_url) {
@@ -2752,7 +2833,10 @@
         if (msg.type === "packages_updated" || msg.type === "print_packages_updated" || msg.type === "settings_updated") fetchPackages();
         if (msg.type === "tether_updated") fetchTetherStatus();
         if (msg.type === "booth_sessions_updated" || msg.type === "order_paid") fetchBoothSessions();
-        if (msg.type === "print_queue_updated") fetchPrintQueue();
+        if (msg.type === "print_queue_updated") {
+          if (msg.notify) notifyNewPrintJob(msg);
+          fetchPrintQueue();
+        }
       } catch (_) {}
     };
   }
@@ -2792,7 +2876,7 @@
           fetchPrintQueue();
           fetchBoothSessions();
         }
-      }, 5000);
+      }, 4000);
     }
   }
 

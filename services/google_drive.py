@@ -41,9 +41,25 @@ def get_drive_root_folder_id() -> str:
     )
 
 
+def format_session_code(session_token: str) -> str:
+    """
+    Build canonical short uppercase session_code prefixed with `PB_`, e.g. `PB_A1B2C3`.
+    """
+    raw = (session_token or "").strip().upper()
+    if raw.startswith("PB_"):
+        tail = re.sub(r"[^A-Z0-9]", "", raw[3:])[:8]
+        return f"PB_{tail}" if tail else "PB_SESSION"
+    clean = re.sub(r"[^A-Z0-9]", "", raw)
+    if not clean:
+        return "PB_SESSION"
+    if clean.startswith("PB") and len(clean) >= 8:
+        return f"PB_{clean[2:8]}"
+    return f"PB_{clean[:6]}"
+
+
 def build_drive_folder_name(customer_class: str, customer_name: str, session_token: str) -> str:
-    """Build clean Drive subfolder name: `{session_code}_{customer_class}_{customer_name}`."""
-    code_part = re.sub(r"[^A-Za-z0-9]", "", (session_token or "").strip())[:12].upper() or "SESSION"
+    """Build clean Drive subfolder name starting with `session_code`: `{session_code}_{class}_{name}`."""
+    code_part = format_session_code(session_token)
     cls_part = _sanitize_segment(customer_class, fallback="", max_len=24).upper()
     name_part = _sanitize_segment(customer_name, fallback="Khach", max_len=36)
     if cls_part:
@@ -58,14 +74,18 @@ def build_drive_filename(
     ext: str,
 ) -> str:
     """
-    Build clean filename strictly following `{session_code}_{ten_nhom}_{loai_file}.{ext}`
-    with all Vietnamese accents & special characters removed.
+    Build canonical Google Drive filename starting strictly with `{session_code}`:
+      - Original photos:  `{session_code}_raw_1.jpg`, `{session_code}_raw_2.jpg`, ...
+      - Final composite:  `{session_code}_final.png`
+      - Video:            `{session_code}_video.mp4`
+      - Paired strip:     `{session_code}_print_paired.png`
     """
-    code_part = re.sub(r"[^A-Za-z0-9]", "", (session_code or "").strip())[:12].upper() or "SESSION"
-    name_part = _sanitize_segment(group_name, fallback="Khach", max_len=36)
+    code_part = format_session_code(session_code)
     type_part = re.sub(r"[^A-Za-z0-9_]", "", (file_type or "file").strip().lower())[:28] or "file"
     clean_ext = re.sub(r"[^A-Za-z0-9]", "", (ext or "jpg").lstrip(".").lower())[:8] or "jpg"
-    return f"{code_part}_{name_part}_{type_part}.{clean_ext}"
+    if clean_ext == "jpeg":
+        clean_ext = "jpg"
+    return f"{code_part}_{type_part}.{clean_ext}"
 
 
 def build_drive_view_url(file_id: str) -> str:
@@ -289,53 +309,62 @@ def upload_session_to_google_drive(
         )
         uploaded_files: List[str] = []
         composite_file_id = ""
+        composite_file_name = ""
         video_file_id = ""
+        video_file_name = ""
         original_entries: List[Dict[str, str]] = []
+        sess_code = format_session_code(session_token)
 
-        # 1. Master 300 DPI Lossless Composite PNG
+        # 1. Master 300 DPI Lossless Composite PNG: `{session_code}_final.png`
         if composed_png_bytes:
-            cname = build_drive_filename(session_token, group_label, "anh_ghep", "png")
+            cname = build_drive_filename(sess_code, group_label, "final", "png")
             composite_file_id = _upload_bytes(service, cname, composed_png_bytes, "image/png", session_folder_id)
+            composite_file_name = cname
             uploaded_files.append(cname)
 
         # 2. Paired 1200x1800 strip print PNG (if strip_2x6 & printing included)
         if paired_strip_png_bytes:
-            pname = build_drive_filename(session_token, group_label, "in_ghep_doi", "png")
+            pname = build_drive_filename(sess_code, group_label, "print_paired", "png")
             _upload_bytes(service, pname, paired_strip_png_bytes, "image/png", session_folder_id)
             uploaded_files.append(pname)
 
-        # 3. Process Video (MP4 preferred, else GIF)
+        # 3. Process Video: `{session_code}_video.mp4` (or `.gif` fallback)
         if process_video_path and process_video_path.exists():
             ext = process_video_path.suffix.lower().lstrip(".") or "mp4"
             vmime = "video/mp4" if ext == "mp4" else "image/gif"
-            vname = build_drive_filename(session_token, group_label, "video", ext)
+            vname = build_drive_filename(sess_code, group_label, "video", ext)
             video_file_id = _upload_bytes(service, vname, process_video_path.read_bytes(), vmime, session_folder_id)
+            video_file_name = vname
             uploaded_files.append(vname)
 
-        # 4. Any original photos not already uploaded during capture
+        # 4. Original photos not yet uploaded during capture: `{session_code}_raw_1.jpg`, `_raw_2.jpg`, ...
         valid_originals = [p for p in (original_photo_paths or []) if p and p.exists()]
         for idx, p in enumerate(valid_originals, start=1):
             if p.name in already_set:
                 continue
             ext = p.suffix.lower().lstrip(".") or "jpg"
             mime = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
-            oname = build_drive_filename(session_token, group_label, f"goc_{idx:02d}", ext)
+            oname = build_drive_filename(sess_code, group_label, f"raw_{idx}", ext)
             fid = _upload_bytes(service, oname, p.read_bytes(), mime, session_folder_id)
             uploaded_files.append(oname)
             original_entries.append({
                 "local_filename": p.name,
+                "file_name": oname,
                 "drive_filename": oname,
                 "file_id": fid,
                 "view_url": build_drive_view_url(fid),
             })
 
         return {
+            "session_code": sess_code,
             "folder_id": session_folder_id,
             "folder_name": build_drive_folder_name(customer_class, customer_name, session_token),
             "folder_url": build_drive_folder_url(session_folder_id),
             "composite_file_id": composite_file_id,
+            "composite_file_name": composite_file_name,
             "composite_url": build_drive_view_url(composite_file_id),
             "video_file_id": video_file_id,
+            "video_file_name": video_file_name,
             "video_url": build_drive_view_url(video_file_id),
             "original_files": original_entries,
             "uploaded_files": uploaded_files,

@@ -217,7 +217,9 @@ class BoothSession(Base):
     drive_folder_id = Column(String(255), nullable=True)
     drive_folder_url = Column(String(1000), nullable=True)
     drive_composite_file_id = Column(String(255), nullable=True)
+    drive_composite_filename = Column(String(255), nullable=True)
     drive_video_file_id = Column(String(255), nullable=True)
+    drive_video_filename = Column(String(255), nullable=True)
     drive_original_files_json = Column(Text, nullable=True)
     frame_id = Column(String(64), nullable=True)
     filter_preset = Column(String(32), default="original", nullable=False)
@@ -278,6 +280,7 @@ class PrintJob(Base):
     image_url = Column(String(1000), nullable=False)
     filename = Column(String(255), nullable=True)
     drive_file_id = Column(String(255), nullable=True)
+    drive_file_name = Column(String(255), nullable=True)
     drive_file_url = Column(String(1000), nullable=True)
     format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
     copies = Column(Integer, default=1, nullable=False)
@@ -322,13 +325,16 @@ def init_db() -> None:
         ("sessions", "drive_folder_id", "ALTER TABLE sessions ADD COLUMN drive_folder_id VARCHAR(255)"),
         ("sessions", "drive_folder_url", "ALTER TABLE sessions ADD COLUMN drive_folder_url VARCHAR(1000)"),
         ("sessions", "drive_composite_file_id", "ALTER TABLE sessions ADD COLUMN drive_composite_file_id VARCHAR(255)"),
+        ("sessions", "drive_composite_filename", "ALTER TABLE sessions ADD COLUMN drive_composite_filename VARCHAR(255)"),
         ("sessions", "drive_video_file_id", "ALTER TABLE sessions ADD COLUMN drive_video_file_id VARCHAR(255)"),
+        ("sessions", "drive_video_filename", "ALTER TABLE sessions ADD COLUMN drive_video_filename VARCHAR(255)"),
         ("sessions", "drive_original_files_json", "ALTER TABLE sessions ADD COLUMN drive_original_files_json TEXT"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
         ("print_jobs", "payment_status", "ALTER TABLE print_jobs ADD COLUMN payment_status VARCHAR(24) NOT NULL DEFAULT 'paid'"),
         ("print_jobs", "drive_file_id", "ALTER TABLE print_jobs ADD COLUMN drive_file_id VARCHAR(255)"),
+        ("print_jobs", "drive_file_name", "ALTER TABLE print_jobs ADD COLUMN drive_file_name VARCHAR(255)"),
         ("print_jobs", "drive_file_url", "ALTER TABLE print_jobs ADD COLUMN drive_file_url VARCHAR(1000)"),
     ]
     try:
@@ -2083,9 +2089,11 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
             orig_files = []
     except Exception:
         orig_files = []
+    sess_code = f"PB_{(s.session_token or '')[:6].upper()}" if s.session_token else "PB_SESSION"
     return {
         "id": s.id,
         "session_token": s.session_token,
+        "session_code": sess_code,
         "status": s.status,
         "user_id": s.user_id or "",
         "customer_name": getattr(s, "customer_name", None) or "",
@@ -2098,7 +2106,9 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "drive_folder_id": getattr(s, "drive_folder_id", None) or "",
         "drive_folder_url": getattr(s, "drive_folder_url", None) or "",
         "drive_composite_file_id": getattr(s, "drive_composite_file_id", None) or "",
+        "drive_composite_filename": getattr(s, "drive_composite_filename", None) or f"{sess_code}_final.png",
         "drive_video_file_id": getattr(s, "drive_video_file_id", None) or "",
+        "drive_video_filename": getattr(s, "drive_video_filename", None) or f"{sess_code}_video.mp4",
         "drive_original_files": orig_files,
         "frame_id": s.frame_id or "",
         "filter_preset": s.filter_preset or "original",
@@ -2253,28 +2263,35 @@ def set_booth_session_drive(
     drive_folder_id: Optional[str] = None,
     drive_folder_url: Optional[str] = None,
     drive_composite_file_id: Optional[str] = None,
+    drive_composite_filename: Optional[str] = None,
     drive_video_file_id: Optional[str] = None,
+    drive_video_filename: Optional[str] = None,
     append_original_files: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
         if not row:
             return None
+        sess_code = f"PB_{(row.session_token or '')[:6].upper()}"
         if drive_folder_id:
             row.drive_folder_id = drive_folder_id.strip()
         if drive_folder_url:
             row.drive_folder_url = drive_folder_url.strip()
         if drive_composite_file_id:
             clean_comp_id = drive_composite_file_id.strip()
+            comp_fname = (drive_composite_filename or "").strip() or f"{sess_code}_final.png"
             row.drive_composite_file_id = clean_comp_id
+            row.drive_composite_filename = comp_fname
             comp_url = f"https://drive.google.com/file/d/{clean_comp_id}/view"
-            # Automatically backfill drive_file_id onto all existing PrintJobs for this session (e.g. bundled prints)
+            # Automatically backfill drive_file_id & drive_file_name onto all existing PrintJobs for this session
             linked_jobs = db.query(PrintJob).filter(PrintJob.session_token == session_token).all()
             for pj in linked_jobs:
                 pj.drive_file_id = clean_comp_id
+                pj.drive_file_name = comp_fname
                 pj.drive_file_url = comp_url
         if drive_video_file_id:
             row.drive_video_file_id = drive_video_file_id.strip()
+            row.drive_video_filename = (drive_video_filename or "").strip() or f"{sess_code}_video.mp4"
         if append_original_files:
             try:
                 existing = json.loads(row.drive_original_files_json or "[]")
@@ -2395,6 +2412,7 @@ def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
         "image_url": j.image_url,
         "filename": j.filename or "",
         "drive_file_id": getattr(j, "drive_file_id", None) or "",
+        "drive_file_name": getattr(j, "drive_file_name", None) or f"PB_{(j.session_token or '')[:6].upper()}_final.png",
         "drive_file_url": getattr(j, "drive_file_url", None) or "",
         "format_type": j.format_type or "sheet_4x6",
         "copies": max(1, min(20, int(j.copies or 1))),
@@ -2467,10 +2485,13 @@ def create_print_job(
 
         resolved_drive_id = (drive_file_id or "").strip()
         resolved_drive_url = (drive_file_url or "").strip()
+        resolved_drive_name = f"PB_{(session_token or '')[:6].upper()}_final.png"
         if not resolved_drive_id:
             bs_row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
             if bs_row and getattr(bs_row, "drive_composite_file_id", None):
                 resolved_drive_id = bs_row.drive_composite_file_id.strip()
+            if bs_row and getattr(bs_row, "drive_composite_filename", None):
+                resolved_drive_name = bs_row.drive_composite_filename.strip()
         if resolved_drive_id and not resolved_drive_url:
             resolved_drive_url = f"https://drive.google.com/file/d/{resolved_drive_id}/view"
 
@@ -2484,6 +2505,7 @@ def create_print_job(
             image_url=image_url,
             filename=filename or None,
             drive_file_id=resolved_drive_id or None,
+            drive_file_name=resolved_drive_name,
             drive_file_url=resolved_drive_url or None,
             format_type=fmt,
             copies=clamped_copies,

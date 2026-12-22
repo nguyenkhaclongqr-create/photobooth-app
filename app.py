@@ -48,6 +48,7 @@ from services.compositor import (
 from services.google_drive import (
     build_drive_view_url,
     download_drive_file_bytes,
+    format_session_code,
     upload_session_to_google_drive,
     upload_single_file_to_drive,
 )
@@ -1141,7 +1142,7 @@ def _upload_booth_original_to_drive_bg(
         res = upload_single_file_to_drive(
             session_code=session_token,
             group_name=group_name,
-            file_type=f"goc_{shot_index:02d}",
+            file_type=f"raw_{shot_index}",
             file_bytes=file_bytes,
             ext=ext,
             mime_type=mime_type,
@@ -1155,6 +1156,7 @@ def _upload_booth_original_to_drive_bg(
                 drive_folder_url=res.get("folder_url"),
                 append_original_files=[{
                     "local_filename": local_filename,
+                    "file_name": res["filename"],
                     "drive_filename": res["filename"],
                     "file_id": res["file_id"],
                     "view_url": res["view_url"],
@@ -1227,7 +1229,7 @@ async def api_tether_upload_photo(
                 _upload_tether_asset_to_drive_bg,
                 target_sid,
                 meta.get("label") or target_sid,
-                f"goc_{total_now:02d}",
+                f"raw_{total_now}",
                 saved_bytes,
                 "jpg",
                 "image/jpeg",
@@ -1284,7 +1286,7 @@ async def api_tether_upload_photo(
                         _upload_tether_asset_to_drive_bg,
                         target_sid,
                         meta.get("label") or target_sid,
-                        "anh_ghep",
+                        "final",
                         out_path.read_bytes(),
                         out_path.suffix.lstrip(".") or "png",
                         "image/png" if out_path.suffix.lower() == ".png" else "image/jpeg",
@@ -2700,7 +2702,20 @@ def _apply_verified_order_payment(
         confirmed_pj = confirm_print_job_payment(linked_pj["id"])
         if confirmed_pj:
             print_code = confirmed_pj["print_code"]
-            _broadcast_event("print_queue_updated", {"print_code": print_code})
+            enriched_pj = _enrich_print_job(confirmed_pj)
+            _broadcast_event(
+                "print_queue_updated",
+                {
+                    "notify": True,
+                    "print_code": print_code,
+                    "session_code": enriched_pj["session_code"],
+                    "order_code": enriched_pj.get("order_code") or "",
+                    "copies": enriched_pj["copies"],
+                    "customer_label": enriched_pj["customer_label"],
+                    "drive_file_name": enriched_pj["drive_file_name"],
+                    "payment_status": enriched_pj["payment_status"],
+                },
+            )
             unlocked_type = "print_job"
 
     _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
@@ -3644,7 +3659,9 @@ def _archive_session_to_drive_bg(
                 drive_folder_id=res["folder_id"],
                 drive_folder_url=res["folder_url"],
                 drive_composite_file_id=res.get("composite_file_id") or None,
+                drive_composite_filename=res.get("composite_file_name") or None,
                 drive_video_file_id=res.get("video_file_id") or None,
+                drive_video_filename=res.get("video_file_name") or None,
                 append_original_files=res.get("original_files") or None,
             )
             _broadcast_event("booth_sessions_updated", {"session_token": session_token})
@@ -3852,7 +3869,20 @@ async def api_complete_booth_session(
             order_code=completed_bs.get("order_code") or "",
             payment_status="paid" if pricing_on else "free_mode",
         )
-        _broadcast_event("print_queue_updated", {"print_code": auto_print_job["print_code"]})
+        enriched_auto_pj = _enrich_print_job(auto_print_job)
+        _broadcast_event(
+            "print_queue_updated",
+            {
+                "notify": True,
+                "print_code": auto_print_job["print_code"],
+                "session_code": enriched_auto_pj["session_code"],
+                "order_code": enriched_auto_pj.get("order_code") or "",
+                "copies": enriched_auto_pj["copies"],
+                "customer_label": enriched_auto_pj["customer_label"],
+                "drive_file_name": enriched_auto_pj["drive_file_name"],
+                "payment_status": enriched_auto_pj["payment_status"],
+            },
+        )
 
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
@@ -3951,9 +3981,10 @@ def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
     cls_str = (bs.get("customer_class") if bs else "") or ""
     name_str = (bs.get("customer_name") if bs else "") or ""
     tok = (job.get("session_token") or "").strip()
-    session_code = tok[:6].upper() if tok else ""
-    customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên #{session_code}"
+    session_code = format_session_code(tok)
+    customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên {session_code}"
     drive_fid = (job.get("drive_file_id") or "") or ((bs.get("drive_composite_file_id") if bs else "") or "")
+    drive_fname = (job.get("drive_file_name") or "") or ((bs.get("drive_composite_filename") if bs else "") or f"{session_code}_final.png")
     drive_file_url = (job.get("drive_file_url") or "") or build_drive_view_url(drive_fid)
     ord_code = (job.get("order_code") or "").strip().upper()
     source_kind = "print_later" if ord_code.startswith("PR") else "bundled"
@@ -3965,6 +3996,7 @@ def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
         "customer_label": customer_label,
         "drive_folder_url": (bs.get("drive_folder_url") if bs else "") or "",
         "drive_file_id": drive_fid,
+        "drive_file_name": drive_fname,
         "drive_file_url": drive_file_url,
         "thumb_url": f"/api/admin/print-queue/{job['id']}/preview",
         "direct_download_url": f"/api/admin/print-queue/{job['id']}/download",
@@ -4123,7 +4155,20 @@ async def api_admin_confirm_print_job_payment(
     confirmed = confirm_print_job_payment(job_id)
     if not confirmed:
         raise HTTPException(status_code=404, detail="Không thể xác nhận thanh toán cho đơn in.")
-    _broadcast_event("print_queue_updated", {"print_code": confirmed["print_code"]})
+    enriched_conf = _enrich_print_job(confirmed)
+    _broadcast_event(
+        "print_queue_updated",
+        {
+            "notify": True,
+            "print_code": confirmed["print_code"],
+            "session_code": enriched_conf["session_code"],
+            "order_code": enriched_conf.get("order_code") or "",
+            "copies": enriched_conf["copies"],
+            "customer_label": enriched_conf["customer_label"],
+            "drive_file_name": enriched_conf["drive_file_name"],
+            "payment_status": enriched_conf["payment_status"],
+        },
+    )
     _broadcast_event("booth_sessions_updated", {"session_token": confirmed["session_token"]})
     return {
         "ok": True,
@@ -4266,14 +4311,14 @@ async def api_admin_download_single_print_job(
     except Exception as exc:
         raise HTTPException(status_code=404, detail=f"Không thể tải ảnh gốc của đơn in: {exc}")
 
-    code = job["print_code"]
+    sess_code = format_session_code(job.get("session_token") or "")
     copies = max(1, min(20, int(job.get("copies") or 1)))
     if job.get("format_type") == "strip_2x6":
         png_bytes = await asyncio.to_thread(render_paired_strip_png_bytes, raw_bytes, 300)
-        fname = f"{code}_strip_paired_x{copies}.png"
+        fname = f"{sess_code}_print_paired_x{copies}.png"
     else:
         png_bytes = await asyncio.to_thread(render_sheet_4x6_png_bytes, raw_bytes, 300)
-        fname = f"{code}_4x6_x{copies}.png"
+        fname = f"{sess_code}_final.png"
 
     return StreamingResponse(
         BytesIO(png_bytes),
