@@ -405,35 +405,59 @@
         dlLink.textContent = "⬇️ Tải ảnh gốc siêu nét";
         content.appendChild(dlLink);
 
-        if (processVideoDl) {
-          const vidLink = document.createElement("a");
-          vidLink.className = "btn-gif";
-          vidLink.style.marginBottom = "10px";
-          vidLink.href = processVideoDl;
-          vidLink.setAttribute("download", "");
-          vidLink.textContent = "🎬 Tải video quá trình chụp";
-          content.appendChild(vidLink);
+        const vidSlot = document.createElement("div");
+        content.appendChild(vidSlot);
+
+        function renderVideoLinks(d) {
+          vidSlot.replaceChildren();
+          const pVid = safeUrl(d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
+          const mDl = safeUrl(d.mp4_download_url);
+          const gDl = safeUrl(d.gif_download_url);
+          if (pVid) {
+            const vidLink = document.createElement("a");
+            vidLink.className = "btn-gif";
+            vidLink.style.marginBottom = "10px";
+            vidLink.href = pVid;
+            vidLink.setAttribute("download", "");
+            vidLink.textContent = "🎬 Tải video quá trình chụp";
+            vidSlot.appendChild(vidLink);
+          }
+          if (mDl && gDl) {
+            const gifLink = document.createElement("a");
+            gifLink.className = "btn-gif";
+            gifLink.style.marginBottom = "10px";
+            gifLink.href = gDl;
+            gifLink.setAttribute("download", "");
+            gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
+            vidSlot.appendChild(gifLink);
+          }
+          return Boolean(pVid);
         }
 
-        if (mp4DlUrl && gifDlUrl) {
-          const gifLink = document.createElement("a");
-          gifLink.className = "btn-gif";
-          gifLink.style.marginBottom = "10px";
-          gifLink.href = gifDlUrl;
-          gifLink.setAttribute("download", "");
-          gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
-          content.appendChild(gifLink);
-        }
+        const hasVidNow = renderVideoLinks(data);
+        if (!hasVidNow && data.video_processing) {
+          const pendingVid = document.createElement("div");
+          pendingVid.className = "expiry-badge";
+          pendingVid.style.marginBottom = "10px";
+          pendingVid.textContent = "🎬 Video quá trình chụp đang hoàn thiện (tự hiện sau vài giây)...";
+          vidSlot.appendChild(pendingVid);
 
-        const driveFolderUrl = safeUrl(data.drive_folder_url);
-        if (driveFolderUrl) {
-          const drvLink = document.createElement("a");
-          drvLink.className = "btn-gif";
-          drvLink.href = driveFolderUrl;
-          drvLink.target = "_blank";
-          drvLink.rel = "noopener";
-          drvLink.textContent = "☁️ Xem toàn bộ ảnh gốc & video trên Google Drive";
-          content.appendChild(drvLink);
+          let vidTries = 0;
+          const vidPoller = setInterval(async () => {
+            vidTries += 1;
+            if (vidTries > 12) {
+              clearInterval(vidPoller);
+              return;
+            }
+            try {
+              const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}`, { cache: "no-store" });
+              if (!vr.ok) return;
+              const vd = await vr.json();
+              if (renderVideoLinks(vd)) {
+                clearInterval(vidPoller);
+              }
+            } catch (_) {}
+          }, 2500);
         }
 
         // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)

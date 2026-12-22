@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import threading
 import time
 import uuid
 import zipfile
@@ -49,6 +50,7 @@ from services.google_drive import (
     build_drive_view_url,
     download_drive_file_bytes,
     format_session_code,
+    is_google_drive_configured,
     upload_session_to_google_drive,
     upload_single_file_to_drive,
 )
@@ -135,7 +137,9 @@ from services.database import (
     set_tether_session_composed,
     set_tether_session_drive,
     set_tether_session_video,
+    update_booth_session_media,
     update_booth_session_package,
+    update_db_export_media,
     update_db_frame,
     update_db_package,
     update_db_print_package,
@@ -2645,6 +2649,9 @@ async def api_admin_confirm_order_payment(
     return res
 
 
+_payment_settlement_lock = threading.Lock()
+
+
 def _apply_verified_order_payment(
     order_code: str,
     received_amount: int,
@@ -2653,81 +2660,93 @@ def _apply_verified_order_payment(
 ) -> Dict[str, Any]:
     """
     Shared idempotent payment settlement helper for SePay & PayOS webhooks.
-    - Deduplicates transactions by `referenceCode` / `id` (`provider_tx_id`).
+    - Serialized with `_payment_settlement_lock` + atomic DB conditional update so concurrent webhooks
+      for the same bank transaction `referenceCode`/`id` can NEVER create duplicate print jobs or alerts.
     - Verifies `received_amount >= order.amount`.
     - Unlocks BoothSession (`PB...`) or PrintJob (`PR...` -> assigns `#Pxx` & pushes to Admin Print Queue).
     """
     clean_tx = (tx_id or "").strip()
-    if clean_tx and is_payment_tx_processed(clean_tx):
-        return {"success": True, "ok": True, "duplicate": True, "matched": True, "reference_code": clean_tx}
+    with _payment_settlement_lock:
+        if clean_tx and is_payment_tx_processed(clean_tx):
+            return {"success": True, "ok": True, "duplicate": True, "matched": True, "reference_code": clean_tx}
 
-    order = get_order_by_code(order_code)
-    if not order:
-        return {"success": True, "ok": True, "matched": False, "detail": "Không khớp đơn hàng nào."}
+        order = get_order_by_code(order_code)
+        if not order:
+            return {"success": True, "ok": True, "matched": False, "detail": "Không khớp đơn hàng nào."}
 
-    if order.get("status") == "paid":
-        return {"success": True, "ok": True, "matched": True, "already_paid": True, "order_code": order["order_code"]}
+        if order.get("status") == "paid":
+            return {"success": True, "ok": True, "matched": True, "already_paid": True, "order_code": order["order_code"]}
 
-    if int(received_amount) < int(order["amount"]):
+        if int(received_amount) < int(order["amount"]):
+            return {
+                "success": True,
+                "ok": True,
+                "matched": True,
+                "underpaid": True,
+                "order_code": order["order_code"],
+                "expected_amount": int(order["amount"]),
+                "received_amount": int(received_amount),
+                "detail": f"Số tiền chuyển ({received_amount}đ) nhỏ hơn giá trị đơn ({order['amount']}đ).",
+            }
+
+        updated = mark_order_paid(
+            order_code=order["order_code"],
+            received_amount=received_amount,
+            provider=provider,
+            provider_tx_id=clean_tx,
+        )
+        if not updated:
+            return {
+                "success": True,
+                "ok": True,
+                "duplicate": True,
+                "matched": True,
+                "order_code": order["order_code"],
+                "detail": "Giao dịch đã được xử lý trước đó.",
+            }
+
+        unlocked_type = "order"
+        print_code = ""
+        linked_bs = get_booth_session_by_order_code(updated["order_code"])
+        if linked_bs:
+            confirm_booth_session_payment(linked_bs["session_token"], updated["order_code"])
+            _broadcast_event("booth_sessions_updated", {"session_token": linked_bs["session_token"]})
+            unlocked_type = "booth_session"
+
+        linked_pj = get_print_job_by_order_code(updated["order_code"])
+        if linked_pj:
+            was_already_paid = linked_pj.get("payment_status") == "paid"
+            confirmed_pj = confirm_print_job_payment(linked_pj["id"], payment_tx_id=clean_tx)
+            if confirmed_pj:
+                print_code = confirmed_pj["print_code"]
+                if not was_already_paid:
+                    enriched_pj = _enrich_print_job(confirmed_pj)
+                    _broadcast_event(
+                        "print_queue_updated",
+                        {
+                            "notify": True,
+                            "job_id": confirmed_pj["id"],
+                            "print_code": print_code,
+                            "session_code": enriched_pj["session_code"],
+                            "order_code": enriched_pj.get("order_code") or "",
+                            "copies": enriched_pj["copies"],
+                            "customer_label": enriched_pj["customer_label"],
+                            "drive_file_name": enriched_pj["drive_file_name"],
+                            "payment_status": enriched_pj["payment_status"],
+                        },
+                    )
+                unlocked_type = "print_job"
+
+        _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
         return {
             "success": True,
             "ok": True,
             "matched": True,
-            "underpaid": True,
-            "order_code": order["order_code"],
-            "expected_amount": int(order["amount"]),
-            "received_amount": int(received_amount),
-            "detail": f"Số tiền chuyển ({received_amount}đ) nhỏ hơn giá trị đơn ({order['amount']}đ).",
+            "order_code": updated["order_code"],
+            "status": updated["status"],
+            "unlocked_type": unlocked_type,
+            "print_code": print_code,
         }
-
-    updated = mark_order_paid(
-        order_code=order["order_code"],
-        received_amount=received_amount,
-        provider=provider,
-        provider_tx_id=clean_tx,
-    )
-    if not updated:
-        return {"success": True, "ok": False, "matched": True, "detail": "Không thể xác nhận thanh toán cho đơn hàng."}
-
-    unlocked_type = "order"
-    print_code = ""
-    linked_bs = get_booth_session_by_order_code(updated["order_code"])
-    if linked_bs:
-        confirm_booth_session_payment(linked_bs["session_token"], updated["order_code"])
-        _broadcast_event("booth_sessions_updated", {"session_token": linked_bs["session_token"]})
-        unlocked_type = "booth_session"
-
-    linked_pj = get_print_job_by_order_code(updated["order_code"])
-    if linked_pj:
-        confirmed_pj = confirm_print_job_payment(linked_pj["id"])
-        if confirmed_pj:
-            print_code = confirmed_pj["print_code"]
-            enriched_pj = _enrich_print_job(confirmed_pj)
-            _broadcast_event(
-                "print_queue_updated",
-                {
-                    "notify": True,
-                    "print_code": print_code,
-                    "session_code": enriched_pj["session_code"],
-                    "order_code": enriched_pj.get("order_code") or "",
-                    "copies": enriched_pj["copies"],
-                    "customer_label": enriched_pj["customer_label"],
-                    "drive_file_name": enriched_pj["drive_file_name"],
-                    "payment_status": enriched_pj["payment_status"],
-                },
-            )
-            unlocked_type = "print_job"
-
-    _broadcast_event("order_paid", {"order_code": updated["order_code"], "frame_id": updated["frame_id"]})
-    return {
-        "success": True,
-        "ok": True,
-        "matched": True,
-        "order_code": updated["order_code"],
-        "status": updated["status"],
-        "unlocked_type": unlocked_type,
-        "print_code": print_code,
-    }
 
 
 @app.post("/api/webhooks/sepay")
@@ -2951,10 +2970,13 @@ def _render_and_upload_export_sync(
     target_h: int,
     is_strip: bool,
     always_mp4: bool,
+    defer_heavy_media: bool = False,
 ) -> Dict[str, Any]:
     """
-    Runs heavy Pillow composition, GIF/FFmpeg MP4 encoding, and Cloudinary uploads off the asyncio event loop
-    so SePay webhooks, /health, and 3s payment polling stay instant under 30-50 concurrent groups on Render.
+    Runs Pillow composition off the asyncio event loop.
+    When `defer_heavy_media=True` (Kiosk Screen 7 -> Screen 8), returns IMMEDIATELY after composing
+    the 300 DPI framed photo (< 0.8s) so FFmpeg video encoding, Cloudinary sync & Google Drive upload
+    never block the customer UI transition!
     """
     export_id = uuid.uuid4().hex[:10]
     export_id, output_path = compose_photobooth_image(
@@ -2975,6 +2997,20 @@ def _render_and_upload_export_sync(
     print_sheet_path = None
     if is_strip:
         print_sheet_path = compose_strip_double_sheet(output_path, export_id=export_id, dpi=300)
+
+    if defer_heavy_media:
+        return {
+            "export_id": export_id,
+            "output_path": output_path,
+            "print_sheet_path": print_sheet_path,
+            "gif_path": None,
+            "mp4_path": None,
+            "cloud_img_url": "",
+            "cloud_img_pid": "",
+            "cloud_ps_url": "",
+            "cloud_gif_url": "",
+            "cloud_mp4_url": "",
+        }
 
     gif_path = compose_boomerang_gif(
         photo_paths=photo_paths,
@@ -3633,8 +3669,13 @@ def _archive_session_to_drive_bg(
     process_video_path: Optional[Path],
     original_photo_paths: List[Path],
 ) -> None:
-    """Background task: upload composite PNG, MP4 video & remaining originals to GOOGLE_DRIVE_FOLDER_ID & save IDs to DB."""
+    """Background task: upload composite PNG, MP4 video & remaining originals to GOOGLE_DRIVE_FOLDER_ID (3x retry) & persist status."""
+    import logging
+    drv_log = logging.getLogger("photobooth.google_drive")
+    if not is_google_drive_configured():
+        return
     try:
+        set_booth_session_drive(session_token=session_token, drive_upload_status="pending")
         bs = get_booth_session(session_token)
         existing_folder_id = (bs.get("drive_folder_id") if bs else "") or ""
         already_local = [
@@ -3653,7 +3694,7 @@ def _archive_session_to_drive_bg(
             existing_folder_id=existing_folder_id,
             already_uploaded_originals=already_local,
         )
-        if res and res.get("folder_id"):
+        if res and res.get("folder_id") and res.get("composite_file_id"):
             set_booth_session_drive(
                 session_token=session_token,
                 drive_folder_id=res["folder_id"],
@@ -3663,14 +3704,143 @@ def _archive_session_to_drive_bg(
                 drive_video_file_id=res.get("video_file_id") or None,
                 drive_video_filename=res.get("video_file_name") or None,
                 append_original_files=res.get("original_files") or None,
+                drive_upload_status="uploaded",
             )
             _broadcast_event("booth_sessions_updated", {"session_token": session_token})
             _broadcast_event("print_queue_updated")
+        else:
+            set_booth_session_drive(session_token=session_token, drive_upload_status="failed")
+            _broadcast_event("print_queue_updated")
+            drv_log.warning("Google Drive upload returned incomplete result for session %s; marked failed.", session_token)
     except Exception as exc:
-        import logging
-        logging.getLogger("photobooth.google_drive").warning(
-            "Background session Drive archive failed (%s): %s", session_token, exc
+        try:
+            set_booth_session_drive(session_token=session_token, drive_upload_status="failed")
+        except Exception:
+            pass
+        drv_log.warning("Background session Drive archive failed (%s): %s", session_token, exc)
+
+
+def _finalize_session_media_bg(
+    *,
+    session_token: str,
+    export_id: str,
+    output_path: Path,
+    print_sheet_path: Optional[Path],
+    photo_paths: List[Path],
+    frame_name: str,
+    photo_filter: str,
+    footer_text: str,
+    customer_class: str,
+    customer_name: str,
+    lossless_png_bytes: bytes,
+    paired_strip_png_bytes: Optional[bytes],
+) -> None:
+    """
+    Fully non-blocking background media finalizer for Kiosk Screen 7 -> Screen 8:
+    1. Encodes Boomerang GIF & FFmpeg MP4 video off the HTTP request path.
+    2. Syncs composite/GIF/MP4 to Cloudinary (if configured) & updates DB.
+    3. Uploads `{session_code}_final.png`, `{session_code}_video.mp4` & `{session_code}_raw_{i}.jpg`
+       to Google Drive with up to 3 automatic retries and records `drive_upload_status`.
+    """
+    import logging
+    bg_log = logging.getLogger("photobooth.media_bg")
+    gif_path = None
+    mp4_path = None
+    try:
+        gif_path = compose_boomerang_gif(
+            photo_paths=photo_paths,
+            export_id=export_id,
+            photo_filter=photo_filter,
+            footer_text=footer_text,
+            frame_name=frame_name or "PHOTOBOOTH",
         )
+    except Exception as exc:
+        bg_log.warning("Background GIF generation failed (%s): %s", session_token, exc)
+
+    try:
+        mp4_path = compose_loop_mp4_if_ffmpeg(
+            photo_paths=photo_paths,
+            export_id=export_id,
+            photo_filter=photo_filter,
+        )
+    except Exception as exc:
+        bg_log.warning("Background FFmpeg MP4 generation failed (%s): %s", session_token, exc)
+
+    cloud_img_url = ""
+    cloud_img_pid = ""
+    cloud_ps_url = ""
+    cloud_gif_url = ""
+    cloud_mp4_url = ""
+
+    if is_cloudinary_configured():
+        try:
+            if output_path and output_path.exists():
+                ci = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id)
+                if ci and ci.get("secure_url"):
+                    cloud_img_url = ci["secure_url"]
+                    cloud_img_pid = ci.get("public_id", "")
+        except Exception:
+            pass
+        try:
+            if print_sheet_path and print_sheet_path.exists():
+                cp = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}")
+                if cp and cp.get("secure_url"):
+                    cloud_ps_url = cp["secure_url"]
+        except Exception:
+            pass
+        try:
+            if gif_path and gif_path.exists():
+                cg = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id)
+                if cg and cg.get("secure_url"):
+                    cloud_gif_url = cg["secure_url"]
+        except Exception:
+            pass
+        try:
+            if mp4_path and mp4_path.exists():
+                cm = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}")
+                if cm and cm.get("secure_url"):
+                    cloud_mp4_url = cm["secure_url"]
+        except Exception:
+            pass
+
+    final_mp4_url = cloud_mp4_url or (f"/exports/{mp4_path.name}" if (mp4_path and mp4_path.exists()) else "")
+    final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if (gif_path and gif_path.exists()) else "")
+    process_video_url = final_mp4_url or final_gif_url
+    process_video_fname = (
+        mp4_path.name if (mp4_path and mp4_path.exists()) else (gif_path.name if (gif_path and gif_path.exists()) else "")
+    )
+
+    try:
+        update_db_export_media(
+            export_id=export_id,
+            image_url=cloud_img_url or None,
+            cloudinary_public_id=cloud_img_pid or None,
+            print_sheet_url=cloud_ps_url or None,
+            gif_filename=gif_path.name if (gif_path and gif_path.exists()) else None,
+            gif_url=cloud_gif_url or None,
+            mp4_filename=mp4_path.name if (mp4_path and mp4_path.exists()) else None,
+            mp4_url=cloud_mp4_url or None,
+        )
+        update_booth_session_media(
+            session_token=session_token,
+            result_image_url=cloud_img_url or None,
+            process_video_url=process_video_url or None,
+            process_video_filename=process_video_fname or None,
+        )
+        _broadcast_event("booth_sessions_updated", {"session_token": session_token, "media_ready": True})
+    except Exception as exc:
+        bg_log.warning("Background media DB update failed (%s): %s", session_token, exc)
+
+    video_bg_path = mp4_path if (mp4_path and mp4_path.exists()) else (gif_path if (gif_path and gif_path.exists()) else None)
+    _archive_session_to_drive_bg(
+        session_token=session_token,
+        customer_class=customer_class,
+        customer_name=customer_name,
+        lossless_png_bytes=lossless_png_bytes,
+        paired_strip_png_bytes=paired_strip_png_bytes,
+        process_video_path=video_bg_path,
+        original_photo_paths=photo_paths,
+    )
 
 
 @app.post("/api/sessions/{token}/complete")
@@ -3757,6 +3927,7 @@ async def api_complete_booth_session(
         target_h=target_h,
         is_strip=is_strip,
         always_mp4=True,
+        defer_heavy_media=True,
     )
     export_id = rendered["export_id"]
     output_path = rendered["output_path"]
@@ -3770,6 +3941,7 @@ async def api_complete_booth_session(
     cloud_mp4_url = rendered["cloud_mp4_url"]
 
     final_img_url = cloud_img_url or f"/exports/{output_path.name}"
+    proxy_img_url = f"/api/exports/{token}/image"
     final_mp4_url = cloud_mp4_url or (f"/exports/{mp4_path.name}" if (mp4_path and mp4_path.exists()) else "")
     final_gif_url = cloud_gif_url or (f"/exports/{gif_path.name}" if (gif_path and gif_path.exists()) else "")
     process_video_url = final_mp4_url or final_gif_url
@@ -3825,7 +3997,7 @@ async def api_complete_booth_session(
         expires_hours=24,
     )
 
-    # Prepare lossless 300 DPI PNG bytes & schedule background Google Drive upload
+    # Prepare lossless 300 DPI PNG bytes & schedule ALL heavy media (FFmpeg + Cloudinary + Google Drive 3x retry) in background!
     lossless_png_path = EXPORTS_DIR / f"photobooth_{export_id}.png"
     lossless_png_bytes = (
         lossless_png_path.read_bytes()
@@ -3841,16 +4013,20 @@ async def api_complete_booth_session(
         if (is_strip and has_upfront_print)
         else None
     )
-    video_bg_path = mp4_path if (mp4_path and mp4_path.exists()) else (gif_path if (gif_path and gif_path.exists()) else None)
     background_tasks.add_task(
-        _archive_session_to_drive_bg,
-        token,
-        completed_bs.get("customer_class") or "",
-        completed_bs.get("customer_name") or (actor.get("name") or ""),
-        lossless_png_bytes,
-        paired_strip_bytes,
-        video_bg_path,
-        photo_paths,
+        _finalize_session_media_bg,
+        session_token=token,
+        export_id=export_id,
+        output_path=output_path,
+        print_sheet_path=print_sheet_path,
+        photo_paths=photo_paths,
+        frame_name=frame.get("name", "PHOTOBOOTH"),
+        photo_filter=payload.filter,
+        footer_text=payload.footer_text,
+        customer_class=completed_bs.get("customer_class") or "",
+        customer_name=completed_bs.get("customer_name") or (actor.get("name") or ""),
+        lossless_png_bytes=lossless_png_bytes,
+        paired_strip_png_bytes=paired_strip_bytes,
     )
 
     # Auto-enqueue into Admin Print Queue immediately if customer pre-selected & paid for a Print Package upfront!
@@ -3860,7 +4036,7 @@ async def api_complete_booth_session(
         copies_up = max(1, min(20, int((upfront_pp or {}).get("copies") or 1)))
         auto_print_job = create_print_job(
             session_token=token,
-            image_url=final_img_url,
+            image_url=proxy_img_url,
             filename=lossless_png_path.name if lossless_png_path.exists() else output_path.name,
             format_type=fmt_type,
             copies=copies_up,
@@ -3874,6 +4050,7 @@ async def api_complete_booth_session(
             "print_queue_updated",
             {
                 "notify": True,
+                "job_id": auto_print_job["id"],
                 "print_code": auto_print_job["print_code"],
                 "session_code": enriched_auto_pj["session_code"],
                 "order_code": enriched_auto_pj.get("order_code") or "",
@@ -3899,7 +4076,7 @@ async def api_complete_booth_session(
         "footer_text": payload.footer_text,
         "created_at": completed_bs.get("completed_at", ""),
         "expires_at": completed_bs.get("expires_at", ""),
-        "image_url": final_img_url,
+        "image_url": proxy_img_url,
         "download_url": f"/api/exports/{token}/download",
         "print_sheet_url": cloud_ps_url or (f"/exports/{print_sheet_path.name}" if print_sheet_path else None),
         "print_sheet_download_url": f"/api/exports/{token}/print-sheet" if print_sheet_path else None,
@@ -3908,6 +4085,7 @@ async def api_complete_booth_session(
         "mp4_url": final_mp4_url or None,
         "mp4_download_url": f"/api/exports/{token}/mp4" if final_mp4_url else None,
         "process_video_url": process_video_url or None,
+        "video_processing": not bool(process_video_url),
         "process_video_download_url": (
             f"/api/exports/{token}/mp4" if final_mp4_url else (f"/api/exports/{token}/gif" if final_gif_url else None)
         ),
@@ -3985,9 +4163,16 @@ def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
     customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên {session_code}"
     drive_fid = (job.get("drive_file_id") or "") or ((bs.get("drive_composite_file_id") if bs else "") or "")
     drive_fname = (job.get("drive_file_name") or "") or ((bs.get("drive_composite_filename") if bs else "") or f"{session_code}_final.png")
-    drive_file_url = (job.get("drive_file_url") or "") or build_drive_view_url(drive_fid)
+    drive_status = (
+        (bs.get("drive_upload_status") if bs else "")
+        or job.get("drive_upload_status")
+        or ("uploaded" if drive_fid else "pending")
+    )
     ord_code = (job.get("order_code") or "").strip().upper()
     source_kind = "print_later" if ord_code.startswith("PR") else "bundled"
+    # Always serve preview thumbnails & print files through backend Service Account proxy (never raw private Drive URLs!)
+    proxy_preview_url = f"/api/admin/print-queue/{job['id']}/preview"
+    proxy_download_url = f"/api/admin/print-queue/{job['id']}/download"
     return {
         **job,
         "session_code": session_code,
@@ -3997,9 +4182,10 @@ def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
         "drive_folder_url": (bs.get("drive_folder_url") if bs else "") or "",
         "drive_file_id": drive_fid,
         "drive_file_name": drive_fname,
-        "drive_file_url": drive_file_url,
-        "thumb_url": f"/api/admin/print-queue/{job['id']}/preview",
-        "direct_download_url": f"/api/admin/print-queue/{job['id']}/download",
+        "drive_upload_status": drive_status,
+        "image_url": proxy_preview_url,
+        "thumb_url": proxy_preview_url,
+        "direct_download_url": proxy_download_url,
         "source_kind": source_kind,
         "print_package_name": pp["name"] if pp else f"In {job.get('copies', 1)} bản",
     }
@@ -4395,12 +4581,8 @@ async def api_get_export(export_id: str):
         drive_comp_id = bs.get("drive_composite_file_id") or ""
         drive_vid_id = bs.get("drive_video_file_id") or ""
 
-        # Resolve restart-proof image_url: Local -> Cloudinary -> Google Drive proxy endpoint
-        resolved_img_url = bs["result_image_url"]
-        if resolved_img_url.startswith("/exports/"):
-            local_ok = (EXPORTS_DIR / Path(resolved_img_url).name).exists()
-            if not local_ok and drive_comp_id:
-                resolved_img_url = f"/api/exports/{bs['session_token']}/image"
+        # Always serve via backend Service Account proxy (Local -> Google Drive -> Cloudinary); never raw private Drive URLs!
+        resolved_img_url = f"/api/exports/{bs['session_token']}/image"
 
         # Resolve restart-proof video URL: Local/Cloudinary -> Google Drive proxy endpoint
         if not mp4_url and drive_vid_id:
@@ -4422,15 +4604,14 @@ async def api_get_export(export_id: str):
             "ok": True,
             "export_id": bs["session_token"],
             "session_token": bs["session_token"],
+            "session_code": bs.get("session_code") or format_session_code(bs["session_token"]),
             "customer_name": bs.get("customer_name") or "",
             "customer_class": bs.get("customer_class") or "",
             "print_paid": bool(bs.get("print_paid")),
-            "drive_folder_url": bs.get("drive_folder_url") or "",
+            "drive_upload_status": bs.get("drive_upload_status") or "pending",
+            "drive_file_id": drive_comp_id,
             "drive_composite_file_id": drive_comp_id,
-            "drive_composite_url": build_drive_view_url(drive_comp_id),
             "drive_video_file_id": drive_vid_id,
-            "drive_video_url": build_drive_view_url(drive_vid_id),
-            "drive_original_files": bs.get("drive_original_files") or [],
             "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
             "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
             "created_at": bs.get("completed_at") or bs.get("created_at") or "",
@@ -4449,6 +4630,7 @@ async def api_get_export(export_id: str):
             "mp4_download_url": f"/api/exports/{bs['session_token']}/mp4" if mp4_url else None,
             "process_video_url": process_video_url,
             "process_video_download_url": process_video_dl,
+            "video_processing": not bool(process_video_url),
             "print_job": latest_pj,
             "prepaid_print_package": _decorate_packages([prepaid_pp], pricing_on)[0] if (prepaid_pp and bs.get("print_paid")) else None,
             "pricing_enabled": pricing_on,

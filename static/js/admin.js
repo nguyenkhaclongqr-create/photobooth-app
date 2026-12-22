@@ -2465,7 +2465,8 @@
 
       const thumb = document.createElement("img");
       thumb.className = "print-job-thumb";
-      thumb.src = safeUrl(job.thumb_url || job.image_url);
+      const awaitProxyThumb = `/api/admin/print-queue/${encodeURIComponent(job.id)}/preview`;
+      thumb.src = safeUrl(job.thumb_url || awaitProxyThumb);
       thumb.alt = job.print_code;
       thumb.loading = "lazy";
 
@@ -2594,13 +2595,14 @@
 
       const thumb = document.createElement("img");
       thumb.className = "print-job-thumb";
-      thumb.src = safeUrl(job.thumb_url || job.image_url);
+      const proxyThumb = `/api/admin/print-queue/${encodeURIComponent(job.id)}/preview`;
+      thumb.src = safeUrl(job.thumb_url || proxyThumb);
       thumb.alt = job.print_code;
       thumb.loading = "lazy";
       thumb.style.cursor = "pointer";
-      thumb.title = "Bấm để xem ảnh in phóng lớn";
+      thumb.title = "Bấm để xem ảnh in phóng lớn (qua Backend Proxy)";
       thumb.addEventListener("click", () => {
-        window.open(safeUrl(job.thumb_url || job.image_url), "_blank", "noopener");
+        window.open(safeUrl(job.thumb_url || proxyThumb), "_blank", "noopener");
       });
 
       const info = document.createElement("div");
@@ -2668,7 +2670,12 @@
       subLine.style.marginTop = "4px";
       const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
       const fileLabel = job.drive_file_name || `${sessCode}_final.png`;
-      const drvTag = job.drive_file_id ? " • ☁️ Đã lưu Drive" : "";
+      const drvTag =
+        job.drive_upload_status === "uploaded" || job.drive_file_id
+          ? " • ☁️ Đã lưu Drive"
+          : job.drive_upload_status === "failed"
+          ? " • ⚠️ Lỗi Drive"
+          : " • ⏳ Đang lưu Drive";
       subLine.textContent = `📄 ${fileLabel}${drvTag}${job.print_package_name ? ` • ${job.print_package_name}` : ""} • 🕒 ${createdFmt}`;
 
       info.append(topLine, subLine);

@@ -3,9 +3,66 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+
+T = TypeVar("T")
+
+DRIVE_MAX_RETRIES = 3
+DRIVE_RETRY_BASE_DELAY_SEC = 1.2
+
+
+def _is_retryable_drive_error(exc: Exception) -> bool:
+    """Detect transient network, timeout, or Google API 429/5xx errors eligible for retry."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    status = None
+    resp = getattr(exc, "resp", None)
+    if resp is not None:
+        try:
+            status = int(getattr(resp, "status", None) or (resp.get("status") if isinstance(resp, dict) else 0) or 0)
+        except (TypeError, ValueError):
+            status = None
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    if status in (408, 429, 500, 502, 503, 504):
+        return True
+    msg = str(exc).lower()
+    transient_tokens = ("429", "rate limit", "user rate limit", "quota", "timeout", "timed out", "temporarily unavailable", "502", "503", "504", "500", "reset by peer", "broken pipe", "ssl")
+    return any(tok in msg for tok in transient_tokens)
+
+
+def _execute_with_retry(
+    fn: Callable[[], T],
+    label: str,
+    max_attempts: int = DRIVE_MAX_RETRIES,
+    base_delay: float = DRIVE_RETRY_BASE_DELAY_SEC,
+) -> T:
+    """Execute a Google Drive API call with up to `max_attempts` retries and exponential backoff."""
+    attempts = max(1, int(max_attempts))
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts or not _is_retryable_drive_error(exc):
+                logger.warning("Google Drive %s failed on attempt %d/%d: %s", label, attempt, attempts, exc)
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            logger.warning(
+                "Google Drive %s transient error on attempt %d/%d (%s) — retrying in %.1fs...",
+                label,
+                attempt,
+                attempts,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 logger = logging.getLogger("photobooth.google_drive")
 
@@ -147,12 +204,16 @@ def _create_folder(service: Any, name: str, parent_id: str) -> str:
         "mimeType": "application/vnd.google-apps.folder",
         "parents": [parent_id],
     }
-    res = service.files().create(body=meta, fields="id", supportsAllDrives=True).execute()
-    return str(res["id"])
+
+    def _op() -> str:
+        res = service.files().create(body=meta, fields="id", supportsAllDrives=True).execute()
+        return str(res["id"])
+
+    return _execute_with_retry(_op, f"create_folder({name})")
 
 
 def _ensure_anyone_reader_permission(service: Any, file_id: str) -> None:
-    """Best-effort share-by-link permission so Drive links can also be opened directly if needed."""
+    """Optional share-by-link permission (not required since backend proxies via Service Account)."""
     try:
         service.permissions().create(
             fileId=file_id,
@@ -169,21 +230,24 @@ def _upload_bytes(
     data: bytes,
     mime_type: str,
     parent_id: str,
-    share_public: bool = True,
+    share_public: bool = False,
 ) -> str:
-    try:
-        from googleapiclient.http import MediaIoBaseUpload
-        media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
-    except ImportError:
-        media = io.BytesIO(data)
-    meta = {"name": name, "parents": [parent_id]}
-    res = service.files().create(
-        body=meta,
-        media_body=media,
-        fields="id",
-        supportsAllDrives=True,
-    ).execute()
-    file_id = str(res["id"])
+    def _op() -> str:
+        try:
+            from googleapiclient.http import MediaIoBaseUpload
+            media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
+        except ImportError:
+            media = io.BytesIO(data)
+        meta = {"name": name, "parents": [parent_id]}
+        res = service.files().create(
+            body=meta,
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
+        return str(res["id"])
+
+    file_id = _execute_with_retry(_op, f"upload_bytes({name})")
     if share_public:
         _ensure_anyone_reader_permission(service, file_id)
     return file_id
@@ -201,7 +265,6 @@ def _ensure_session_folder(
         return existing_folder_id.strip()
     folder_name = build_drive_folder_name(customer_class, customer_name, session_token)
     folder_id = _create_folder(service, folder_name, root_id)
-    _ensure_anyone_reader_permission(service, folder_id)
     return folder_id
 
 
@@ -247,7 +310,7 @@ def upload_single_file_to_drive(
             session_token=session_code,
         )
         filename = build_drive_filename(session_code, group_name, file_type, ext)
-        file_id = _upload_bytes(service, filename, file_bytes, mime_type, folder_id, share_public=True)
+        file_id = _upload_bytes(service, filename, file_bytes, mime_type, folder_id, share_public=False)
         return {
             "folder_id": folder_id,
             "folder_url": build_drive_folder_url(folder_id),
@@ -379,8 +442,9 @@ def download_drive_file_bytes(
     drive_service: Any = None,
 ) -> Optional[Tuple[bytes, str]]:
     """
-    Download a file's raw bytes and mimeType from Google Drive using the authenticated Service Account.
-    Enables permanent `/d/{session_token}` viewing & downloading even after Render restarts/redeploys!
+    Download a file's raw bytes and mimeType from Google Drive using the authenticated Service Account
+    (with up to 3 automatic retries on transient errors/429).
+    Enables permanent backend proxy serving even when Drive files are strictly private or after Render restarts!
     """
     fid = (file_id or "").strip()
     if not fid:
@@ -389,13 +453,16 @@ def download_drive_file_bytes(
     if service is None:
         return None
     try:
-        meta = service.files().get(fileId=fid, fields="mimeType,name", supportsAllDrives=True).execute()
-        mime_type = str(meta.get("mimeType") or "application/octet-stream")
-        req = service.files().get_media(fileId=fid, supportsAllDrives=True)
-        raw = req.execute()
-        if isinstance(raw, bytes) and raw:
-            return raw, mime_type
-        return None
+        def _op() -> Optional[Tuple[bytes, str]]:
+            meta = service.files().get(fileId=fid, fields="mimeType,name", supportsAllDrives=True).execute()
+            mime_type = str(meta.get("mimeType") or "application/octet-stream")
+            req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+            raw = req.execute()
+            if isinstance(raw, bytes) and raw:
+                return raw, mime_type
+            return None
+
+        return _execute_with_retry(_op, f"download({fid})")
     except Exception as exc:
         logger.warning("Google Drive download failed for file_id=%s: %s", fid, exc)
         return None

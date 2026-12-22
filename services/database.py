@@ -216,6 +216,8 @@ class BoothSession(Base):
     print_paid = Column(Boolean, default=False, nullable=False)
     drive_folder_id = Column(String(255), nullable=True)
     drive_folder_url = Column(String(1000), nullable=True)
+    drive_file_id = Column(String(255), nullable=True)
+    drive_upload_status = Column(String(24), default="pending", nullable=False)  # pending / uploaded / failed
     drive_composite_file_id = Column(String(255), nullable=True)
     drive_composite_filename = Column(String(255), nullable=True)
     drive_video_file_id = Column(String(255), nullable=True)
@@ -282,6 +284,8 @@ class PrintJob(Base):
     drive_file_id = Column(String(255), nullable=True)
     drive_file_name = Column(String(255), nullable=True)
     drive_file_url = Column(String(1000), nullable=True)
+    drive_upload_status = Column(String(24), default="pending", nullable=False)
+    payment_tx_id = Column(String(128), index=True, nullable=True)
     format_type = Column(String(32), default="sheet_4x6", nullable=False)  # "strip_2x6" or "sheet_4x6"
     copies = Column(Integer, default=1, nullable=False)
     payment_status = Column(String(24), default="paid", index=True, nullable=False)  # awaiting_payment / paid / free_mode
@@ -324,6 +328,8 @@ def init_db() -> None:
         ("sessions", "print_paid", "ALTER TABLE sessions ADD COLUMN print_paid BOOLEAN NOT NULL DEFAULT FALSE"),
         ("sessions", "drive_folder_id", "ALTER TABLE sessions ADD COLUMN drive_folder_id VARCHAR(255)"),
         ("sessions", "drive_folder_url", "ALTER TABLE sessions ADD COLUMN drive_folder_url VARCHAR(1000)"),
+        ("sessions", "drive_file_id", "ALTER TABLE sessions ADD COLUMN drive_file_id VARCHAR(255)"),
+        ("sessions", "drive_upload_status", "ALTER TABLE sessions ADD COLUMN drive_upload_status VARCHAR(24) NOT NULL DEFAULT 'pending'"),
         ("sessions", "drive_composite_file_id", "ALTER TABLE sessions ADD COLUMN drive_composite_file_id VARCHAR(255)"),
         ("sessions", "drive_composite_filename", "ALTER TABLE sessions ADD COLUMN drive_composite_filename VARCHAR(255)"),
         ("sessions", "drive_video_file_id", "ALTER TABLE sessions ADD COLUMN drive_video_file_id VARCHAR(255)"),
@@ -336,6 +342,8 @@ def init_db() -> None:
         ("print_jobs", "drive_file_id", "ALTER TABLE print_jobs ADD COLUMN drive_file_id VARCHAR(255)"),
         ("print_jobs", "drive_file_name", "ALTER TABLE print_jobs ADD COLUMN drive_file_name VARCHAR(255)"),
         ("print_jobs", "drive_file_url", "ALTER TABLE print_jobs ADD COLUMN drive_file_url VARCHAR(1000)"),
+        ("print_jobs", "drive_upload_status", "ALTER TABLE print_jobs ADD COLUMN drive_upload_status VARCHAR(24) NOT NULL DEFAULT 'pending'"),
+        ("print_jobs", "payment_tx_id", "ALTER TABLE print_jobs ADD COLUMN payment_tx_id VARCHAR(128)"),
     ]
     try:
         insp = inspect(engine)
@@ -1354,16 +1362,22 @@ def cancel_awaiting_print_jobs_for_session(session_token: str) -> int:
 
 
 def is_payment_tx_processed(provider_tx_id: str) -> bool:
-    """Return True if a transaction referenceCode/id has already been applied to a paid order."""
+    """Return True if a bank transaction referenceCode/id has already been applied to ANY paid order or print job."""
     tx = (provider_tx_id or "").strip()
     if not tx:
         return False
     with SessionLocal() as db:
-        found = db.query(Order).filter(
+        found_ord = db.query(Order).filter(
             Order.provider_tx_id == tx,
             Order.status == "paid",
         ).first()
-        return found is not None
+        if found_ord is not None:
+            return True
+        found_pj = db.query(PrintJob).filter(
+            PrintJob.payment_tx_id == tx,
+            PrintJob.payment_status == "paid",
+        ).first()
+        return found_pj is not None
 
 
 def list_pending_frame_orders(limit: int = 50) -> List[Dict[str, Any]]:
@@ -1413,21 +1427,39 @@ def mark_order_paid(
     code = (order_code or "").strip().upper()
     if not code:
         return None
+    clean_tx = (provider_tx_id or "").strip()[:128]
     with SessionLocal() as db:
+        if clean_tx:
+            dup = db.query(Order).filter(Order.provider_tx_id == clean_tx, Order.status == "paid").first()
+            if dup is not None:
+                return None
         row = db.query(Order).filter(Order.order_code == code).first()
         if not row:
             return None
         if row.status == "paid":
-            return _order_to_dict(row)
+            return None
         if int(received_amount) < int(row.amount):
             return None
-        row.status = "paid"
-        row.payment_provider = provider[:32]
-        row.provider_tx_id = (provider_tx_id or "")[:128]
-        row.paid_at = datetime.now(timezone.utc)
+        # Atomic conditional UPDATE prevents race-condition double settlement when SePay fires 2 parallel webhooks
+        now = datetime.now(timezone.utc)
+        affected = (
+            db.query(Order)
+            .filter(Order.order_code == code, Order.status != "paid")
+            .update(
+                {
+                    Order.status: "paid",
+                    Order.payment_provider: provider[:32],
+                    Order.provider_tx_id: clean_tx,
+                    Order.paid_at: now,
+                },
+                synchronize_session=False,
+            )
+        )
         db.commit()
-        db.refresh(row)
-        return _order_to_dict(row)
+        if affected != 1:
+            return None
+        fresh = db.query(Order).filter(Order.order_code == code).first()
+        return _order_to_dict(fresh) if fresh else None
 
 
 def has_paid_order(user_id: str, frame_id: str, session_id: Optional[str] = None, order_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2105,6 +2137,10 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "print_paid": bool(getattr(s, "print_paid", False)),
         "drive_folder_id": getattr(s, "drive_folder_id", None) or "",
         "drive_folder_url": getattr(s, "drive_folder_url", None) or "",
+        "drive_file_id": getattr(s, "drive_file_id", None) or getattr(s, "drive_composite_file_id", None) or "",
+        "drive_upload_status": getattr(s, "drive_upload_status", None) or (
+            "uploaded" if (getattr(s, "drive_composite_file_id", None) or getattr(s, "drive_file_id", None)) else "pending"
+        ),
         "drive_composite_file_id": getattr(s, "drive_composite_file_id", None) or "",
         "drive_composite_filename": getattr(s, "drive_composite_filename", None) or f"{sess_code}_final.png",
         "drive_video_file_id": getattr(s, "drive_video_file_id", None) or "",
@@ -2267,6 +2303,7 @@ def set_booth_session_drive(
     drive_video_file_id: Optional[str] = None,
     drive_video_filename: Optional[str] = None,
     append_original_files: Optional[List[Dict[str, str]]] = None,
+    drive_upload_status: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
@@ -2277,18 +2314,26 @@ def set_booth_session_drive(
             row.drive_folder_id = drive_folder_id.strip()
         if drive_folder_url:
             row.drive_folder_url = drive_folder_url.strip()
+        if drive_upload_status in ("pending", "uploaded", "failed"):
+            row.drive_upload_status = drive_upload_status
         if drive_composite_file_id:
             clean_comp_id = drive_composite_file_id.strip()
             comp_fname = (drive_composite_filename or "").strip() or f"{sess_code}_final.png"
+            row.drive_file_id = clean_comp_id
             row.drive_composite_file_id = clean_comp_id
             row.drive_composite_filename = comp_fname
-            comp_url = f"https://drive.google.com/file/d/{clean_comp_id}/view"
-            # Automatically backfill drive_file_id & drive_file_name onto all existing PrintJobs for this session
+            if not drive_upload_status:
+                row.drive_upload_status = "uploaded"
+            # Automatically backfill drive_file_id, drive_file_name & status onto all linked PrintJobs
             linked_jobs = db.query(PrintJob).filter(PrintJob.session_token == session_token).all()
             for pj in linked_jobs:
                 pj.drive_file_id = clean_comp_id
                 pj.drive_file_name = comp_fname
-                pj.drive_file_url = comp_url
+                pj.drive_upload_status = row.drive_upload_status
+        elif drive_upload_status in ("pending", "uploaded", "failed"):
+            linked_jobs = db.query(PrintJob).filter(PrintJob.session_token == session_token).all()
+            for pj in linked_jobs:
+                pj.drive_upload_status = drive_upload_status
         if drive_video_file_id:
             row.drive_video_file_id = drive_video_file_id.strip()
             row.drive_video_filename = (drive_video_filename or "").strip() or f"{sess_code}_video.mp4"
@@ -2310,6 +2355,65 @@ def set_booth_session_drive(
         db.commit()
         db.refresh(row)
         return _booth_session_to_dict(row)
+
+
+def update_booth_session_media(
+    session_token: str,
+    *,
+    result_image_url: Optional[str] = None,
+    process_video_url: Optional[str] = None,
+    process_video_filename: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update BoothSession composite/video URLs after asynchronous background FFmpeg/Cloudinary finishes."""
+    with SessionLocal() as db:
+        row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if not row:
+            return None
+        if result_image_url:
+            row.result_image_url = result_image_url
+        if process_video_url:
+            row.process_video_url = process_video_url
+        if process_video_filename:
+            row.process_video_filename = process_video_filename
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _booth_session_to_dict(row)
+
+
+def update_db_export_media(
+    export_id: str,
+    *,
+    image_url: Optional[str] = None,
+    cloudinary_public_id: Optional[str] = None,
+    print_sheet_url: Optional[str] = None,
+    gif_filename: Optional[str] = None,
+    gif_url: Optional[str] = None,
+    mp4_filename: Optional[str] = None,
+    mp4_url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update ExportRecord after background FFmpeg/GIF/Cloudinary upload completes."""
+    with SessionLocal() as db:
+        row = db.query(ExportRecord).filter(ExportRecord.id == export_id).first()
+        if not row:
+            return None
+        if image_url:
+            row.image_url = image_url
+        if cloudinary_public_id:
+            row.cloudinary_public_id = cloudinary_public_id
+        if print_sheet_url:
+            row.print_sheet_url = print_sheet_url
+        if gif_filename:
+            row.gif_filename = gif_filename
+        if gif_url:
+            row.gif_url = gif_url
+        if mp4_filename:
+            row.mp4_filename = mp4_filename
+        if mp4_url:
+            row.mp4_url = mp4_url
+        db.commit()
+        db.refresh(row)
+        return _export_to_dict(row)
 
 
 def mark_booth_session_capturing(session_token: str, folder_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2413,7 +2517,10 @@ def _print_job_to_dict(j: PrintJob) -> Dict[str, Any]:
         "filename": j.filename or "",
         "drive_file_id": getattr(j, "drive_file_id", None) or "",
         "drive_file_name": getattr(j, "drive_file_name", None) or f"PB_{(j.session_token or '')[:6].upper()}_final.png",
-        "drive_file_url": getattr(j, "drive_file_url", None) or "",
+        "drive_upload_status": getattr(j, "drive_upload_status", None) or (
+            "uploaded" if getattr(j, "drive_file_id", None) else "pending"
+        ),
+        "payment_tx_id": getattr(j, "payment_tx_id", None) or "",
         "format_type": j.format_type or "sheet_4x6",
         "copies": max(1, min(20, int(j.copies or 1))),
         "payment_status": pay_st,
@@ -2484,16 +2591,28 @@ def create_print_job(
             code = f"W{uuid.uuid4().hex[:6].upper()}"
 
         resolved_drive_id = (drive_file_id or "").strip()
-        resolved_drive_url = (drive_file_url or "").strip()
         resolved_drive_name = f"PB_{(session_token or '')[:6].upper()}_final.png"
-        if not resolved_drive_id:
-            bs_row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
-            if bs_row and getattr(bs_row, "drive_composite_file_id", None):
-                resolved_drive_id = bs_row.drive_composite_file_id.strip()
-            if bs_row and getattr(bs_row, "drive_composite_filename", None):
+        resolved_drive_status = "pending"
+        bs_row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
+        if bs_row:
+            if not resolved_drive_id and (getattr(bs_row, "drive_composite_file_id", None) or getattr(bs_row, "drive_file_id", None)):
+                resolved_drive_id = (bs_row.drive_composite_file_id or bs_row.drive_file_id or "").strip()
+            if getattr(bs_row, "drive_composite_filename", None):
                 resolved_drive_name = bs_row.drive_composite_filename.strip()
-        if resolved_drive_id and not resolved_drive_url:
-            resolved_drive_url = f"https://drive.google.com/file/d/{resolved_drive_id}/view"
+            resolved_drive_status = getattr(bs_row, "drive_upload_status", None) or ("uploaded" if resolved_drive_id else "pending")
+        elif resolved_drive_id:
+            resolved_drive_status = "uploaded"
+
+        clean_ord = (order_code or "").strip().upper() or None
+        # Idempotency guard: if a non-cancelled PrintJob already exists for this exact order_code, reuse it!
+        if clean_ord:
+            existing_pj = (
+                db.query(PrintJob)
+                .filter(PrintJob.order_code == clean_ord, PrintJob.status != "cancelled")
+                .first()
+            )
+            if existing_pj:
+                return _print_job_to_dict(existing_pj)
 
         row = PrintJob(
             id=f"pj_{uuid.uuid4().hex[:12]}",
@@ -2501,12 +2620,13 @@ def create_print_job(
             session_token=session_token,
             print_package_id=(print_package_id or "").strip() or None,
             price=max(0, int(price or 0)),
-            order_code=(order_code or "").strip().upper() or None,
+            order_code=clean_ord,
             image_url=image_url,
             filename=filename or None,
             drive_file_id=resolved_drive_id or None,
             drive_file_name=resolved_drive_name,
-            drive_file_url=resolved_drive_url or None,
+            drive_file_url=None,
+            drive_upload_status=resolved_drive_status,
             format_type=fmt,
             copies=clamped_copies,
             payment_status=pay_st,
@@ -2518,20 +2638,23 @@ def create_print_job(
         return _print_job_to_dict(row)
 
 
-def confirm_print_job_payment(job_id: str) -> Optional[Dict[str, Any]]:
+def confirm_print_job_payment(job_id: str, payment_tx_id: str = "") -> Optional[Dict[str, Any]]:
     """
-    Transition an `awaiting_payment` print job to `paid`, allocate sequential `#Pxx`,
-    and mark `BoothSession.print_paid = True`.
+    Idempotently transition an `awaiting_payment` print job to `paid`, allocate sequential `#Pxx`,
+    record `payment_tx_id`, and mark `BoothSession.print_paid = True`.
     """
     jid = (job_id or "").strip()
     if not jid:
         return None
+    clean_tx = (payment_tx_id or "").strip()[:128]
     with SessionLocal() as db:
         row = db.query(PrintJob).filter(PrintJob.id == jid).first()
         if not row:
             return None
         if row.payment_status != "paid":
             row.payment_status = "paid"
+            if clean_tx and not row.payment_tx_id:
+                row.payment_tx_id = clean_tx
             if not re.match(r"^P\d+$", (row.print_code or "").strip().upper()):
                 row.print_code = _allocate_next_print_code(db)
             if row.status == "cancelled":
