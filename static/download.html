@@ -549,10 +549,17 @@
             document.body.appendChild(backdrop);
 
             stopPrintPoll();
+            let dlPollInFlight = false;
+            let dlPollFailCount = 0;
             pollTimer = setInterval(async () => {
+              if (dlPollInFlight) return;
+              dlPollInFlight = true;
+              const ctrl = new AbortController();
+              const tid = setTimeout(() => ctrl.abort(), 8000);
               try {
-                const sr = await fetch(`/api/print-jobs/${encodeURIComponent(job.id)}/status`, { cache: "no-store" });
-                if (!sr.ok) return;
+                const sr = await fetch(`/api/print-jobs/${encodeURIComponent(job.id)}/status`, { cache: "no-store", signal: ctrl.signal });
+                if (!sr.ok) throw new Error("HTTP " + sr.status);
+                dlPollFailCount = 0;
                 const sd = await sr.json();
                 if (sd.unlocked && sd.print_job) {
                   stopPrintPoll();
@@ -564,8 +571,21 @@
                     backdrop.remove();
                     renderPrintReadyStatus(sd.print_job);
                   }, 1000);
+                } else {
+                  stPill.textContent = "⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...";
                 }
-              } catch (_) {}
+              } catch (_) {
+                dlPollFailCount += 1;
+                if (dlPollFailCount >= 10) {
+                  stopPrintPoll();
+                  stPill.textContent = "⚠️ Mất kết nối mạng — hãy tải lại trang hoặc báo nhân viên quầy.";
+                } else {
+                  stPill.textContent = `⚠️ Mạng chậm, đang thử lại (${dlPollFailCount}/10)...`;
+                }
+              } finally {
+                clearTimeout(tid);
+                dlPollInFlight = false;
+              }
             }, 3000);
           }
 

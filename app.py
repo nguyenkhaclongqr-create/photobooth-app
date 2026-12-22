@@ -51,6 +51,7 @@ from services.database import (
     IS_SQLITE,
     authenticate_admin_user,
     authenticate_local_user,
+    cancel_awaiting_print_jobs_for_session,
     complete_booth_session,
     confirm_booth_session_payment,
     confirm_print_job_payment,
@@ -67,6 +68,7 @@ from services.database import (
     delete_db_frame,
     delete_db_package,
     delete_db_print_package,
+    expire_superseded_pending_orders,
     finish_booth_session_capture,
     get_active_tether_frame_id,
     get_active_tether_session_id,
@@ -253,6 +255,23 @@ def _broadcast_event(event_type: str, payload: Optional[Dict[str, Any]] = None) 
 _watcher = HotFolderWatcher(on_change=lambda: _broadcast_event("sessions_updated"))
 
 
+def _cleanup_stale_local_files(max_age_hours: int = 48) -> None:
+    """Safely prune stale temporary export files older than 48h to keep Render ephemeral disk healthy."""
+    cutoff = time.time() - max_age_hours * 3600
+    for target_dir in (EXPORTS_DIR,):
+        if not target_dir.exists():
+            continue
+        try:
+            for item in target_dir.iterdir():
+                if item.is_file() and item.stat().st_mtime < cutoff:
+                    try:
+                        item.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _event_loop
@@ -264,6 +283,10 @@ async def lifespan(app: FastAPI):
     seed_default_print_packages()
     ensure_default_frames()
     generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)
+    try:
+        await asyncio.to_thread(_cleanup_stale_local_files, 48)
+    except Exception:
+        pass
     if not scan_sessions():
         generate_mock_session(photo_count=6)
     try:
@@ -1375,7 +1398,11 @@ def _assert_booth_session_capture_open(
     session_token: Optional[str] = None,
     folder_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Hard-lock photo intake once a BoothSession enters `capture_ended` or `completed` (409 Conflict)."""
+    """
+    Enforce two strict BoothSession intake guards:
+    1. Hard-lock once session enters `capture_ended` or `completed` (409 Conflict).
+    2. Anti-bypass when Paid Mode is ON: reject photo capture/upload if BoothSession is not yet paid (402 Payment Required).
+    """
     bs = None
     if session_token:
         bs = get_booth_session(session_token)
@@ -1385,6 +1412,11 @@ def _assert_booth_session_capture_open(
         raise HTTPException(
             status_code=409,
             detail="Phiên chụp đã kết thúc (đang chọn khung hoặc đã hoàn tất), không thể nhận thêm ảnh mới.",
+        )
+    if bs and get_pricing_enabled() and bs.get("status") in ("created", "package_selected"):
+        raise HTTPException(
+            status_code=402,
+            detail="Vui lòng chọn gói chụp và hoàn tất thanh toán VietQR trước khi chụp hoặc tải ảnh!",
         )
     return bs
 
@@ -1557,6 +1589,22 @@ async def api_upload_photos(
     }
 
 
+def _save_camera_capture_sync(raw: bytes, session_dir: Path) -> str:
+    with Image.open(BytesIO(raw)) as img:
+        if (img.format or "").upper() not in ALLOWED_PHOTO_FORMATS:
+            raise HTTPException(status_code=400, detail="Định dạng ảnh chụp không hợp lệ")
+        if img.width > MAX_USER_PHOTO_DIMENSION or img.height > MAX_USER_PHOTO_DIMENSION:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Kích thước ảnh vượt quá giới hạn tối đa ({MAX_USER_PHOTO_DIMENSION}×{MAX_USER_PHOTO_DIMENSION}px)",
+            )
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+        fname = f"CAM_{uuid.uuid4().hex[:8]}.jpg"
+        img.save(session_dir / fname, "JPEG", quality=93, optimize=True)
+        return fname
+
+
 @app.post("/api/camera-capture")
 async def api_camera_capture(
     file: UploadFile = File(...),
@@ -1584,18 +1632,7 @@ async def api_camera_capture(
         session_dir = _make_safe_session_dir("Camera", effective_sid)
     register_session_owner(session_dir.name, user["id"])
     try:
-        with Image.open(BytesIO(raw)) as img:
-            if (img.format or "").upper() not in ALLOWED_PHOTO_FORMATS:
-                raise HTTPException(status_code=400, detail="Định dạng ảnh chụp không hợp lệ")
-            if img.width > MAX_USER_PHOTO_DIMENSION or img.height > MAX_USER_PHOTO_DIMENSION:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Kích thước ảnh vượt quá giới hạn tối đa ({MAX_USER_PHOTO_DIMENSION}×{MAX_USER_PHOTO_DIMENSION}px)",
-                )
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            img.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
-            fname = f"CAM_{uuid.uuid4().hex[:8]}.jpg"
-            img.save(session_dir / fname, "JPEG", quality=93, optimize=True)
+        fname = await asyncio.to_thread(_save_camera_capture_sync, raw, session_dir)
     except HTTPException:
         raise
     except Image.DecompressionBombError:
@@ -2714,63 +2751,34 @@ def _format_export_response(rec: Dict[str, Any], request: Request) -> Dict[str, 
     }
 
 
-@app.post("/api/export")
-async def api_export(
-    payload: ExportPayload,
-    request: Request,
-    user: Dict[str, Any] = Depends(require_google_user),
-):
-    if not _can_read_session(payload.session_id, user, _get_session_admin(request)):
-        raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ phiên chụp này.")
-
-    frame = get_db_frame(payload.frame_id)
-    if not frame:
-        raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")
-
-    # Strict server-side payment & watermark logic based on independent switches
-    pricing_on = get_pricing_enabled()
-    watermark_on = get_free_watermark_enabled()
-    orig_price = max(0, int(frame.get("price") or 0))
-    effective_price = orig_price if pricing_on else 0
-
-    if effective_price > 0:
-        paid = has_paid_order(user["id"], frame["id"], payload.session_id, payload.order_code)
-        if not paid:
-            raise HTTPException(
-                status_code=402,
-                detail="Khung trả phí này chưa được thanh toán. Vui lòng quét mã VietQR để mở khóa!",
-            )
-
-    # Watermark only when free_watermark_enabled == True AND the frame is effectively free (0đ)
-    add_watermark = bool(watermark_on and effective_price == 0)
-
-    needed = len(frame.get("slots", []))
-    if len(payload.photos) < needed:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)})",
-        )
-
-    photo_paths: List[Path] = []
-    for fname in payload.photos[:needed]:
-        resolved = resolve_photo_path(payload.session_id, fname)
-        if not resolved:
-            raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
-        photo_paths.append(resolved)
-
-    target_w = int(frame.get("width") or frame.get("output_width") or 1200)
-    target_h = int(frame.get("height") or frame.get("output_height") or 1800)
-    is_strip = frame.get("format_type") == "strip_2x6" or target_w <= 700
-
+def _render_and_upload_export_sync(
+    *,
+    photo_paths: List[Path],
+    frame: Dict[str, Any],
+    photo_filter: str,
+    footer_text: str,
+    footer_color: str,
+    stickers: List[Dict[str, Any]],
+    slot_crops: List[Dict[str, Any]],
+    add_watermark: bool,
+    target_w: int,
+    target_h: int,
+    is_strip: bool,
+    always_mp4: bool,
+) -> Dict[str, Any]:
+    """
+    Runs heavy Pillow composition, GIF/FFmpeg MP4 encoding, and Cloudinary uploads off the asyncio event loop
+    so SePay webhooks, /health, and 3s payment polling stay instant under 30-50 concurrent groups on Render.
+    """
     export_id = uuid.uuid4().hex[:10]
     export_id, output_path = compose_photobooth_image(
         photo_paths=photo_paths,
         frame=frame,
-        photo_filter=payload.filter,
-        footer_text=payload.footer_text,
-        footer_color=payload.footer_color,
-        stickers=[s.model_dump() for s in payload.stickers],
-        slot_crops=[c.model_dump() for c in payload.slot_crops],
+        photo_filter=photo_filter,
+        footer_text=footer_text,
+        footer_color=footer_color,
+        stickers=stickers,
+        slot_crops=slot_crops,
         add_watermark=add_watermark,
         target_width=target_w,
         target_height=target_h,
@@ -2778,7 +2786,6 @@ async def api_export(
         export_id=export_id,
     )
 
-    # For 2x6 strips (600x1800), also prepare a print-ready 1200x1800 double-strip sheet (2 strips side-by-side)
     print_sheet_path = None
     if is_strip:
         print_sheet_path = compose_strip_double_sheet(output_path, export_id=export_id, dpi=300)
@@ -2786,20 +2793,19 @@ async def api_export(
     gif_path = compose_boomerang_gif(
         photo_paths=photo_paths,
         export_id=export_id,
-        photo_filter=payload.filter,
-        footer_text=payload.footer_text,
+        photo_filter=photo_filter,
+        footer_text=footer_text,
         frame_name=frame.get("name", "PHOTOBOOTH"),
     )
 
     mp4_path = None
-    if frame.get("includes_video"):
+    if always_mp4 or frame.get("includes_video"):
         mp4_path = compose_loop_mp4_if_ffmpeg(
             photo_paths=photo_paths,
             export_id=export_id,
-            photo_filter=payload.filter,
+            photo_filter=photo_filter,
         )
 
-    # Upload finished composed image / print-sheet / GIF / MP4 to Cloudinary when configured
     cloud_img_url = ""
     cloud_img_pid = ""
     try:
@@ -2836,6 +2842,102 @@ async def api_export(
                 cloud_mp4_url = cloud_mp4["secure_url"]
         except Exception:
             pass
+
+    return {
+        "export_id": export_id,
+        "output_path": output_path,
+        "print_sheet_path": print_sheet_path,
+        "gif_path": gif_path,
+        "mp4_path": mp4_path,
+        "cloud_img_url": cloud_img_url,
+        "cloud_img_pid": cloud_img_pid,
+        "cloud_ps_url": cloud_ps_url,
+        "cloud_gif_url": cloud_gif_url,
+        "cloud_mp4_url": cloud_mp4_url,
+    }
+
+
+@app.post("/api/export")
+async def api_export(
+    payload: ExportPayload,
+    request: Request,
+    user: Dict[str, Any] = Depends(require_google_user),
+):
+    if not _can_read_session(payload.session_id, user, _get_session_admin(request)):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ phiên chụp này.")
+
+    frame = get_db_frame(payload.frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mẫu khung đã chọn")
+
+    # Strict server-side payment & watermark logic based on independent switches
+    pricing_on = get_pricing_enabled()
+    watermark_on = get_free_watermark_enabled()
+    orig_price = max(0, int(frame.get("price") or 0))
+    effective_price = orig_price if pricing_on else 0
+
+    # Anti-bypass: if session_id belongs to an unpaid BoothSession under Paid Mode, block export!
+    linked_bs = get_booth_session_by_folder(payload.session_id)
+    if pricing_on and linked_bs and linked_bs.get("status") in ("created", "package_selected"):
+        raise HTTPException(
+            status_code=402,
+            detail="Phiên chụp chưa được thanh toán. Vui lòng hoàn tất thanh toán VietQR trước khi xuất ảnh!",
+        )
+
+    if effective_price > 0:
+        paid = has_paid_order(user["id"], frame["id"], payload.session_id, payload.order_code)
+        if not paid:
+            raise HTTPException(
+                status_code=402,
+                detail="Khung trả phí này chưa được thanh toán. Vui lòng quét mã VietQR để mở khóa!",
+            )
+
+    # Watermark only when free_watermark_enabled == True AND the frame is effectively free (0đ)
+    add_watermark = bool(watermark_on and effective_price == 0)
+
+    needed = len(frame.get("slots", []))
+    if len(payload.photos) < needed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)})",
+        )
+
+    photo_paths: List[Path] = []
+    for fname in payload.photos[:needed]:
+        resolved = resolve_photo_path(payload.session_id, fname)
+        if not resolved:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
+        photo_paths.append(resolved)
+
+    target_w = int(frame.get("width") or frame.get("output_width") or 1200)
+    target_h = int(frame.get("height") or frame.get("output_height") or 1800)
+    is_strip = frame.get("format_type") == "strip_2x6" or target_w <= 700
+
+    rendered = await asyncio.to_thread(
+        _render_and_upload_export_sync,
+        photo_paths=photo_paths,
+        frame=frame,
+        photo_filter=payload.filter,
+        footer_text=payload.footer_text,
+        footer_color=payload.footer_color,
+        stickers=[s.model_dump() for s in payload.stickers],
+        slot_crops=[c.model_dump() for c in payload.slot_crops],
+        add_watermark=add_watermark,
+        target_w=target_w,
+        target_h=target_h,
+        is_strip=is_strip,
+        always_mp4=False,
+    )
+    export_id = rendered["export_id"]
+    output_path = rendered["output_path"]
+    print_sheet_path = rendered["print_sheet_path"]
+    gif_path = rendered["gif_path"]
+    mp4_path = rendered["mp4_path"]
+    cloud_img_url = rendered["cloud_img_url"]
+    cloud_img_pid = rendered["cloud_img_pid"]
+    cloud_ps_url = rendered["cloud_ps_url"]
+    cloud_gif_url = rendered["cloud_gif_url"]
+    cloud_mp4_url = rendered["cloud_mp4_url"]
 
     register_export(
         export_id=export_id,
@@ -3204,7 +3306,10 @@ async def api_select_booth_session_package(
         package_id=pkg["id"],
         session_id=bs["photo_folder_id"],
         amount=effective_price,
+        prefix="PB",
     )
+    # Cleanly expire any superseded pending PB... orders for this session when user clicked Back & changed package
+    expire_superseded_pending_orders(bs["photo_folder_id"], prefix="PB", keep_order_code=order["order_code"])
     updated = update_booth_session_package(
         session_token=token,
         package_id=pkg["id"],
@@ -3319,6 +3424,11 @@ async def api_finish_booth_session_capture(token: str, request: Request):
         raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
     if not _can_access_booth_session(bs, user, admin):
         raise HTTPException(status_code=403, detail="Bạn không có quyền thao tác trên phiên chụp này.")
+    if get_pricing_enabled() and bs.get("status") in ("created", "package_selected"):
+        raise HTTPException(
+            status_code=402,
+            detail="Vui lòng hoàn tất thanh toán gói chụp trước khi chuyển sang chọn khung!",
+        )
 
     updated = finish_booth_session_capture(token)
     settings = get_settings()
@@ -3385,9 +3495,14 @@ async def api_complete_booth_session(
     if not _can_read_session(source_folder, user, admin):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ thư mục chụp này.")
 
-    # Strict frame pricing check controlled 100% by Paid Mode switch:
-    # - Paid Mode OFF -> effective_frame_price == 0 -> all frames FREE, never blocked.
-    # - Paid Mode ON  -> frames with price == 0 remain FREE; frames with price > 0 MUST have a paid FR... order!
+    # Strict Anti-Bypass Guards when Paid Mode is ON:
+    # 1. Shoot session MUST be paid before completing/exporting (cannot bypass Screen 5 by calling /complete directly).
+    if pricing_on and (bs.get("status") in ("created", "package_selected") or not bs.get("paid_at")):
+        raise HTTPException(
+            status_code=402,
+            detail="Phiên chụp chưa được thanh toán. Vui lòng hoàn tất thanh toán gói chụp trước khi xuất ảnh!",
+        )
+    # 2. If chosen frame has price > 0, a verified paid FR... order MUST exist!
     if pricing_on and effective_frame_price > 0:
         paid = has_paid_order(actor_uid, frame["id"], source_folder, payload.order_code)
         if not paid:
@@ -3417,8 +3532,8 @@ async def api_complete_booth_session(
     is_strip = frame.get("format_type") == "strip_2x6" or target_w <= 700
     fmt_type = "strip_2x6" if is_strip else "sheet_4x6"
 
-    export_id = uuid.uuid4().hex[:10]
-    export_id, output_path = compose_photobooth_image(
+    rendered = await asyncio.to_thread(
+        _render_and_upload_export_sync,
         photo_paths=photo_paths,
         frame=frame,
         photo_filter=payload.filter,
@@ -3427,66 +3542,21 @@ async def api_complete_booth_session(
         stickers=[s.model_dump() for s in payload.stickers],
         slot_crops=[c.model_dump() for c in payload.slot_crops],
         add_watermark=add_watermark,
-        target_width=target_w,
-        target_height=target_h,
-        dpi=300,
-        export_id=export_id,
+        target_w=target_w,
+        target_h=target_h,
+        is_strip=is_strip,
+        always_mp4=True,
     )
-
-    print_sheet_path = None
-    if is_strip:
-        print_sheet_path = compose_strip_double_sheet(output_path, export_id=export_id, dpi=300)
-
-    # Always create process video (MP4 if FFmpeg available + Boomerang GIF fallback)
-    gif_path = compose_boomerang_gif(
-        photo_paths=photo_paths,
-        export_id=export_id,
-        photo_filter=payload.filter,
-        footer_text=payload.footer_text,
-        frame_name=frame.get("name", "PHOTOBOOTH"),
-    )
-    mp4_path = compose_loop_mp4_if_ffmpeg(
-        photo_paths=photo_paths,
-        export_id=export_id,
-        photo_filter=payload.filter,
-    )
-
-    cloud_img_url = ""
-    cloud_img_pid = ""
-    try:
-        cloud_img = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id)
-        if cloud_img and cloud_img.get("secure_url"):
-            cloud_img_url = cloud_img["secure_url"]
-            cloud_img_pid = cloud_img.get("public_id", "")
-    except Exception:
-        pass
-
-    cloud_ps_url = ""
-    if print_sheet_path and print_sheet_path.exists():
-        try:
-            cloud_ps = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}")
-            if cloud_ps and cloud_ps.get("secure_url"):
-                cloud_ps_url = cloud_ps["secure_url"]
-        except Exception:
-            pass
-
-    cloud_gif_url = ""
-    if gif_path and gif_path.exists():
-        try:
-            cloud_gif = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id)
-            if cloud_gif and cloud_gif.get("secure_url"):
-                cloud_gif_url = cloud_gif["secure_url"]
-        except Exception:
-            pass
-
-    cloud_mp4_url = ""
-    if mp4_path and mp4_path.exists():
-        try:
-            cloud_mp4 = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}")
-            if cloud_mp4 and cloud_mp4.get("secure_url"):
-                cloud_mp4_url = cloud_mp4["secure_url"]
-        except Exception:
-            pass
+    export_id = rendered["export_id"]
+    output_path = rendered["output_path"]
+    print_sheet_path = rendered["print_sheet_path"]
+    gif_path = rendered["gif_path"]
+    mp4_path = rendered["mp4_path"]
+    cloud_img_url = rendered["cloud_img_url"]
+    cloud_img_pid = rendered["cloud_img_pid"]
+    cloud_ps_url = rendered["cloud_ps_url"]
+    cloud_gif_url = rendered["cloud_gif_url"]
+    cloud_mp4_url = rendered["cloud_mp4_url"]
 
     final_img_url = cloud_img_url or f"/exports/{output_path.name}"
     final_mp4_url = cloud_mp4_url or (f"/exports/{mp4_path.name}" if (mp4_path and mp4_path.exists()) else "")
@@ -3755,7 +3825,8 @@ async def api_request_print_job(token: str, payload: RequestPrintPayload, reques
             "print_package": _decorate_packages([print_pkg], pricing_on)[0] if print_pkg else None,
         }
 
-    # Paid Mode & customer chose "Không in" upfront -> create VietQR + awaiting_payment job
+    # Paid Mode & customer chose "Không in" upfront -> cancel any superseded unpaid print jobs first
+    cancel_awaiting_print_jobs_for_session(token)
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     owner_uid = bs.get("user_id") or f"guest_{token}"

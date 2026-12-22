@@ -35,6 +35,14 @@ IS_SQLITE = DATABASE_URL.startswith("sqlite:///")
 engine_kwargs: Dict[str, Any] = {"pool_pre_ping": True}
 if IS_SQLITE:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
+else:
+    # Tuned for 30-50 concurrent photobooth groups + 3s payment polling on Render PostgreSQL
+    engine_kwargs.update({
+        "pool_size": 10,
+        "max_overflow": 20,
+        "pool_recycle": 300,
+        "pool_timeout": 30,
+    })
 
 engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -137,7 +145,7 @@ class Order(Base):
     amount = Column(Integer, nullable=False)
     status = Column(String(24), default="pending", index=True, nullable=False)  # pending / paid / expired
     payment_provider = Column(String(32), nullable=True)
-    provider_tx_id = Column(String(128), nullable=True)
+    provider_tx_id = Column(String(128), index=True, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     paid_at = Column(DateTime, nullable=True)
 
@@ -1235,6 +1243,61 @@ def create_payment_order(
         db.commit()
         db.refresh(row)
         return _order_to_dict(row)
+
+
+def expire_superseded_pending_orders(
+    session_id: str,
+    prefix: str = "PB",
+    keep_order_code: str = "",
+) -> int:
+    """Expire older pending orders for the same session when user goes Back and picks a different package."""
+    sid = (session_id or "").strip()
+    pfx = (prefix or "PB").strip().upper()
+    keep = (keep_order_code or "").strip().upper()
+    if not sid:
+        return 0
+    with SessionLocal() as db:
+        q = db.query(Order).filter(
+            Order.session_id == sid,
+            Order.status == "pending",
+            Order.order_code.like(f"{pfx}%"),
+        )
+        if keep:
+            q = q.filter(Order.order_code != keep)
+        rows = q.all()
+        for r in rows:
+            r.status = "expired"
+        if rows:
+            db.commit()
+        return len(rows)
+
+
+def cancel_awaiting_print_jobs_for_session(session_token: str) -> int:
+    """Cancel older unpaid `awaiting_payment` print jobs & expire their `PR...` orders before creating a new choice."""
+    tok = (session_token or "").strip()
+    if not tok:
+        return 0
+    with SessionLocal() as db:
+        rows = (
+            db.query(PrintJob)
+            .filter(
+                PrintJob.session_token == tok,
+                PrintJob.status == "pending",
+                PrintJob.payment_status == "awaiting_payment",
+            )
+            .all()
+        )
+        order_codes = []
+        for r in rows:
+            r.status = "cancelled"
+            if r.order_code:
+                order_codes.append(r.order_code)
+        if order_codes:
+            for o in db.query(Order).filter(Order.order_code.in_(order_codes), Order.status == "pending").all():
+                o.status = "expired"
+        if rows:
+            db.commit()
+        return len(rows)
 
 
 def is_payment_tx_processed(provider_tx_id: str) -> bool:
@@ -2486,11 +2549,19 @@ def get_revenue_stats() -> Dict[str, Any]:
                 post_print_rev += max(0, int(pj.price or 0))
 
         print_rev = upfront_print_rev + post_print_rev
+        paid_frame_orders = (
+            db.query(Order)
+            .filter(Order.status == "paid", Order.order_code.like("FR%"))
+            .all()
+        )
+        frame_rev = sum(max(0, int(o.amount or 0)) for o in paid_frame_orders)
         return {
             "shoot_revenue": shoot_rev,
             "print_revenue": print_rev,
-            "total_revenue": shoot_rev + print_rev,
+            "frame_revenue": frame_rev,
+            "total_revenue": shoot_rev + print_rev + frame_rev,
             "paid_sessions_count": len(paid_sessions),
+            "paid_frames_count": len(paid_frame_orders),
             "paid_prints_count": len(upfront_print_tokens) + sum(
                 1 for pj in paid_print_jobs if pj.session_token not in upfront_print_tokens and int(pj.price or 0) > 0
             ),

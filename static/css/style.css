@@ -1545,11 +1545,11 @@ code {
 
 .vietqr-img-box img {
   width: 100%;
-  max-width: 240px;
+  max-width: 268px;
   height: auto;
   display: block;
   margin: 0 auto;
-  border-radius: 8px;
+  border-radius: 10px;
 }
 
 .vietqr-info-list {
@@ -1577,16 +1577,16 @@ code {
 
 .vietqr-amount-val {
   color: var(--text);
-  font-size: 16px;
+  font-size: 20px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
 
 .vietqr-code-val {
   color: var(--warning);
-  font-size: 16px;
+  font-size: 19px;
   font-weight: 800;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
 }
 
