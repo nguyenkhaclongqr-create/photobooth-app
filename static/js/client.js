@@ -705,9 +705,11 @@
       fetchModes();
       fetchPackages();
     } else if (target === 4) {
+      // Immediately render current print packages (at minimum "Không in 0đ") so Step 4 is NEVER blank
+      renderPrintPackages();
+      updatePackageCheckoutBar();
       fetchModes();
       fetchPrintPackages();
-      updatePackageCheckoutBar();
     } else if (target === 6) {
       updatePackageTimerUI();
       renderPhotos();
@@ -1333,12 +1335,18 @@
     }
   }
 
-  async function fetchPrintPackages() {
+  async function fetchPrintPackages(retryCount = 0) {
     try {
-      const res = await fetchWithTimeout("/api/print-packages", { cache: "no-store" }, 10000);
-      if (!res.ok) return;
+      const res = await fetchWithTimeout("/api/print-packages", { cache: "no-store" }, 12000);
+      if (!res.ok) {
+        if (retryCount < 1 && res.status >= 500) {
+          await new Promise((r) => setTimeout(r, 800));
+          return fetchPrintPackages(retryCount + 1);
+        }
+        throw new Error(`HTTP ${res.status}`);
+      }
       const data = await res.json();
-      state.printPackages = data.print_packages || [];
+      state.printPackages = Array.isArray(data.print_packages) ? data.print_packages : [];
       if (data.pricing_enabled !== undefined) {
         state.pricingEnabled = Boolean(data.pricing_enabled);
       }
@@ -1348,10 +1356,17 @@
       ) {
         state.selectedPrintPackageId = "";
       }
+      state.printPackagesLoadFailed = false;
+    } catch (e) {
+      if (retryCount < 1) {
+        await new Promise((r) => setTimeout(r, 800));
+        return fetchPrintPackages(retryCount + 1);
+      }
+      state.printPackagesLoadFailed = true;
+      console.warn("[Step4] fetchPrintPackages failed:", e);
+    } finally {
       renderPrintPackages();
       updatePackageCheckoutBar();
-    } catch (e) {
-      console.error(e);
     }
   }
 
@@ -1376,13 +1391,37 @@
     noneDesc.className = "package-card-desc";
     noneDesc.textContent = "Tải ảnh gốc siêu nét + Video kỷ niệm qua QR (có thể mua thêm bản in sau)";
     noneCard.append(noneTop, noneDesc);
-    noneCard.addEventListener("click", () => {
+    noneCard.addEventListener("click", (e) => {
+      e.preventDefault();
       if (state.captureEnded) return;
       state.selectedPrintPackageId = "";
       renderPrintPackages();
       updatePackageCheckoutBar();
     });
     printPackageGrid.appendChild(noneCard);
+
+    if (!state.printPackages.length && state.printPackagesLoadFailed) {
+      const retryCard = document.createElement("button");
+      retryCard.type = "button";
+      retryCard.className = "print-pkg-card";
+      const rTop = document.createElement("div");
+      rTop.className = "package-card-top";
+      const rTitle = document.createElement("div");
+      rTitle.className = "package-card-title";
+      rTitle.textContent = "🔄 Tải lại danh sách gói in";
+      rTop.appendChild(rTitle);
+      const rDesc = document.createElement("div");
+      rDesc.className = "package-card-desc";
+      rDesc.textContent = "Mạng vừa chập chờn — bấm để tải lại các gói in ảnh cứng.";
+      retryCard.append(rTop, rDesc);
+      retryCard.addEventListener("click", (e) => {
+        e.preventDefault();
+        state.printPackagesLoadFailed = false;
+        fetchPrintPackages(0);
+      });
+      printPackageGrid.appendChild(retryCard);
+      return;
+    }
 
     state.printPackages.forEach((pp) => {
       const isSelected = state.selectedPrintPackageId === pp.id;
@@ -1411,7 +1450,8 @@
       desc.textContent = pp.description || `In ${pp.copies} bản ảnh giấy siêu nét lấy tại quầy`;
 
       card.append(topRow, desc);
-      card.addEventListener("click", () => {
+      card.addEventListener("click", (e) => {
+        e.preventDefault();
         if (state.captureEnded) return;
         state.selectedPrintPackageId = pp.id;
         renderPrintPackages();
@@ -1597,6 +1637,21 @@
           10000
         );
         console.log("[Step4] Retry select-package HTTP status:", res.status);
+      }
+
+      // If Render momentarily returned 502/503, retry once automatically before reporting error
+      if (res.status >= 500 && res.status <= 504) {
+        console.warn(`[Step4] Server transient HTTP ${res.status}, retrying select-package once...`);
+        await new Promise((r) => setTimeout(r, 800));
+        res = await fetchWithTimeout(
+          `/api/sessions/${encodeURIComponent(tok)}/select-package`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: reqBody,
+          },
+          10000
+        );
       }
 
       if (handleAuthFailure(res.status)) return;
@@ -2502,7 +2557,7 @@
   async function fetchSessions(autoSelectNewest = false) {
     try {
       const prevNewest = state.sessions.length ? state.sessions[0].id : null;
-      const res = await fetchWithTimeout("/api/user/sessions", { cache: "no-store" }, 10000);
+      const res = await fetchWithTimeout("/api/user/sessions", { cache: "no-store" }, 15000);
       if (handleAuthFailure(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
@@ -2531,13 +2586,13 @@
       renderPhotos();
       await renderPreview();
     } catch (e) {
-      console.error(e);
+      if (!e || e.name !== "AbortError") console.warn("[Kiosk] fetchSessions:", e);
     }
   }
 
   async function fetchAlbum() {
     try {
-      const res = await fetchWithTimeout("/api/album", { cache: "no-store" }, 10000);
+      const res = await fetchWithTimeout("/api/album", { cache: "no-store" }, 15000);
       if (handleAuthFailure(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
@@ -2545,7 +2600,7 @@
       if (albumCountBadge) albumCountBadge.textContent = String(state.album.length);
       renderAlbumGrid();
     } catch (e) {
-      console.error(e);
+      if (!e || e.name !== "AbortError") console.warn("[Kiosk] fetchAlbum:", e);
     }
   }
 
