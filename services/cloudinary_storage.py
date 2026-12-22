@@ -1,14 +1,17 @@
 import base64
+import gc
 import logging
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import cloudinary
 import cloudinary.uploader
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .chroma_key import MAX_FRAME_UPLOAD_BYTES, process_uploaded_frame_image
 from .storage import FRAMES_DIR
@@ -264,3 +267,111 @@ def upload_video_mp4_to_cloudinary(
     except Exception as exc:
         logger.warning("Cloudinary video upload failed (%s): %s", session_id, exc)
         return None
+
+
+def encode_raw_photo_jpeg_bytes(file_path: Path, quality: int = 90, max_side: int = 2400) -> bytes:
+    """
+    Convert a raw captured photo to clean RGB JPEG (~90% quality) preserving exact aspect ratio
+    (NEVER crops or stretches), capping extreme dimensions to keep Render 512MB RAM light & fast on 4G.
+    """
+    if not file_path or not file_path.exists():
+        return b""
+    try:
+        with Image.open(file_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+            if max(im.width, im.height) > max_side:
+                im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            im.save(buf, format="JPEG", quality=max(75, min(95, int(quality))), optimize=True, progressive=True)
+            out = buf.getvalue()
+            im.close()
+        return out if detect_valid_export_image_format(out) == "jpg" else b""
+    except Exception as exc:
+        logger.warning("Failed to encode raw photo %s to JPEG: %s", file_path, exc)
+        return b""
+
+
+def upload_raw_photo_to_cloudinary(
+    file_path: Path,
+    session_code: str,
+    index: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Encode one raw photo to JPEG 90% and upload directly to `photobooth/exports/{session_code}/raw`
+    with NO eager transformations. Wrapped in try/except so a single failure never harms the session.
+    """
+    if not is_cloudinary_configured():
+        return None
+    try:
+        jpeg_bytes = encode_raw_photo_jpeg_bytes(file_path, quality=90)
+        if not jpeg_bytes:
+            return None
+        _configure_cloudinary()
+        safe_code = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or "SESSION").strip())[:32] or "SESSION"
+        folder = f"photobooth/exports/{safe_code}/raw"
+        slug = f"raw_{index:02d}_{uuid.uuid4().hex[:6]}"
+        result = cloudinary.uploader.upload(
+            BytesIO(jpeg_bytes),
+            folder=folder,
+            public_id=slug,
+            resource_type="image",
+            format="jpg",
+            overwrite=True,
+        )
+        secure_url = result.get("secure_url")
+        public_id = result.get("public_id")
+        if not secure_url:
+            return None
+        return {
+            "index": index,
+            "secure_url": secure_url,
+            "public_id": public_id or "",
+            "filename": f"{safe_code}_raw_{index:02d}.jpg",
+        }
+    except Exception as exc:
+        logger.warning("Cloudinary raw photo upload failed (code=%s, idx=%d): %s", session_code, index, exc)
+        return None
+
+
+def upload_raw_photos_batch_to_cloudinary(
+    photo_paths: List[Path],
+    session_code: str,
+    max_workers: int = 2,
+) -> List[Dict[str, Any]]:
+    """
+    Upload all raw session photos to Cloudinary `photobooth/exports/{session_code}/raw`
+    with bounded concurrency (max 2-3 workers to protect 512MB RAM and avoid timeouts).
+    Each photo is independently guarded by try/except so one failure never breaks the session or QR.
+    """
+    if not photo_paths or not is_cloudinary_configured():
+        return []
+    capped_workers = max(1, min(3, int(max_workers or 2)))
+    dedup_paths: List[Path] = []
+    seen: set = set()
+    for p in photo_paths:
+        if not p:
+            continue
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen and p.exists():
+            seen.add(key)
+            dedup_paths.append(p)
+    if not dedup_paths:
+        return []
+
+    results_by_idx: Dict[int, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=capped_workers) as pool:
+        future_map = {
+            pool.submit(upload_raw_photo_to_cloudinary, p, session_code, idx): idx
+            for idx, p in enumerate(dedup_paths, start=1)
+        }
+        for fut in as_completed(future_map):
+            idx = future_map[fut]
+            try:
+                item = fut.result()
+                if item and item.get("secure_url"):
+                    results_by_idx[idx] = item
+            except Exception as exc:
+                logger.warning("Raw photo worker failed (code=%s, idx=%d): %s", session_code, idx, exc)
+
+    gc.collect()
+    return [results_by_idx[i] for i in sorted(results_by_idx.keys())]

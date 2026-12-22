@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261222q" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261222r" />
 </head>
 <body class="kiosk-body">
 
@@ -439,13 +439,15 @@
 
             <!-- Compact Photo Selector Strip for Screen 7 -->
             <div class="s7-photo-picker-bar">
-              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
                 <span class="pill" id="selectedCountPill">Đã chọn 0 / 4</span>
-                <div style="display:flex; gap:6px;">
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <button class="btn btn-sm btn-primary hidden" id="btnOpenPhotoPicker" type="button">🖼️ Chọn ảnh vào khung</button>
                   <button class="btn btn-sm" id="btnAutoPick" type="button">✨ Chọn nhanh</button>
                   <button class="btn btn-sm btn-ghost" id="btnClearPick" type="button">✕ Bỏ chọn</button>
                 </div>
               </div>
+              <div id="s7ExtraPhotosNotice" class="s7-extra-notice hidden"></div>
               <div class="s7-photo-strip" id="screen7PhotoStrip"></div>
             </div>
           </div>
@@ -682,6 +684,32 @@
     </div>
   </div>
 
+  <!-- MANDATORY PHOTO PICKER MODAL (WHEN CAPTURED PHOTOS > FRAME SLOTS) -->
+  <div class="modal-backdrop hidden" id="photoPickerModal">
+    <div class="modal-card" style="max-width:680px;">
+      <div class="modal-head">
+        <h2 id="photoPickerTitle">🖼️ Chọn ảnh vào khung</h2>
+        <button class="modal-close" id="btnClosePhotoPicker" type="button" aria-label="Đóng">✕</button>
+      </div>
+      <p id="photoPickerSubtitle" style="margin:0 0 12px; font-size:13.5px; color:var(--text-muted); line-height:1.5;">
+        Chạm lần lượt vào các ảnh đẹp nhất để xếp vào từng ô của khung (toàn bộ ảnh lẻ gốc vẫn được giữ trong mã QR).
+      </p>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+        <span class="pill" id="photoPickerCountPill">Đã chọn 0 / 2 ảnh</span>
+        <div style="display:flex; gap:6px;">
+          <button class="btn btn-sm" id="btnModalAutoPick" type="button">✨ Tự chọn nhanh</button>
+          <button class="btn btn-sm btn-ghost" id="btnModalClearPick" type="button">✕ Chọn lại</button>
+        </div>
+      </div>
+      <div class="photo-picker-modal-grid" id="photoPickerModalGrid"></div>
+      <div style="display:flex; gap:10px; margin-top:14px;">
+        <button class="btn btn-primary btn-xl" id="btnConfirmPhotoPicker" type="button" disabled style="flex:1;">
+          ✅ Xác nhận xếp vào khung
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- MY ALBUM MODAL -->
   <div class="modal-backdrop hidden" id="albumModal">
     <div class="modal-card">
@@ -695,6 +723,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261222q"></script>
+  <script src="/static/js/client.js?v=20261222r"></script>
 </body>
 </html>

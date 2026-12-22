@@ -336,6 +336,99 @@
       display: block;
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.10);
     }
+    .raw-section {
+      margin-top: 20px;
+      padding: 16px;
+      border-radius: 16px;
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      text-align: left;
+    }
+    .raw-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .raw-section-title {
+      font-size: 15.5px;
+      font-weight: 800;
+      color: var(--text);
+      margin: 0;
+    }
+    .raw-section-hint {
+      font-size: 12px;
+      font-weight: 600;
+      color: #92400E;
+      background: #FFFBEB;
+      border: 1px solid #FDE68A;
+      border-radius: 10px;
+      padding: 7px 10px;
+      margin-bottom: 12px;
+      line-height: 1.45;
+    }
+    .raw-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (min-width: 520px) {
+      .raw-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+    .raw-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 7px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      position: relative;
+    }
+    .raw-img-wrap {
+      position: relative;
+      border-radius: 9px;
+      overflow: hidden;
+      background: var(--subtle);
+      aspect-ratio: 3 / 4;
+    }
+    .raw-img-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      display: block;
+    }
+    .raw-badge {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      background: rgba(26, 26, 26, 0.78);
+      color: #FFFFFF;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 9999px;
+    }
+    .btn-raw-dl {
+      display: block;
+      width: 100%;
+      text-align: center;
+      text-decoration: none;
+      padding: 9px 10px;
+      border-radius: 9999px;
+      font-weight: 700;
+      font-size: 12.5px;
+      color: #FFFFFF;
+      background: var(--accent);
+    }
+    .btn-raw-dl:active {
+      opacity: 0.85;
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -634,6 +727,66 @@
           };
           mediaPollTimer = setTimeout(pollMediaOnce, 5000);
         }
+
+        const rawSectionSlot = document.createElement("div");
+        content.appendChild(rawSectionSlot);
+
+        function renderRawPhotosSection(d) {
+          rawSectionSlot.replaceChildren();
+          const rawList = Array.isArray(d.raw_image_urls) ? d.raw_image_urls.filter((it) => it && safeUrl(it.secure_url)) : [];
+          if (!rawList.length) {
+            return; // Legacy sessions without raw_image_urls: hide cleanly with zero error
+          }
+          const sec = document.createElement("div");
+          sec.className = "raw-section";
+
+          const head = document.createElement("div");
+          head.className = "raw-section-head";
+          const hTitle = document.createElement("h2");
+          hTitle.className = "raw-section-title";
+          hTitle.textContent = `📸 Ảnh lẻ đã chụp (${rawList.length} ảnh)`;
+          head.appendChild(hTitle);
+
+          const rHint = document.createElement("div");
+          rHint.className = "raw-section-hint";
+          rHint.textContent = '📱 Trên iPhone / Zalo: nhấn giữ ảnh → Lưu vào Ảnh';
+
+          const grid = document.createElement("div");
+          grid.className = "raw-grid";
+          rawList.forEach((item, i) => {
+            const idxNum = item.index || (i + 1);
+            const imgSrc = safeUrl(item.secure_url);
+            const dlHref = safeUrl(item.download_url) || imgSrc;
+            const dlFile = item.filename || `${data.session_code || exportId}_raw_${String(idxNum).padStart(2, "0")}.jpg`;
+
+            const card = document.createElement("div");
+            card.className = "raw-card";
+
+            const wrap = document.createElement("div");
+            wrap.className = "raw-img-wrap";
+            const imgEl = document.createElement("img");
+            imgEl.src = imgSrc;
+            imgEl.alt = `Ảnh lẻ #${idxNum}`;
+            imgEl.loading = "lazy";
+            const badge = document.createElement("span");
+            badge.className = "raw-badge";
+            badge.textContent = `#${idxNum}`;
+            wrap.append(imgEl, badge);
+
+            const btn = document.createElement("a");
+            btn.className = "btn-raw-dl";
+            btn.href = dlHref;
+            btn.setAttribute("download", dlFile);
+            btn.textContent = "⬇️ Tải";
+
+            card.append(wrap, btn);
+            grid.appendChild(card);
+          });
+
+          sec.append(head, rHint, grid);
+          rawSectionSlot.appendChild(sec);
+        }
+        renderRawPhotosSection(data);
 
         // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)
         if (data.can_request_print && data.session_token) {

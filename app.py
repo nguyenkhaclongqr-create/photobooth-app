@@ -39,6 +39,7 @@ from services.cloudinary_storage import (
     upload_export_gif_to_cloudinary,
     upload_export_image_to_cloudinary,
     upload_frame_png,
+    upload_raw_photos_batch_to_cloudinary,
     upload_video_mp4_to_cloudinary,
 )
 from services.compositor import (
@@ -313,10 +314,16 @@ def _is_cloudinary_cdn_url(url: Optional[str]) -> bool:
 
 def _cleanup_expired_cloudinary_assets(limit: int = 25) -> Dict[str, int]:
     """
-    Auto-cleanup expired (> 24h) Cloudinary images & videos to prevent Free-tier quota exhaustion.
+    Auto-cleanup expired (> 24h) Cloudinary images, raw photos & videos to prevent Free-tier quota exhaustion.
     Every destroy() call is wrapped in try/except so missing assets or network blips never crash the server.
     """
-    stats = {"scanned": 0, "destroyed_images": 0, "destroyed_videos": 0, "cleaned_sessions": 0}
+    stats = {
+        "scanned": 0,
+        "destroyed_images": 0,
+        "destroyed_raw_images": 0,
+        "destroyed_videos": 0,
+        "cleaned_sessions": 0,
+    }
     if not is_cloudinary_configured():
         return stats
     try:
@@ -330,18 +337,94 @@ def _cleanup_expired_cloudinary_assets(limit: int = 25) -> Dict[str, int]:
         tok = bs.get("session_token") or ""
         img_pid = (bs.get("cloudinary_image_public_id") or "").strip()
         vid_pid = (bs.get("cloudinary_video_public_id") or "").strip()
+        raw_items = bs.get("raw_image_urls") or []
         if img_pid:
             if destroy_cloudinary_asset(img_pid, resource_type="image"):
                 stats["destroyed_images"] += 1
         if vid_pid:
             if destroy_cloudinary_asset(vid_pid, resource_type="video"):
                 stats["destroyed_videos"] += 1
+        for r_item in raw_items:
+            r_pid = str((r_item or {}).get("public_id") or "").strip()
+            if r_pid:
+                if destroy_cloudinary_asset(r_pid, resource_type="image"):
+                    stats["destroyed_raw_images"] += 1
         try:
             if tok and mark_booth_session_cloudinary_cleaned(tok):
                 stats["cleaned_sessions"] += 1
         except Exception:
             pass
     return stats
+
+
+def _format_raw_image_urls_for_client(
+    raw_items: Optional[List[Dict[str, Any]]],
+    session_code: str,
+) -> List[Dict[str, Any]]:
+    """Enrich stored `raw_image_urls` with direct Cloudinary `fl_attachment` download URLs."""
+    out: List[Dict[str, Any]] = []
+    if not raw_items:
+        return out
+    safe_code = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or "PB").strip())[:32] or "PB"
+    for pos, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("secure_url") or item.get("url") or "").strip()
+        if not _is_cloudinary_cdn_url(url):
+            continue
+        idx = int(item.get("index") or pos)
+        fname = str(item.get("filename") or f"{safe_code}_raw_{idx:02d}.jpg").strip()
+        out.append({
+            "index": idx,
+            "secure_url": url,
+            "public_id": str(item.get("public_id") or "").strip(),
+            "filename": fname,
+            "download_url": build_cloudinary_attachment_url(url, f"{safe_code}_raw_{idx:02d}"),
+        })
+    return out
+
+
+def _collect_all_session_raw_paths(
+    source_folder: str,
+    selected_paths: List[Path],
+    all_photo_names: Optional[List[str]] = None,
+) -> List[Path]:
+    """
+    Collect ALL raw photos captured/uploaded in the session (e.g. all 5 shots even if the user
+    chose a 2-slot frame), deduplicated and preserving original capture order.
+    """
+    ordered: List[Path] = []
+    seen: set = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if not p or not p.exists() or not p.is_file():
+            return
+        k = str(p.resolve())
+        if k not in seen:
+            seen.add(k)
+            ordered.append(p)
+
+    # 1. Explicit full photo list sent by frontend (exact capture order)
+    for fname in (all_photo_names or [])[:24]:
+        _add(resolve_photo_path(source_folder, fname))
+
+    # 2. If frontend didn't send all_photos, scan the session folder on disk (chronological)
+    if not ordered and source_folder:
+        folder_dir = (HOT_FOLDER_DIR / source_folder).resolve()
+        if folder_dir.exists() and folder_dir.is_dir() and folder_dir.parent == HOT_FOLDER_DIR.resolve():
+            img_files = [
+                p for p in folder_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+            ]
+            img_files.sort(key=lambda p: (p.stat().st_mtime, p.name))
+            for p in img_files[:24]:
+                _add(p)
+
+    # 3. Always ensure every selected photo used in the composite is included
+    for p in selected_paths:
+        _add(p)
+
+    return ordered
 
 
 def _maybe_schedule_cloudinary_cleanup(background_tasks: Optional[BackgroundTasks] = None) -> None:
@@ -3624,6 +3707,7 @@ class CompleteSessionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     frame_id: str
     photos: List[str]
+    all_photos: List[str] = []
     filter: str = "original"
     footer_text: str = ""
     footer_color: str = "auto"
@@ -4582,10 +4666,14 @@ async def api_complete_booth_session(
     if not _validate_image_bytes_strict(lossless_png_bytes):
         raise HTTPException(status_code=500, detail="Ảnh ghép xuất ra không hợp lệ (file rỗng hoặc sai định dạng PNG).")
 
-    # PRIMARY STORE: Upload validated PNG directly to Cloudinary (`photobooth/exports`, NO eager) & commit to PostgreSQL BEFORE returning QR!
+    # Collect ALL raw photos of this session (e.g. all 5 captured shots even for a 2-slot frame)
+    all_raw_paths = _collect_all_session_raw_paths(source_folder, photo_paths, payload.all_photos)
+
+    # PRIMARY STORE: Upload validated PNG + all raw photos (JPEG 90%, max 2 concurrent) to Cloudinary & commit to PostgreSQL BEFORE returning QR!
     sess_code_now = format_session_code(token)
     primary_cloud_img_url = ""
     primary_cloud_img_pid = ""
+    uploaded_raw_images: List[Dict[str, Any]] = []
     if is_cloudinary_configured():
         try:
             cl_up = await asyncio.wait_for(
@@ -4616,6 +4704,36 @@ async def api_complete_booth_session(
             logging.getLogger("photobooth.cloudinary").warning(
                 "Primary Cloudinary composite upload failed (%s), falling back to Google Drive: %s", token, exc
             )
+
+        # Upload all raw session photos as JPEG ~90% (max 2 concurrent workers; per-photo try/except never breaks QR!)
+        if all_raw_paths:
+            try:
+                uploaded_raw_images = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        upload_raw_photos_batch_to_cloudinary,
+                        all_raw_paths,
+                        sess_code_now,
+                        2,
+                    ),
+                    timeout=20.0,
+                )
+                if uploaded_raw_images:
+                    updated_after_raw = set_booth_session_cloudinary(
+                        session_token=token,
+                        raw_image_urls=uploaded_raw_images,
+                    )
+                    if updated_after_raw:
+                        completed_bs = updated_after_raw
+                    update_db_export_media(
+                        export_id=export_id,
+                        raw_image_urls=uploaded_raw_images,
+                    )
+            except Exception as exc:
+                logging.getLogger("photobooth.cloudinary").warning(
+                    "Raw photos Cloudinary batch upload incomplete/timed out (%s) — composite & QR unaffected: %s",
+                    token,
+                    exc,
+                )
 
     # FALLBACK STORE (when Cloudinary unconfigured or failed): immediately persist composite PNG to Google Drive!
     if not primary_cloud_img_url and is_google_drive_configured():
@@ -4671,7 +4789,7 @@ async def api_complete_booth_session(
         export_id=export_id,
         output_path=output_path,
         print_sheet_path=print_sheet_path,
-        photo_paths=photo_paths,
+        photo_paths=all_raw_paths or photo_paths,
         frame_name=frame.get("name", "PHOTOBOOTH"),
         photo_filter=payload.filter,
         footer_text=payload.footer_text,
@@ -4744,6 +4862,10 @@ async def api_complete_booth_session(
         "expires_at": completed_bs.get("expires_at", ""),
         "cloudinary_image_url": primary_cloud_img_url,
         "cloudinary_video_url": completed_bs.get("cloudinary_video_url") or "",
+        "raw_image_urls": _format_raw_image_urls_for_client(
+            uploaded_raw_images or completed_bs.get("raw_image_urls") or [],
+            sess_code_now,
+        ),
         "image_url": resp_img_url,
         "download_url": resp_dl_url,
         "download_filename": f"{sess_code_now}.png",
@@ -5757,6 +5879,10 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
                 "print_paid": bool(bs.get("print_paid")),
                 "cloudinary_image_url": raw_cloud_img if has_cloud_img else "",
                 "cloudinary_video_url": cloud_vid if has_cloud_vid else "",
+                "raw_image_urls": _format_raw_image_urls_for_client(
+                    bs.get("raw_image_urls") or (rec.get("raw_image_urls") if rec else []) or [],
+                    sess_code,
+                ),
                 "image_storage": image_storage,
                 "drive_upload_status": bs.get("drive_upload_status") or "pending",
                 "drive_file_id": drive_comp_id,
@@ -5827,6 +5953,10 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
             "height": out_h,
             "format_type": "strip_2x6" if out_w <= 700 else "sheet_4x6",
             "image_ready": True,
+            "raw_image_urls": _format_raw_image_urls_for_client(
+                rec.get("raw_image_urls") or [],
+                f"PB_{rec['id'][:6].upper()}",
+            ),
             "image_url": f"/api/exports/{rec['id']}/image",
             "download_url": f"/api/exports/{rec['id']}/download",
             "download_filename": f"PB_{rec['id'][:6].upper()}.png",

@@ -234,6 +234,17 @@
   const selectedCountPill = document.getElementById("selectedCountPill");
   const btnAutoPick = document.getElementById("btnAutoPick");
   const btnClearPick = document.getElementById("btnClearPick");
+  const btnOpenPhotoPicker = document.getElementById("btnOpenPhotoPicker");
+  const s7ExtraPhotosNotice = document.getElementById("s7ExtraPhotosNotice");
+  const photoPickerModal = document.getElementById("photoPickerModal");
+  const btnClosePhotoPicker = document.getElementById("btnClosePhotoPicker");
+  const photoPickerTitle = document.getElementById("photoPickerTitle");
+  const photoPickerSubtitle = document.getElementById("photoPickerSubtitle");
+  const photoPickerCountPill = document.getElementById("photoPickerCountPill");
+  const photoPickerModalGrid = document.getElementById("photoPickerModalGrid");
+  const btnModalAutoPick = document.getElementById("btnModalAutoPick");
+  const btnModalClearPick = document.getElementById("btnModalClearPick");
+  const btnConfirmPhotoPicker = document.getElementById("btnConfirmPhotoPicker");
   const photoGrid = document.getElementById("photoGrid");
   const screen7PhotoStrip = document.getElementById("screen7PhotoStrip");
   const readyToFrameBanner = document.getElementById("readyToFrameBanner");
@@ -2164,12 +2175,139 @@
     }
   }
 
-  function selectFrameNow(fid) {
+  function findBestFrameForPhotoCount(shotCount) {
+    if (!state.frames || !state.frames.length) return null;
+    const count = Math.max(1, Number(shotCount) || 4);
+    const unlocked = state.frames.filter((f) => !isFrameLocked(f));
+    const pool = unlocked.length ? unlocked : state.frames;
+    // 1. Exact slot count match (e.g. 5 captured shots -> 5-slot frame)
+    const exact = pool.find((f) => Array.isArray(f.slots) && f.slots.length === count);
+    if (exact) return exact;
+    // 2. Nearest frame with slots <= shotCount (largest that fits without needing extra shots)
+    const fitting = pool
+      .filter((f) => Array.isArray(f.slots) && f.slots.length > 0 && f.slots.length <= count)
+      .sort((a, b) => b.slots.length - a.slots.length);
+    if (fitting.length) return fitting[0];
+    // 3. Nearest frame overall
+    const sorted = [...pool].sort(
+      (a, b) => Math.abs(((a.slots || []).length || 4) - count) - Math.abs(((b.slots || []).length || 4) - count)
+    );
+    return sorted[0] || state.frames[0];
+  }
+
+  function renderPhotoPickerModal() {
+    if (!photoPickerModal || !photoPickerModalGrid) return;
+    const session = getSelectedSession();
+    const frame = getSelectedFrame();
+    const needed = getRequiredSlotCount();
+    const total = session && Array.isArray(session.photos) ? session.photos.length : 0;
+    const picked = state.selectedPhotos.length;
+
+    if (photoPickerTitle) {
+      photoPickerTitle.textContent = `🖼️ Chọn đúng ${needed} ảnh cho khung "${(frame && frame.name) || `${needed} ô`}"`;
+    }
+    if (photoPickerSubtitle) {
+      photoPickerSubtitle.textContent =
+        `Bạn đã chụp ${total} ảnh, khung này có ${needed} ô ảnh. Hãy chạm chọn đúng ${needed} tấm đẹp nhất vào khung (toàn bộ ${total} ảnh lẻ gốc vẫn được giữ trong mã QR tải về!).`;
+    }
+    if (photoPickerCountPill) {
+      photoPickerCountPill.textContent = `Đã chọn ${picked} / ${needed} ảnh`;
+      photoPickerCountPill.classList.toggle("ready", picked === needed);
+    }
+    if (btnConfirmPhotoPicker) {
+      btnConfirmPhotoPicker.disabled = picked !== needed;
+      btnConfirmPhotoPicker.textContent =
+        picked === needed
+          ? `✅ Xác nhận ${needed} ảnh vào khung`
+          : `Chọn thêm ${Math.max(0, needed - picked)} ảnh nữa (${picked}/${needed})`;
+    }
+
+    photoPickerModalGrid.replaceChildren();
+    if (!session || !session.photos || !session.photos.length) return;
+    session.photos.forEach((p, idx) => {
+      const orderIdx = state.selectedPhotos.indexOf(p.filename);
+      const isSelected = orderIdx !== -1;
+      const tile = document.createElement("div");
+      tile.className = "photo-tile" + (isSelected ? " selected" : "");
+      const img = document.createElement("img");
+      img.src = safeUrl(p.thumb_url);
+      img.alt = `Ảnh #${idx + 1}`;
+      img.loading = "lazy";
+      tile.appendChild(img);
+      if (isSelected) {
+        const ord = document.createElement("div");
+        ord.className = "photo-order";
+        ord.textContent = String(orderIdx + 1);
+        tile.appendChild(ord);
+      }
+      tile.addEventListener("click", () => {
+        togglePhotoSelection(p.filename);
+        renderPhotoPickerModal();
+      });
+      photoPickerModalGrid.appendChild(tile);
+    });
+  }
+
+  function openPhotoPickerModal() {
+    if (!photoPickerModal) return;
+    renderPhotoPickerModal();
+    photoPickerModal.classList.remove("hidden");
+  }
+
+  function closePhotoPickerModal() {
+    if (photoPickerModal) photoPickerModal.classList.add("hidden");
+  }
+
+  if (btnOpenPhotoPicker) btnOpenPhotoPicker.addEventListener("click", openPhotoPickerModal);
+  if (btnClosePhotoPicker) btnClosePhotoPicker.addEventListener("click", closePhotoPickerModal);
+  if (btnConfirmPhotoPicker) btnConfirmPhotoPicker.addEventListener("click", closePhotoPickerModal);
+  if (photoPickerModal) {
+    photoPickerModal.addEventListener("click", (e) => {
+      if (e.target === photoPickerModal) closePhotoPickerModal();
+    });
+  }
+  if (btnModalAutoPick) {
+    btnModalAutoPick.addEventListener("click", () => {
+      const session = getSelectedSession();
+      if (!session || !session.photos.length) return;
+      const needed = getRequiredSlotCount();
+      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
+      state.swapSlotIndex = null;
+      renderPhotos();
+      renderPreview();
+      renderPhotoPickerModal();
+    });
+  }
+  if (btnModalClearPick) {
+    btnModalClearPick.addEventListener("click", () => {
+      state.selectedPhotos = [];
+      state.swapSlotIndex = null;
+      renderPhotos();
+      renderPreview();
+      renderPhotoPickerModal();
+    });
+  }
+
+  function selectFrameNow(fid, opts = {}) {
     state.selectedFrameId = fid;
     const needed = getRequiredSlotCount();
-    if (state.selectedPhotos.length > needed) {
+    const session = getSelectedSession();
+    const totalCaptured = session && Array.isArray(session.photos) ? session.photos.length : 0;
+
+    // If customer captured MORE photos than this frame's slots (e.g. 5 shots -> 2-slot frame),
+    // do NOT silently drop shots — clear selection & open the mandatory photo picker modal!
+    const shouldPromptPick = !opts.silent && totalCaptured > needed && state.currentScreen === 7;
+    if (shouldPromptPick) {
+      state.selectedPhotos = [];
+    } else if (state.selectedPhotos.length > needed) {
       state.selectedPhotos = state.selectedPhotos.slice(0, needed);
+    } else if (totalCaptured > 0 && totalCaptured === needed) {
+      // Exact match (e.g. 5 captured shots -> 5-slot frame): auto-fill all slots cleanly!
+      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
+    } else if (state.selectedPhotos.length < needed && totalCaptured > 0 && totalCaptured <= needed) {
+      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
     }
+
     state.swapSlotIndex = null;
     state.activeCropSlotIdx = -1;
     state.slotCrops = [];
@@ -2177,6 +2315,9 @@
     renderFrames();
     renderPhotos();
     renderPreview();
+    if (shouldPromptPick) {
+      openPhotoPickerModal();
+    }
   }
 
   formLogin.addEventListener("submit", async (e) => {
@@ -2939,22 +3080,38 @@
 
   function renderPhotos() {
     const needed = getRequiredSlotCount();
+    const pkg = getSelectedPackage();
+    const pkgTarget = Math.max(1, Number((pkg && (pkg.shot_count || pkg.shots)) || needed));
     const session = getSelectedSession();
     const totalInTray = session && Array.isArray(session.photos) ? session.photos.length : 0;
     const count = state.selectedPhotos.length;
 
-    if (trayStatusPill) trayStatusPill.textContent = `Khay ảnh: ${totalInTray} ảnh`;
-    if (pickPhotosHeading) pickPhotosHeading.textContent = `Khay ảnh phiên chụp (chọn ${needed} ảnh để ghép khung)`;
+    if (trayStatusPill) trayStatusPill.textContent = `Khay ảnh: ${totalInTray} / ${pkgTarget} ảnh`;
+    if (pickPhotosHeading) {
+      pickPhotosHeading.textContent = `Khay ảnh phiên chụp (${totalInTray}/${pkgTarget} ảnh theo gói)`;
+    }
     if (selectedCountPill) {
-      selectedCountPill.textContent = `Đã chọn ${count} / ${needed}`;
+      selectedCountPill.textContent = `Khung ${needed} ô • Đã chọn ${count}/${needed}` + (totalInTray > needed ? ` (có ${totalInTray} ảnh)` : "");
       selectedCountPill.classList.toggle("ready", count === needed);
+    }
+    if (btnOpenPhotoPicker) {
+      btnOpenPhotoPicker.classList.toggle("hidden", totalInTray <= needed);
+    }
+    if (s7ExtraPhotosNotice) {
+      if (totalInTray > needed) {
+        s7ExtraPhotosNotice.textContent =
+          `💡 Bạn có ${totalInTray} ảnh đã chụp, khung này chỉ có ${needed} ô. Hãy chọn đúng ${needed} ảnh vào khung (toàn bộ ${totalInTray} ảnh lẻ gốc vẫn có trong mã QR!).`;
+        s7ExtraPhotosNotice.classList.remove("hidden");
+      } else {
+        s7ExtraPhotosNotice.classList.add("hidden");
+      }
     }
 
     updateGoToFrameButtonState(totalInTray);
 
     if (readyToFrameBanner && readyBannerTitle) {
-      if (totalInTray >= needed) {
-        readyBannerTitle.textContent = `🎉 Đã có ${totalInTray} ảnh (đủ ${needed} tấm cho khung)!`;
+      if (totalInTray >= pkgTarget) {
+        readyBannerTitle.textContent = `🎉 Đã chụp đủ ${totalInTray} ảnh theo gói — bấm Chọn khung ngay!`;
         readyToFrameBanner.classList.remove("hidden");
       } else {
         readyToFrameBanner.classList.add("hidden");
@@ -3127,12 +3284,25 @@
         syncBoothStepperUI();
         startFrameSelectTimer();
 
-        const needed = getRequiredSlotCount();
-        if (state.selectedPhotos.length < needed) {
-          state.selectedPhotos = curSession.photos.slice(0, needed).map((p) => p.filename);
+        // Auto-match a frame whose slot count equals the captured photo count (e.g. 5 shots -> 5-slot frame)
+        // so we NEVER trap a 5-photo session inside default 2-slot frame[0]!
+        const capturedCount = curSession.photos.length;
+        const bestFr = findBestFrameForPhotoCount(capturedCount);
+        if (bestFr && bestFr.id) {
+          state.selectedFrameId = bestFr.id;
         }
-        goToScreen(7);
-        showToast("🔒 Đã kết thúc chụp & khóa Camera! Hãy chọn khung và màu ảnh yêu thích nhé.");
+        const needed = getRequiredSlotCount();
+        if (capturedCount > needed) {
+          // Force explicit photo selection when captured photos exceed the frame's slots
+          state.selectedPhotos = [];
+          goToScreen(7);
+          openPhotoPickerModal();
+          showToast(`🖼️ Khung này có ${needed} ô — hãy chọn ${needed} tấm đẹp nhất trong ${capturedCount} ảnh đã chụp!`);
+        } else {
+          state.selectedPhotos = curSession.photos.slice(0, needed).map((p) => p.filename);
+          goToScreen(7);
+          showToast(`🔒 Đã khóa Camera! Đã tự chọn khung ${needed} ô khớp ${capturedCount} ảnh của bạn.`);
+        }
       } catch (err) {
         showToast("❌ " + ((err && err.message) || "Không thể chuyển sang bước chọn khung."));
       } finally {
@@ -3209,7 +3379,11 @@
       const catName = CATEGORY_LABELS[fr.category || "daily"] || "Ngày thường";
       const isStrip = fr.format_type === "strip_2x6" || Number(fr.width || 1200) <= 700;
       const sizeTxt = isStrip ? "600×1800" : "1200×1800";
-      sub.textContent = `${(fr.slots || []).length} ô • ${sizeTxt} • ${catName}`;
+      const slotCnt = (fr.slots || []).length;
+      sub.textContent = `${slotCnt} ô ảnh • ${sizeTxt} • ${catName}`;
+
+      const curSessForBadge = getSelectedSession();
+      const capCntForBadge = curSessForBadge && Array.isArray(curSessForBadge.photos) ? curSessForBadge.photos.length : 0;
 
       const pBadge = document.createElement("div");
       if (!state.pricingEnabled) {
@@ -3228,6 +3402,12 @@
       }
 
       card.append(wrap, title, sub, pBadge);
+      if (capCntForBadge > 0 && slotCnt === capCntForBadge) {
+        const matchTag = document.createElement("div");
+        matchTag.className = "frame-match-badge";
+        matchTag.textContent = `✨ Khớp ${capCntForBadge} ảnh bạn chụp`;
+        card.appendChild(matchTag);
+      }
 
       card.addEventListener("click", () => {
         if (locked) {
@@ -4444,6 +4624,7 @@
               session_id: session.id,
               frame_id: frame.id,
               photos: state.selectedPhotos.slice(0, needed),
+              all_photos: (session.photos || []).map((p) => p.filename),
               filter: state.previewFilter,
               footer_text: state.footerText.trim(),
               footer_color: state.footerColor,
