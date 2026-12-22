@@ -582,7 +582,9 @@
   let frameSelectTimerInterval = null;
   let screen5PollTimer = null;
   let s8ResetTimer = null;
+  let s8VideoPollTimer = null;
   let s8ResetPaused = false;
+  let userNavigatedPastWelcome = false;
   let buyMorePollTimer = null;
 
   function stopFrameSelectTimer() {
@@ -649,13 +651,25 @@
   function goToScreen(n) {
     const target = Math.max(1, Math.min(8, Number(n) || 1));
     const prev = state.currentScreen;
+    console.log(`[Kiosk] goToScreen: ${prev} -> ${target}`, {
+      boothToken: state.boothToken,
+      pricingEnabled: state.pricingEnabled,
+      captureEnded: state.captureEnded,
+    });
+    if (prev >= 2 && target === 1) {
+      console.trace("[Kiosk] Navigated back to Screen 1 from Screen", prev);
+    }
 
-    if (prev === 5 && target !== 5) {
+    if (target !== 5) {
       stopScreen5Polling();
     }
-    if (prev === 8 && target !== 8) {
+    if (target !== 8) {
       stopS8AutoResetTimer();
+      stopS8VideoPolling();
       closeBuyMorePrintModal();
+    }
+    if (target > 1) {
+      userNavigatedPastWelcome = true;
     }
 
     state.currentScreen = target;
@@ -787,6 +801,7 @@
     }
     updateStickerControlsUI();
     updateSlotCropBarUI();
+    userNavigatedPastWelcome = false;
     saveActiveBoothToken("");
     await initBoothSession(true);
     goToScreen(1);
@@ -816,15 +831,16 @@
     }
   }
 
-  async function ensureBoothSessionToken() {
-    if (state.boothToken && !state.captureEnded) {
+  async function ensureBoothSessionToken(forceFresh = false) {
+    if (!forceFresh && state.boothToken && !state.captureEnded) {
       return state.boothToken;
     }
+    console.log("[Kiosk] ensureBoothSessionToken: creating fresh session...", { forceFresh });
     const res = await fetchWithTimeout("/api/sessions/start", { method: "POST" }, 10000);
     if (handleAuthFailure(res.status)) return "";
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.detail || "Không thể khởi tạo phiên chụp mới.");
+      throw new Error(errData.detail || `Không thể khởi tạo phiên chụp mới (HTTP ${res.status}).`);
     }
     const data = await res.json();
     if (!data.session || !data.session.session_token) {
@@ -839,6 +855,7 @@
       state.selectedSessionId = data.session.photo_folder_id;
     }
     syncBoothStepperUI();
+    console.log("[Kiosk] ensureBoothSessionToken: ready", state.boothToken);
     return state.boothToken;
   }
 
@@ -862,11 +879,11 @@
       e.preventDefault();
       if (startingKiosk) return;
       startingKiosk = true;
+      // Mark immediately so any in-flight background initBoothSession(false) NEVER yanks user back to Screen 1!
+      userNavigatedPastWelcome = true;
       setButtonBusy(btnStartKiosk, true, "Đang khởi tạo phiên...");
       try {
-        if (!state.boothToken || state.captureEnded) {
-          await initBoothSession(true);
-        }
+        await ensureBoothSessionToken(!state.boothToken || state.captureEnded);
         goToScreen(2);
       } catch (err) {
         const msg = err && err.name === "AbortError"
@@ -968,6 +985,11 @@
   }
 
   async function initBoothSession(forceNew = false) {
+    // CRITICAL: If user already started navigating (Screen 2/3/4+), NEVER hijack state or jump back to Screen 1!
+    if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) {
+      console.log("[Kiosk] initBoothSession skipped: user already at Screen", state.currentScreen);
+      return;
+    }
     stopFrameSelectTimer();
     stopScreen5Polling();
     state.captureEnded = false;
@@ -979,8 +1001,13 @@
     try {
       if (urlBooth) {
         const res = await fetchWithTimeout(`/api/sessions/${encodeURIComponent(urlBooth)}`, { cache: "no-store" }, 8000);
+        if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) {
+          console.log("[Kiosk] initBoothSession aborted after fetch: user already at Screen", state.currentScreen);
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
+          if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) return;
           state.boothSession = data.session;
           state.boothToken = data.session.session_token;
           saveActiveBoothToken(state.boothToken);
@@ -988,10 +1015,10 @@
           if (data.session.photo_folder_id) {
             state.selectedSessionId = data.session.photo_folder_id;
           }
-          if (data.session.customer_name && customerNameInput) {
+          if (data.session.customer_name && customerNameInput && !customerNameInput.value.trim()) {
             customerNameInput.value = data.session.customer_name;
           }
-          if (data.session.customer_class && customerClassInput) {
+          if (data.session.customer_class && customerClassInput && !customerClassInput.value.trim()) {
             customerClassInput.value = data.session.customer_class;
           }
           if (data.package) {
@@ -1003,6 +1030,7 @@
             updatePackageCheckoutBar();
           }
           await fetchSessions(false);
+          if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) return;
           const st = data.session.status || "created";
           if (st === "completed") {
             state.captureEnded = true;
@@ -1014,11 +1042,11 @@
                 const exData = await exRes.json();
                 showScreen8WithData(exData);
                 goToScreen(8);
-              } else {
+              } else if (state.currentScreen <= 1) {
                 goToScreen(1);
               }
             } catch (_) {
-              goToScreen(1);
+              if (state.currentScreen <= 1) goToScreen(1);
             }
           } else if (st === "capture_ended") {
             state.captureEnded = true;
@@ -1037,7 +1065,7 @@
             openScreen5Vietqr(data.package, data.order, data.payment, label);
           } else {
             syncBoothStepperUI();
-            goToScreen(1);
+            if (state.currentScreen <= 1) goToScreen(1);
           }
           showToast(`🎫 Đã khôi phục phiên chụp #${state.boothToken.slice(0, 6).toUpperCase()}!`);
           return;
@@ -1046,8 +1074,10 @@
         }
       }
 
+      if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) return;
       const res = await fetchWithTimeout("/api/sessions/start", { method: "POST" }, 8000);
       if (handleAuthFailure(res.status)) return;
+      if (!forceNew && (userNavigatedPastWelcome || state.currentScreen > 1)) return;
       if (res.ok) {
         const data = await res.json();
         state.boothSession = data.session;
@@ -1055,12 +1085,12 @@
         saveActiveBoothToken(state.boothToken);
         state.cameraSessionId = data.session.photo_folder_id || null;
         syncBoothStepperUI();
-        goToScreen(1);
+        if (state.currentScreen <= 1) goToScreen(1);
       }
     } catch (e) {
-      console.error(e);
+      console.error("[Kiosk] initBoothSession error:", e);
       syncBoothStepperUI();
-      goToScreen(1);
+      if (state.currentScreen <= 1) goToScreen(1);
     }
   }
 
@@ -1460,6 +1490,16 @@
   if (btnConfirmPackageAndPay) {
     btnConfirmPackageAndPay.addEventListener("click", (e) => {
       e.preventDefault();
+      e.stopPropagation();
+      console.log("[Step4] Click 'Xác nhận gói & Chụp ngay'", {
+        currentScreen: state.currentScreen,
+        submittingPackage: state.submittingPackage,
+        captureEnded: state.captureEnded,
+        boothToken: state.boothToken,
+        pricingEnabled: state.pricingEnabled,
+        selectedPackageId: state.selectedPackageId,
+        selectedPrintPackageId: state.selectedPrintPackageId,
+      });
       if (state.submittingPackage) return;
       if (state.captureEnded) {
         showToast("🔒 Phiên chụp đã kết thúc.");
@@ -1477,8 +1517,10 @@
 
   async function handleSelectPackageStep(pkg) {
     if (state.submittingPackage) return;
+    userNavigatedPastWelcome = true;
     const custName = customerNameInput ? customerNameInput.value.trim() : "";
     const custClass = customerClassInput ? customerClassInput.value.trim() : "";
+    console.log("[Step4] Validating customer info:", { custName, custClass, pkgId: pkg.id });
     if (customerNameInput && !custName) {
       showToast("⚠️ Vui lòng nhập Tên nhóm / Họ tên đại diện trước khi tiếp tục!");
       goToScreen(2);
@@ -1496,6 +1538,12 @@
     const printPkgId = pp ? pp.id : null;
     const expectedTotal = getPackageEffectivePrice(pkg) + getPrintPackageEffectivePrice(pp);
     const isFreeNow = !state.pricingEnabled || expectedTotal <= 0;
+    console.log("[Step4] Computed pricing:", {
+      pricingEnabled: state.pricingEnabled,
+      expectedTotal,
+      isFreeNow,
+      printPkgId,
+    });
 
     state.submittingPackage = true;
     setButtonBusy(
@@ -1505,9 +1553,12 @@
     );
 
     try {
-      // Auto-create booth session token if missing (prevents Step 4/8 freeze after cold start or hiccup!)
-      let tok = await ensureBoothSessionToken();
-      if (!tok) return;
+      // Auto-create booth session token if missing (NEVER jumps back to Step 1!)
+      let tok = await ensureBoothSessionToken(false);
+      if (!tok) {
+        console.warn("[Step4] No session token returned (auth required or failed) — staying on Step 4");
+        return;
+      }
 
       const reqBody = JSON.stringify({
         package_id: pkg.id,
@@ -1516,6 +1567,7 @@
         customer_class: custClass,
       });
 
+      console.log(`[Step4] POST /api/sessions/${tok}/select-package`, reqBody);
       let res = await fetchWithTimeout(
         `/api/sessions/${encodeURIComponent(tok)}/select-package`,
         {
@@ -1525,12 +1577,15 @@
         },
         10000
       );
+      console.log("[Step4] select-package HTTP status:", res.status);
 
-      // If stored session token became stale (404), seamlessly create a fresh session and retry once
-      if (res.status === 404) {
+      // If stored session token was stale/ended/belonged to another session (404/409/403), allocate a fresh token & retry ONCE
+      if (res.status === 404 || res.status === 409 || res.status === 403) {
+        console.warn(`[Step4] Stale/invalid session token (${res.status}), creating fresh session & retrying...`);
         state.boothToken = null;
+        state.captureEnded = false;
         saveActiveBoothToken("");
-        tok = await ensureBoothSessionToken();
+        tok = await ensureBoothSessionToken(true);
         if (!tok) return;
         res = await fetchWithTimeout(
           `/api/sessions/${encodeURIComponent(tok)}/select-package`,
@@ -1541,10 +1596,12 @@
           },
           10000
         );
+        console.log("[Step4] Retry select-package HTTP status:", res.status);
       }
 
       if (handleAuthFailure(res.status)) return;
       const data = await res.json().catch(() => ({}));
+      console.log("[Step4] select-package response:", data);
       if (!res.ok) throw new Error(data.detail || `Lỗi máy chủ (HTTP ${res.status})`);
 
       if (data.session) {
@@ -1555,8 +1612,9 @@
         }
       }
 
-      // Free Mode (0đ) or already paid -> jump IMMEDIATELY to Screen 6 (Camera)
+      // Free Mode (0đ) or already paid -> jump IMMEDIATELY to Screen 6 (Camera), NEVER Screen 1!
       if (data.unlocked || data.free || data.already_paid) {
+        console.log("[Step4] Unlocked/Free -> transitioning directly to Screen 6 (Camera)");
         state.unlockedPackageIds.add(pkg.id);
         applySelectedPackage(pkg, true);
         syncBoothStepperUI();
@@ -1568,13 +1626,16 @@
         throw new Error("Không nhận được thông tin thanh toán VietQR từ máy chủ.");
       }
 
+      console.log("[Step4] Paid order created -> transitioning to Screen 5 (VietQR):", data.order.order_code);
       syncBoothStepperUI();
       openScreen5Vietqr(pkg, data.order, data.payment, data.item_label || pkg.name);
     } catch (err) {
+      // NEVER reset or redirect to Screen 1 on error — stay strictly on Screen 4 and show clear toast!
       const msg =
         err && err.name === "AbortError"
           ? "Kết nối máy chủ quá 10 giây — vui lòng bấm thử lại!"
           : (err && err.message) || "Không thể xác nhận gói chụp, vui lòng thử lại!";
+      console.error("[Step4] Error (staying on Screen 4):", err);
       showToast("❌ " + msg);
     } finally {
       state.submittingPackage = false;
@@ -3535,7 +3596,6 @@
     }
   }
 
-  let s8VideoPollTimer = null;
   function stopS8VideoPolling() {
     if (s8VideoPollTimer) {
       clearInterval(s8VideoPollTimer);
