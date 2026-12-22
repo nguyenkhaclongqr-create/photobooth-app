@@ -5,7 +5,7 @@ import os
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("photobooth.google_drive")
 
@@ -14,7 +14,7 @@ DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 def _sanitize_segment(raw: str, fallback: str = "Khach", max_len: int = 40) -> str:
     """
-    Convert Vietnamese / arbitrary strings into clean, filesystem & Drive-safe CamelCase/alnum segments.
+    Convert Vietnamese / arbitrary strings into clean, filesystem & Drive-safe ASCII segments.
     Example: "Minh Quang" -> "MinhQuang", "DH15SNV1" -> "DH15SNV1".
     """
     txt = (raw or "").strip()
@@ -30,19 +30,73 @@ def _sanitize_segment(raw: str, fallback: str = "Khach", max_len: int = 40) -> s
     return joined[:max_len] or fallback
 
 
+def get_drive_root_folder_id() -> str:
+    """
+    Read target Google Drive Folder ID strictly from environment variables.
+    Supports both GOOGLE_DRIVE_FOLDER_ID (primary) and GOOGLE_DRIVE_ROOT_FOLDER_ID (alias).
+    """
+    return (
+        os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+        or os.environ.get("GOOGLE_DRIVE_ROOT_FOLDER_ID", "").strip()
+    )
+
+
 def build_drive_folder_name(customer_class: str, customer_name: str, session_token: str) -> str:
-    """Build canonical Google Drive subfolder name: `{customer_class}_{customer_name}_{session_token}`."""
-    cls_part = _sanitize_segment(customer_class, fallback="CLASS", max_len=24).upper()
+    """Build clean Drive subfolder name: `{session_code}_{customer_class}_{customer_name}`."""
+    code_part = re.sub(r"[^A-Za-z0-9]", "", (session_token or "").strip())[:12].upper() or "SESSION"
+    cls_part = _sanitize_segment(customer_class, fallback="", max_len=24).upper()
     name_part = _sanitize_segment(customer_name, fallback="Khach", max_len=36)
-    tok_part = re.sub(r"[^A-Za-z0-9]", "", (session_token or "").strip())[:12].upper() or "SESSION"
-    return f"{cls_part}_{name_part}_{tok_part}"
+    if cls_part:
+        return f"{code_part}_{cls_part}_{name_part}"
+    return f"{code_part}_{name_part}"
+
+
+def build_drive_filename(
+    session_code: str,
+    group_name: str,
+    file_type: str,
+    ext: str,
+) -> str:
+    """
+    Build clean filename strictly following `{session_code}_{ten_nhom}_{loai_file}.{ext}`
+    with all Vietnamese accents & special characters removed.
+    """
+    code_part = re.sub(r"[^A-Za-z0-9]", "", (session_code or "").strip())[:12].upper() or "SESSION"
+    name_part = _sanitize_segment(group_name, fallback="Khach", max_len=36)
+    type_part = re.sub(r"[^A-Za-z0-9_]", "", (file_type or "file").strip().lower())[:28] or "file"
+    clean_ext = re.sub(r"[^A-Za-z0-9]", "", (ext or "jpg").lstrip(".").lower())[:8] or "jpg"
+    return f"{code_part}_{name_part}_{type_part}.{clean_ext}"
+
+
+def build_drive_view_url(file_id: str) -> str:
+    fid = (file_id or "").strip()
+    return f"https://drive.google.com/file/d/{fid}/view" if fid else ""
+
+
+def build_drive_folder_url(folder_id: str) -> str:
+    fid = (folder_id or "").strip()
+    return f"https://drive.google.com/drive/folders/{fid}" if fid else ""
 
 
 def is_google_drive_configured() -> bool:
     return bool(
         os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
-        and os.environ.get("GOOGLE_DRIVE_ROOT_FOLDER_ID", "").strip()
+        and get_drive_root_folder_id()
     )
+
+
+def _parse_service_account_json(raw_json: str) -> Optional[Dict[str, Any]]:
+    raw = (raw_json or "").strip()
+    if not raw:
+        return None
+    try:
+        info = json.loads(raw)
+        if isinstance(info, dict) and isinstance(info.get("private_key"), str):
+            info["private_key"] = info["private_key"].replace("\\n", "\n")
+        return info if isinstance(info, dict) else None
+    except Exception as exc:
+        logger.warning("Invalid GOOGLE_SERVICE_ACCOUNT_JSON format: %s", exc)
+        return None
 
 
 def _build_drive_service():
@@ -56,8 +110,10 @@ def _build_drive_service():
         logger.warning("google-api-python-client / google-auth not installed: %s", exc)
         return None
 
+    info = _parse_service_account_json(raw_json)
+    if not info:
+        return None
     try:
-        info = json.loads(raw_json)
         creds = service_account.Credentials.from_service_account_info(info, scopes=DRIVE_SCOPES)
         return build("drive", "v3", credentials=creds, cache_discovery=False)
     except Exception as exc:
@@ -75,7 +131,26 @@ def _create_folder(service: Any, name: str, parent_id: str) -> str:
     return str(res["id"])
 
 
-def _upload_bytes(service: Any, name: str, data: bytes, mime_type: str, parent_id: str) -> str:
+def _ensure_anyone_reader_permission(service: Any, file_id: str) -> None:
+    """Best-effort share-by-link permission so Drive links can also be opened directly if needed."""
+    try:
+        service.permissions().create(
+            fileId=file_id,
+            body={"type": "anyone", "role": "reader"},
+            supportsAllDrives=True,
+        ).execute()
+    except Exception as exc:
+        logger.debug("Optional anyone-reader permission skipped for %s: %s", file_id, exc)
+
+
+def _upload_bytes(
+    service: Any,
+    name: str,
+    data: bytes,
+    mime_type: str,
+    parent_id: str,
+    share_public: bool = True,
+) -> str:
     try:
         from googleapiclient.http import MediaIoBaseUpload
         media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
@@ -88,7 +163,86 @@ def _upload_bytes(service: Any, name: str, data: bytes, mime_type: str, parent_i
         fields="id",
         supportsAllDrives=True,
     ).execute()
-    return str(res["id"])
+    file_id = str(res["id"])
+    if share_public:
+        _ensure_anyone_reader_permission(service, file_id)
+    return file_id
+
+
+def _ensure_session_folder(
+    service: Any,
+    root_id: str,
+    existing_folder_id: str,
+    customer_class: str,
+    customer_name: str,
+    session_token: str,
+) -> str:
+    if (existing_folder_id or "").strip():
+        return existing_folder_id.strip()
+    folder_name = build_drive_folder_name(customer_class, customer_name, session_token)
+    folder_id = _create_folder(service, folder_name, root_id)
+    _ensure_anyone_reader_permission(service, folder_id)
+    return folder_id
+
+
+def upload_single_file_to_drive(
+    *,
+    session_code: str,
+    group_name: str,
+    file_type: str,
+    file_bytes: bytes,
+    ext: str,
+    mime_type: str,
+    customer_class: str = "",
+    existing_folder_id: str = "",
+    drive_service: Any = None,
+    root_folder_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Upload a single original photo, composite image, or MP4 video into GOOGLE_DRIVE_FOLDER_ID
+    (grouped inside the session subfolder `{session_code}_{class}_{group_name}`).
+    Filename strictly follows `{session_code}_{ten_nhom}_{loai_file}.{ext}`.
+    Non-fatal: logs warning and returns None if unconfigured or on network failure.
+    """
+    root_id = (root_folder_id or get_drive_root_folder_id()).strip()
+    if not root_id:
+        logger.debug("GOOGLE_DRIVE_FOLDER_ID not configured; skipping Drive upload for %s.", session_code)
+        return None
+
+    service = drive_service or _build_drive_service()
+    if service is None:
+        logger.debug("GOOGLE_SERVICE_ACCOUNT_JSON not configured; skipping Drive upload for %s.", session_code)
+        return None
+
+    if not file_bytes:
+        return None
+
+    try:
+        folder_id = _ensure_session_folder(
+            service=service,
+            root_id=root_id,
+            existing_folder_id=existing_folder_id,
+            customer_class=customer_class,
+            customer_name=group_name,
+            session_token=session_code,
+        )
+        filename = build_drive_filename(session_code, group_name, file_type, ext)
+        file_id = _upload_bytes(service, filename, file_bytes, mime_type, folder_id, share_public=True)
+        return {
+            "folder_id": folder_id,
+            "folder_url": build_drive_folder_url(folder_id),
+            "file_id": file_id,
+            "filename": filename,
+            "view_url": build_drive_view_url(file_id),
+        }
+    except Exception as exc:
+        logger.warning(
+            "Google Drive single-file upload failed (%s / %s): %s",
+            session_code,
+            file_type,
+            exc,
+        )
+        return None
 
 
 def upload_session_to_google_drive(
@@ -100,78 +254,119 @@ def upload_session_to_google_drive(
     paired_strip_png_bytes: Optional[bytes] = None,
     process_video_path: Optional[Path] = None,
     original_photo_paths: Optional[List[Path]] = None,
+    existing_folder_id: str = "",
+    already_uploaded_originals: Optional[List[str]] = None,
     drive_service: Any = None,
     root_folder_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Archive a completed photobooth session into Google Drive:
-      RootFolder / {customer_class}_{customer_name}_{session_token} /
-        - ANH_GHEP_300DPI.png
-        - IN_GHEP_DOI_1200x1800_300DPI.png   (when paired_strip_png_bytes provided)
-        - VIDEO_QUA_TRINH_CHUP.mp4 (or .gif)
-        - anh_goc/
-            - 01_original.jpg ...
-    Gracefully logs a warning and returns None on missing env vars or transient network failure.
+    Archive all 3 file types of a completed photobooth session into GOOGLE_DRIVE_FOLDER_ID:
+      1. Composite final image: `{session_code}_{ten_nhom}_anh_ghep.png` (+ optional `_in_ghep_doi.png`)
+      2. Process video:         `{session_code}_{ten_nhom}_video.mp4` (or `.gif`)
+      3. Original photos:       `{session_code}_{ten_nhom}_goc_01.jpg` ... (skips any already uploaded in real time)
+    Returns Drive IDs & links for persistence in PostgreSQL. Never raises on config/network errors.
     """
-    root_id = (root_folder_id or os.environ.get("GOOGLE_DRIVE_ROOT_FOLDER_ID", "")).strip()
+    root_id = (root_folder_id or get_drive_root_folder_id()).strip()
     if not root_id:
-        logger.info("Google Drive root folder ID not configured; skipping Drive archive.")
+        logger.info("GOOGLE_DRIVE_FOLDER_ID not configured; skipping Drive archive.")
         return None
 
     service = drive_service or _build_drive_service()
     if service is None:
-        logger.info("Google Drive credentials not configured; skipping Drive archive.")
+        logger.info("GOOGLE_SERVICE_ACCOUNT_JSON not configured; skipping Drive archive.")
         return None
 
-    folder_name = build_drive_folder_name(customer_class, customer_name, session_token)
+    group_label = f"{customer_class} {customer_name}".strip() or customer_name or "Khach"
+    already_set = {str(x) for x in (already_uploaded_originals or [])}
     try:
-        session_folder_id = _create_folder(service, folder_name, root_id)
+        session_folder_id = _ensure_session_folder(
+            service=service,
+            root_id=root_id,
+            existing_folder_id=existing_folder_id,
+            customer_class=customer_class,
+            customer_name=customer_name,
+            session_token=session_token,
+        )
         uploaded_files: List[str] = []
+        composite_file_id = ""
+        video_file_id = ""
+        original_entries: List[Dict[str, str]] = []
 
-        # 1. Master 300 DPI Lossless PNG
+        # 1. Master 300 DPI Lossless Composite PNG
         if composed_png_bytes:
-            _upload_bytes(service, "ANH_GHEP_300DPI.png", composed_png_bytes, "image/png", session_folder_id)
-            uploaded_files.append("ANH_GHEP_300DPI.png")
+            cname = build_drive_filename(session_token, group_label, "anh_ghep", "png")
+            composite_file_id = _upload_bytes(service, cname, composed_png_bytes, "image/png", session_folder_id)
+            uploaded_files.append(cname)
 
         # 2. Paired 1200x1800 strip print PNG (if strip_2x6 & printing included)
         if paired_strip_png_bytes:
-            _upload_bytes(
-                service,
-                "IN_GHEP_DOI_1200x1800_300DPI.png",
-                paired_strip_png_bytes,
-                "image/png",
-                session_folder_id,
-            )
-            uploaded_files.append("IN_GHEP_DOI_1200x1800_300DPI.png")
+            pname = build_drive_filename(session_token, group_label, "in_ghep_doi", "png")
+            _upload_bytes(service, pname, paired_strip_png_bytes, "image/png", session_folder_id)
+            uploaded_files.append(pname)
 
         # 3. Process Video (MP4 preferred, else GIF)
         if process_video_path and process_video_path.exists():
-            ext = process_video_path.suffix.lower()
-            if ext == ".mp4":
-                vname, vmime = "VIDEO_QUA_TRINH_CHUP.mp4", "video/mp4"
-            else:
-                vname, vmime = "VIDEO_QUA_TRINH_CHUP.gif", "image/gif"
-            _upload_bytes(service, vname, process_video_path.read_bytes(), vmime, session_folder_id)
+            ext = process_video_path.suffix.lower().lstrip(".") or "mp4"
+            vmime = "video/mp4" if ext == "mp4" else "image/gif"
+            vname = build_drive_filename(session_token, group_label, "video", ext)
+            video_file_id = _upload_bytes(service, vname, process_video_path.read_bytes(), vmime, session_folder_id)
             uploaded_files.append(vname)
 
-        # 4. Subfolder `anh_goc/` containing original captured photos
+        # 4. Any original photos not already uploaded during capture
         valid_originals = [p for p in (original_photo_paths or []) if p and p.exists()]
-        if valid_originals:
-            orig_folder_id = _create_folder(service, "anh_goc", session_folder_id)
-            for idx, p in enumerate(valid_originals, start=1):
-                ext = p.suffix.lower() or ".jpg"
-                mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
-                fname = f"{idx:02d}_{p.name}"
-                _upload_bytes(service, fname, p.read_bytes(), mime, orig_folder_id)
-                uploaded_files.append(f"anh_goc/{fname}")
+        for idx, p in enumerate(valid_originals, start=1):
+            if p.name in already_set:
+                continue
+            ext = p.suffix.lower().lstrip(".") or "jpg"
+            mime = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
+            oname = build_drive_filename(session_token, group_label, f"goc_{idx:02d}", ext)
+            fid = _upload_bytes(service, oname, p.read_bytes(), mime, session_folder_id)
+            uploaded_files.append(oname)
+            original_entries.append({
+                "local_filename": p.name,
+                "drive_filename": oname,
+                "file_id": fid,
+                "view_url": build_drive_view_url(fid),
+            })
 
-        folder_url = f"https://drive.google.com/drive/folders/{session_folder_id}"
         return {
             "folder_id": session_folder_id,
-            "folder_name": folder_name,
-            "folder_url": folder_url,
+            "folder_name": build_drive_folder_name(customer_class, customer_name, session_token),
+            "folder_url": build_drive_folder_url(session_folder_id),
+            "composite_file_id": composite_file_id,
+            "composite_url": build_drive_view_url(composite_file_id),
+            "video_file_id": video_file_id,
+            "video_url": build_drive_view_url(video_file_id),
+            "original_files": original_entries,
             "uploaded_files": uploaded_files,
         }
     except Exception as exc:
         logger.warning("Google Drive upload failed for session %s (non-fatal fallback): %s", session_token, exc)
+        return None
+
+
+def download_drive_file_bytes(
+    file_id: str,
+    drive_service: Any = None,
+) -> Optional[Tuple[bytes, str]]:
+    """
+    Download a file's raw bytes and mimeType from Google Drive using the authenticated Service Account.
+    Enables permanent `/d/{session_token}` viewing & downloading even after Render restarts/redeploys!
+    """
+    fid = (file_id or "").strip()
+    if not fid:
+        return None
+    service = drive_service or _build_drive_service()
+    if service is None:
+        return None
+    try:
+        meta = service.files().get(fileId=fid, fields="mimeType,name", supportsAllDrives=True).execute()
+        mime_type = str(meta.get("mimeType") or "application/octet-stream")
+        req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+        raw = req.execute()
+        if isinstance(raw, bytes) and raw:
+            return raw, mime_type
+        return None
+    except Exception as exc:
+        logger.warning("Google Drive download failed for file_id=%s: %s", fid, exc)
         return None

@@ -124,6 +124,10 @@ class TetherSession(Base):
     video_public_id = Column(String(255), nullable=True)
     composed_filename = Column(String(255), nullable=True)
     composed_url = Column(String(1000), nullable=True)
+    drive_folder_id = Column(String(255), nullable=True)
+    drive_folder_url = Column(String(1000), nullable=True)
+    drive_video_file_id = Column(String(255), nullable=True)
+    drive_composed_file_id = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
         DateTime,
@@ -212,6 +216,9 @@ class BoothSession(Base):
     print_paid = Column(Boolean, default=False, nullable=False)
     drive_folder_id = Column(String(255), nullable=True)
     drive_folder_url = Column(String(1000), nullable=True)
+    drive_composite_file_id = Column(String(255), nullable=True)
+    drive_video_file_id = Column(String(255), nullable=True)
+    drive_original_files_json = Column(Text, nullable=True)
     frame_id = Column(String(64), nullable=True)
     filter_preset = Column(String(32), default="original", nullable=False)
     photo_folder_id = Column(String(128), index=True, nullable=True)
@@ -298,6 +305,10 @@ def init_db() -> None:
         ("tether_sessions", "video_public_id", "ALTER TABLE tether_sessions ADD COLUMN video_public_id VARCHAR(255)"),
         ("tether_sessions", "composed_filename", "ALTER TABLE tether_sessions ADD COLUMN composed_filename VARCHAR(255)"),
         ("tether_sessions", "composed_url", "ALTER TABLE tether_sessions ADD COLUMN composed_url VARCHAR(1000)"),
+        ("tether_sessions", "drive_folder_id", "ALTER TABLE tether_sessions ADD COLUMN drive_folder_id VARCHAR(255)"),
+        ("tether_sessions", "drive_folder_url", "ALTER TABLE tether_sessions ADD COLUMN drive_folder_url VARCHAR(1000)"),
+        ("tether_sessions", "drive_video_file_id", "ALTER TABLE tether_sessions ADD COLUMN drive_video_file_id VARCHAR(255)"),
+        ("tether_sessions", "drive_composed_file_id", "ALTER TABLE tether_sessions ADD COLUMN drive_composed_file_id VARCHAR(255)"),
         ("orders", "package_id", "ALTER TABLE orders ADD COLUMN package_id VARCHAR(64)"),
         ("shoot_packages", "customized_by_admin", "ALTER TABLE shoot_packages ADD COLUMN customized_by_admin BOOLEAN NOT NULL DEFAULT FALSE"),
         ("sessions", "print_package_id", "ALTER TABLE sessions ADD COLUMN print_package_id VARCHAR(64)"),
@@ -308,6 +319,9 @@ def init_db() -> None:
         ("sessions", "print_paid", "ALTER TABLE sessions ADD COLUMN print_paid BOOLEAN NOT NULL DEFAULT FALSE"),
         ("sessions", "drive_folder_id", "ALTER TABLE sessions ADD COLUMN drive_folder_id VARCHAR(255)"),
         ("sessions", "drive_folder_url", "ALTER TABLE sessions ADD COLUMN drive_folder_url VARCHAR(1000)"),
+        ("sessions", "drive_composite_file_id", "ALTER TABLE sessions ADD COLUMN drive_composite_file_id VARCHAR(255)"),
+        ("sessions", "drive_video_file_id", "ALTER TABLE sessions ADD COLUMN drive_video_file_id VARCHAR(255)"),
+        ("sessions", "drive_original_files_json", "ALTER TABLE sessions ADD COLUMN drive_original_files_json TEXT"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
         ("print_jobs", "order_code", "ALTER TABLE print_jobs ADD COLUMN order_code VARCHAR(32)"),
@@ -1061,6 +1075,10 @@ def _tether_session_to_dict(ts: TetherSession) -> Dict[str, Any]:
         "video_public_id": ts.video_public_id or "",
         "composed_filename": ts.composed_filename or "",
         "composed_url": ts.composed_url or "",
+        "drive_folder_id": getattr(ts, "drive_folder_id", None) or "",
+        "drive_folder_url": getattr(ts, "drive_folder_url", None) or "",
+        "drive_video_file_id": getattr(ts, "drive_video_file_id", None) or "",
+        "drive_composed_file_id": getattr(ts, "drive_composed_file_id", None) or "",
         "created_at": ts.created_at.isoformat(timespec="seconds") if ts.created_at else "",
         "updated_at": ts.updated_at.isoformat(timespec="seconds") if ts.updated_at else "",
     }
@@ -1142,6 +1160,31 @@ def set_tether_session_composed(
             return None
         row.composed_filename = composed_filename or None
         row.composed_url = composed_url or None
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+        return _tether_session_to_dict(row)
+
+
+def set_tether_session_drive(
+    session_id: str,
+    drive_folder_id: Optional[str] = None,
+    drive_folder_url: Optional[str] = None,
+    drive_video_file_id: Optional[str] = None,
+    drive_composed_file_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = db.query(TetherSession).filter(TetherSession.id == session_id).first()
+        if not row:
+            return None
+        if drive_folder_id:
+            row.drive_folder_id = drive_folder_id.strip()
+        if drive_folder_url:
+            row.drive_folder_url = drive_folder_url.strip()
+        if drive_video_file_id:
+            row.drive_video_file_id = drive_video_file_id.strip()
+        if drive_composed_file_id:
+            row.drive_composed_file_id = drive_composed_file_id.strip()
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)
@@ -2030,6 +2073,12 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
     if s.expires_at:
         exp = s.expires_at if s.expires_at.tzinfo else s.expires_at.replace(tzinfo=timezone.utc)
         is_expired = now > exp
+    try:
+        orig_files = json.loads(getattr(s, "drive_original_files_json", None) or "[]")
+        if not isinstance(orig_files, list):
+            orig_files = []
+    except Exception:
+        orig_files = []
     return {
         "id": s.id,
         "session_token": s.session_token,
@@ -2044,6 +2093,9 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "print_paid": bool(getattr(s, "print_paid", False)),
         "drive_folder_id": getattr(s, "drive_folder_id", None) or "",
         "drive_folder_url": getattr(s, "drive_folder_url", None) or "",
+        "drive_composite_file_id": getattr(s, "drive_composite_file_id", None) or "",
+        "drive_video_file_id": getattr(s, "drive_video_file_id", None) or "",
+        "drive_original_files": orig_files,
         "frame_id": s.frame_id or "",
         "filter_preset": s.filter_preset or "original",
         "photo_folder_id": s.photo_folder_id or "",
@@ -2194,15 +2246,38 @@ def confirm_booth_session_payment(session_token: str, order_code: str = "") -> O
 
 def set_booth_session_drive(
     session_token: str,
-    drive_folder_id: str,
-    drive_folder_url: str,
+    drive_folder_id: Optional[str] = None,
+    drive_folder_url: Optional[str] = None,
+    drive_composite_file_id: Optional[str] = None,
+    drive_video_file_id: Optional[str] = None,
+    append_original_files: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[Dict[str, Any]]:
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
         if not row:
             return None
-        row.drive_folder_id = (drive_folder_id or "").strip() or None
-        row.drive_folder_url = (drive_folder_url or "").strip() or None
+        if drive_folder_id:
+            row.drive_folder_id = drive_folder_id.strip()
+        if drive_folder_url:
+            row.drive_folder_url = drive_folder_url.strip()
+        if drive_composite_file_id:
+            row.drive_composite_file_id = drive_composite_file_id.strip()
+        if drive_video_file_id:
+            row.drive_video_file_id = drive_video_file_id.strip()
+        if append_original_files:
+            try:
+                existing = json.loads(row.drive_original_files_json or "[]")
+                if not isinstance(existing, list):
+                    existing = []
+            except Exception:
+                existing = []
+            seen_ids = {str(x.get("file_id") or "") for x in existing if isinstance(x, dict)}
+            for item in append_original_files:
+                fid = str((item or {}).get("file_id") or "")
+                if fid and fid not in seen_ids:
+                    existing.append(item)
+                    seen_ids.add(fid)
+            row.drive_original_files_json = json.dumps(existing, ensure_ascii=False)
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)

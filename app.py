@@ -45,7 +45,12 @@ from services.compositor import (
     render_paired_strip_png_bytes,
     render_sheet_4x6_png_bytes,
 )
-from services.google_drive import upload_session_to_google_drive
+from services.google_drive import (
+    build_drive_view_url,
+    download_drive_file_bytes,
+    upload_session_to_google_drive,
+    upload_single_file_to_drive,
+)
 from services.database import (
     FRAME_CATEGORIES,
     IS_SQLITE,
@@ -127,6 +132,7 @@ from services.database import (
     set_pricing_enabled,
     set_tether_photo_limit,
     set_tether_session_composed,
+    set_tether_session_drive,
     set_tether_session_video,
     update_booth_session_package,
     update_db_frame,
@@ -1080,8 +1086,90 @@ async def api_tether_watcher_status(
     }
 
 
+def _upload_tether_asset_to_drive_bg(
+    tether_session_id: str,
+    label: str,
+    file_type: str,
+    file_bytes: bytes,
+    ext: str,
+    mime_type: str,
+    asset_kind: str = "original",
+) -> None:
+    """Background task: upload DSLR original photo, composed image, or FFmpeg MP4 video to Google Drive."""
+    try:
+        meta = get_tether_session(tether_session_id)
+        existing_fid = (meta.get("drive_folder_id") if meta else "") or ""
+        res = upload_single_file_to_drive(
+            session_code=tether_session_id[-10:],
+            group_name=label or tether_session_id,
+            file_type=file_type,
+            file_bytes=file_bytes,
+            ext=ext,
+            mime_type=mime_type,
+            existing_folder_id=existing_fid,
+        )
+        if res and res.get("file_id"):
+            set_tether_session_drive(
+                tether_session_id,
+                drive_folder_id=res.get("folder_id"),
+                drive_folder_url=res.get("folder_url"),
+                drive_video_file_id=res["file_id"] if asset_kind == "video" else None,
+                drive_composed_file_id=res["file_id"] if asset_kind == "composed" else None,
+            )
+            _broadcast_event("tether_updated", {"session_id": tether_session_id})
+    except Exception as exc:
+        import logging
+        logging.getLogger("photobooth.google_drive").warning(
+            "Background tether Drive upload failed (%s/%s): %s", tether_session_id, file_type, exc
+        )
+
+
+def _upload_booth_original_to_drive_bg(
+    session_token: str,
+    local_filename: str,
+    shot_index: int,
+    file_bytes: bytes,
+    ext: str = "jpg",
+    mime_type: str = "image/jpeg",
+) -> None:
+    """Background task: upload each captured/uploaded original shot immediately to Google Drive."""
+    try:
+        bs = get_booth_session(session_token)
+        if not bs:
+            return
+        group_name = f"{bs.get('customer_class') or ''} {bs.get('customer_name') or ''}".strip() or "Khach"
+        res = upload_single_file_to_drive(
+            session_code=session_token,
+            group_name=group_name,
+            file_type=f"goc_{shot_index:02d}",
+            file_bytes=file_bytes,
+            ext=ext,
+            mime_type=mime_type,
+            customer_class=bs.get("customer_class") or "",
+            existing_folder_id=bs.get("drive_folder_id") or "",
+        )
+        if res and res.get("file_id"):
+            set_booth_session_drive(
+                session_token=session_token,
+                drive_folder_id=res.get("folder_id"),
+                drive_folder_url=res.get("folder_url"),
+                append_original_files=[{
+                    "local_filename": local_filename,
+                    "drive_filename": res["filename"],
+                    "file_id": res["file_id"],
+                    "view_url": res["view_url"],
+                }],
+            )
+    except Exception as exc:
+        import logging
+        logging.getLogger("photobooth.google_drive").warning(
+            "Background original photo Drive upload failed (%s/%s): %s", session_token, local_filename, exc
+        )
+
+
 @app.post("/api/tether/upload-photo")
 async def api_tether_upload_photo(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
     session_token: Optional[str] = Form(None),
@@ -1131,6 +1219,30 @@ async def api_tether_upload_photo(
         raise HTTPException(status_code=400, detail=f"Không thể xử lý ảnh DSLR: {exc}")
 
     total_now = len(_get_tether_session_photos(target_sid))
+    saved_photo_path = session_dir / fname
+    if saved_photo_path.exists():
+        saved_bytes = saved_photo_path.read_bytes()
+        if meta:
+            background_tasks.add_task(
+                _upload_tether_asset_to_drive_bg,
+                target_sid,
+                meta.get("label") or target_sid,
+                f"goc_{total_now:02d}",
+                saved_bytes,
+                "jpg",
+                "image/jpeg",
+                "original",
+            )
+        if bs:
+            background_tasks.add_task(
+                _upload_booth_original_to_drive_bg,
+                bs["session_token"],
+                fname,
+                total_now,
+                saved_bytes,
+                "jpg",
+                "image/jpeg",
+            )
     if bs:
         mark_booth_session_capturing(bs["session_token"], target_sid)
 
@@ -1168,10 +1280,30 @@ async def api_tether_upload_photo(
                         composed_url=final_composed_url,
                     )
                     composed_url = final_composed_url
+                    background_tasks.add_task(
+                        _upload_tether_asset_to_drive_bg,
+                        target_sid,
+                        meta.get("label") or target_sid,
+                        "anh_ghep",
+                        out_path.read_bytes(),
+                        out_path.suffix.lstrip(".") or "png",
+                        "image/png" if out_path.suffix.lower() == ".png" else "image/jpeg",
+                        "composed",
+                    )
                 except Exception:
                     pass
 
     _broadcast_event("sessions_updated", {"session_id": target_sid})
+    background_tasks.add_task(
+        _upload_tether_asset_to_drive_bg,
+        target_sid,
+        meta.get("label") or target_sid,
+        "video",
+        raw,
+        "mp4",
+        "video/mp4",
+        "video",
+    )
     _broadcast_event("tether_updated", {"session_id": target_sid})
     return {
         "ok": True,
@@ -1185,6 +1317,7 @@ async def api_tether_upload_photo(
 
 @app.post("/api/tether/upload-video")
 async def api_tether_upload_video(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
     caller: Dict[str, Any] = Depends(require_tether_or_admin),
@@ -1230,6 +1363,16 @@ async def api_tether_upload_video(
         set_tether_session_video(target_sid, video_filename=video_fname, video_url="")
         final_video_url = f"/api/tether/album/{quote(target_sid)}/video"
 
+    background_tasks.add_task(
+        _upload_tether_asset_to_drive_bg,
+        target_sid,
+        meta.get("label") or target_sid,
+        "video",
+        raw,
+        "mp4",
+        "video/mp4",
+        "video",
+    )
     _broadcast_event("tether_updated", {"session_id": target_sid})
     return {
         "ok": True,
@@ -1519,6 +1662,7 @@ async def api_user_sessions(user: Dict[str, Any] = Depends(require_google_user))
 
 @app.post("/api/upload-photos")
 async def api_upload_photos(
+    background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
     session_id: Optional[str] = Form(None),
     session_token: Optional[str] = Form(None),
@@ -1579,6 +1723,20 @@ async def api_upload_photos(
 
     if bs:
         mark_booth_session_capturing(bs["session_token"], session_dir.name)
+        existing_cnt = len(_list_folder_photos_for_booth(session_dir.name))
+        start_idx = max(1, existing_cnt - len(saved_items) + 1)
+        for offset, item in enumerate(saved_items):
+            p = session_dir / item["filename"]
+            if p.exists():
+                background_tasks.add_task(
+                    _upload_booth_original_to_drive_bg,
+                    bs["session_token"],
+                    item["filename"],
+                    start_idx + offset,
+                    p.read_bytes(),
+                    "jpg",
+                    "image/jpeg",
+                )
     _broadcast_event("sessions_updated", {"session_id": session_dir.name})
     return {
         "ok": True,
@@ -1607,6 +1765,7 @@ def _save_camera_capture_sync(raw: bytes, session_dir: Path) -> str:
 
 @app.post("/api/camera-capture")
 async def api_camera_capture(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
     session_token: Optional[str] = Form(None),
@@ -1642,6 +1801,18 @@ async def api_camera_capture(
 
     if bs:
         mark_booth_session_capturing(bs["session_token"], session_dir.name)
+        shot_num = max(1, len(_list_folder_photos_for_booth(session_dir.name)))
+        saved_p = session_dir / fname
+        if saved_p.exists():
+            background_tasks.add_task(
+                _upload_booth_original_to_drive_bg,
+                bs["session_token"],
+                fname,
+                shot_num,
+                saved_p.read_bytes(),
+                "jpg",
+                "image/jpeg",
+            )
     _broadcast_event("sessions_updated", {"session_id": session_dir.name})
     return {
         "ok": True,
@@ -3446,20 +3617,42 @@ def _archive_session_to_drive_bg(
     process_video_path: Optional[Path],
     original_photo_paths: List[Path],
 ) -> None:
-    """Background task: create Google Drive folder `{class}_{name}_{token}` and upload lossless assets."""
-    res = upload_session_to_google_drive(
-        session_token=session_token,
-        customer_class=customer_class,
-        customer_name=customer_name,
-        composed_png_bytes=lossless_png_bytes,
-        paired_strip_png_bytes=paired_strip_png_bytes,
-        process_video_path=process_video_path,
-        original_photo_paths=original_photo_paths,
-    )
-    if res and res.get("folder_id"):
-        set_booth_session_drive(session_token, res["folder_id"], res["folder_url"])
-        _broadcast_event("booth_sessions_updated", {"session_token": session_token})
-        _broadcast_event("print_queue_updated")
+    """Background task: upload composite PNG, MP4 video & remaining originals to GOOGLE_DRIVE_FOLDER_ID & save IDs to DB."""
+    try:
+        bs = get_booth_session(session_token)
+        existing_folder_id = (bs.get("drive_folder_id") if bs else "") or ""
+        already_local = [
+            str(item.get("local_filename") or "")
+            for item in ((bs.get("drive_original_files") if bs else None) or [])
+            if isinstance(item, dict) and item.get("local_filename")
+        ]
+        res = upload_session_to_google_drive(
+            session_token=session_token,
+            customer_class=customer_class,
+            customer_name=customer_name,
+            composed_png_bytes=lossless_png_bytes,
+            paired_strip_png_bytes=paired_strip_png_bytes,
+            process_video_path=process_video_path,
+            original_photo_paths=original_photo_paths,
+            existing_folder_id=existing_folder_id,
+            already_uploaded_originals=already_local,
+        )
+        if res and res.get("folder_id"):
+            set_booth_session_drive(
+                session_token=session_token,
+                drive_folder_id=res["folder_id"],
+                drive_folder_url=res["folder_url"],
+                drive_composite_file_id=res.get("composite_file_id") or None,
+                drive_video_file_id=res.get("video_file_id") or None,
+                append_original_files=res.get("original_files") or None,
+            )
+            _broadcast_event("booth_sessions_updated", {"session_token": session_token})
+            _broadcast_event("print_queue_updated")
+    except Exception as exc:
+        import logging
+        logging.getLogger("photobooth.google_drive").warning(
+            "Background session Drive archive failed (%s): %s", session_token, exc
+        )
 
 
 @app.post("/api/sessions/{token}/complete")
@@ -3735,6 +3928,13 @@ async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
             resp = await client.get(clean_url)
             resp.raise_for_status()
             return resp.content
+    # Permanent fallback after Render restart: download original lossless PNG directly from Google Drive
+    bs = get_booth_session(job.get("session_token") or "")
+    drive_comp_id = (bs.get("drive_composite_file_id") if bs else "") or ""
+    if drive_comp_id:
+        dl = await asyncio.to_thread(download_drive_file_bytes, drive_comp_id)
+        if dl and dl[0]:
+            return dl[0]
     raise FileNotFoundError(f"Không tìm thấy ảnh gốc cho đơn in {job.get('print_code')}")
 
 
@@ -4099,10 +4299,29 @@ async def api_get_export(export_id: str):
         mp4_url = _resolve_export_mp4_url(rec) if rec else None
         ps_url = _resolve_export_print_sheet_url(rec) if rec else None
         if not mp4_url and (bs.get("process_video_url") or "").lower().endswith(".mp4"):
-            mp4_url = bs["process_video_url"]
+            cand_mp4 = bs["process_video_url"]
+            if cand_mp4.startswith(("http://", "https://")) or (EXPORTS_DIR / Path(cand_mp4).name).exists():
+                mp4_url = cand_mp4
         if not gif_url and (bs.get("process_video_url") or "").lower().endswith(".gif"):
-            gif_url = bs["process_video_url"]
-        process_video_url = mp4_url or gif_url or (bs.get("process_video_url") or None)
+            cand_gif = bs["process_video_url"]
+            if cand_gif.startswith(("http://", "https://")) or (EXPORTS_DIR / Path(cand_gif).name).exists():
+                gif_url = cand_gif
+
+        drive_comp_id = bs.get("drive_composite_file_id") or ""
+        drive_vid_id = bs.get("drive_video_file_id") or ""
+
+        # Resolve restart-proof image_url: Local -> Cloudinary -> Google Drive proxy endpoint
+        resolved_img_url = bs["result_image_url"]
+        if resolved_img_url.startswith("/exports/"):
+            local_ok = (EXPORTS_DIR / Path(resolved_img_url).name).exists()
+            if not local_ok and drive_comp_id:
+                resolved_img_url = f"/api/exports/{bs['session_token']}/image"
+
+        # Resolve restart-proof video URL: Local/Cloudinary -> Google Drive proxy endpoint
+        if not mp4_url and drive_vid_id:
+            mp4_url = f"/api/exports/{bs['session_token']}/mp4"
+
+        process_video_url = mp4_url or gif_url or None
         process_video_dl = (
             f"/api/exports/{bs['session_token']}/mp4"
             if mp4_url
@@ -4122,6 +4341,11 @@ async def api_get_export(export_id: str):
             "customer_class": bs.get("customer_class") or "",
             "print_paid": bool(bs.get("print_paid")),
             "drive_folder_url": bs.get("drive_folder_url") or "",
+            "drive_composite_file_id": drive_comp_id,
+            "drive_composite_url": build_drive_view_url(drive_comp_id),
+            "drive_video_file_id": drive_vid_id,
+            "drive_video_url": build_drive_view_url(drive_vid_id),
+            "drive_original_files": bs.get("drive_original_files") or [],
             "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
             "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
             "created_at": bs.get("completed_at") or bs.get("created_at") or "",
@@ -4130,7 +4354,7 @@ async def api_get_export(export_id: str):
             "width": out_w,
             "height": out_h,
             "format_type": bs.get("format_type") or ("strip_2x6" if out_w <= 700 else "sheet_4x6"),
-            "image_url": bs["result_image_url"],
+            "image_url": resolved_img_url,
             "download_url": f"/api/exports/{bs['session_token']}/download",
             "print_sheet_url": ps_url,
             "print_sheet_download_url": f"/api/exports/{bs['session_token']}/print-sheet" if ps_url else None,
@@ -4203,37 +4427,56 @@ async def api_download_export_print_sheet(export_id: str):
     raise HTTPException(status_code=404, detail="Bản in ghép đôi 1200×1800 chỉ áp dụng cho khung dải strip 600×1800")
 
 
+@app.get("/api/exports/{export_id}/image")
+async def api_view_export_image(export_id: str):
+    """Inline restart-proof preview endpoint: Local -> Cloudinary -> Google Drive `drive_composite_file_id`."""
+    bs, rec = _resolve_session_or_export(export_id)
+    fname = (rec.get("filename") if rec else "") or (bs.get("result_filename") if bs else "")
+    if fname:
+        fp = EXPORTS_DIR / fname
+        if fp.exists():
+            mt = "image/png" if fp.suffix.lower() == ".png" else "image/jpeg"
+            return FileResponse(fp, media_type=mt)
+    remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
+    if remote.startswith(("http://", "https://")):
+        return RedirectResponse(url=remote, status_code=302)
+    drive_fid = (bs.get("drive_composite_file_id") if bs else "") or ""
+    if drive_fid:
+        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
+        if dl and dl[0]:
+            return StreamingResponse(BytesIO(dl[0]), media_type=dl[1] or "image/png")
+    raise HTTPException(status_code=404, detail="Không tìm thấy ảnh thành phẩm")
+
+
 @app.get("/api/exports/{export_id}/download")
 async def api_download_export(export_id: str):
     bs, rec = _resolve_session_or_export(export_id)
-    if bs and not rec:
-        fname = bs.get("result_filename") or ""
-        file_path = EXPORTS_DIR / fname if fname else None
-        if file_path and file_path.exists():
+    fname = (rec.get("filename") if rec else "") or (bs.get("result_filename") if bs else "")
+    if fname:
+        file_path = EXPORTS_DIR / fname
+        if file_path.exists():
+            ext = file_path.suffix.lower() or ".jpg"
+            mt = "image/png" if ext == ".png" else "image/jpeg"
             return FileResponse(
                 file_path,
-                media_type="image/jpeg",
-                filename=f"Photobooth_{export_id}.jpg",
-                headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}.jpg"'},
+                media_type=mt,
+                filename=f"Photobooth_{export_id}{ext}",
+                headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}{ext}"'},
             )
-        remote = (bs.get("result_image_url") or "").strip()
-        if remote.startswith(("http://", "https://")):
-            return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
-        raise HTTPException(status_code=404, detail="Không tìm thấy file ảnh thành phẩm")
-    if not rec:
-        raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
-    fname = rec.get("filename") or ""
-    file_path = EXPORTS_DIR / fname if fname else None
-    if file_path and file_path.exists():
-        return FileResponse(
-            file_path,
-            media_type="image/jpeg",
-            filename=f"Photobooth_{export_id}.jpg",
-            headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}.jpg"'},
-        )
-    remote = (rec.get("image_url") or "").strip()
+    remote = ((rec.get("image_url") if rec else "") or (bs.get("result_image_url") if bs else "")).strip()
     if remote.startswith(("http://", "https://")):
         return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+    drive_fid = (bs.get("drive_composite_file_id") if bs else "") or ""
+    if drive_fid:
+        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
+        if dl and dl[0]:
+            mt = dl[1] or "image/png"
+            ext = ".png" if "png" in mt else ".jpg"
+            return StreamingResponse(
+                BytesIO(dl[0]),
+                media_type=mt,
+                headers={"Content-Disposition": f'attachment; filename="Photobooth_{export_id}{ext}"'},
+            )
     raise HTTPException(status_code=404, detail="Không tìm thấy file ảnh thành phẩm")
 
 
@@ -4259,21 +4502,31 @@ async def api_download_export_gif(export_id: str):
 
 @app.get("/api/exports/{export_id}/mp4")
 async def api_download_export_mp4(export_id: str):
-    _, rec = _resolve_session_or_export(export_id)
-    if not rec:
-        raise HTTPException(status_code=404, detail="Không tìm thấy file Video MP4")
-    mp4_name = rec.get("mp4_filename") or ""
-    mp4_path = EXPORTS_DIR / mp4_name if mp4_name else None
-    if mp4_path and mp4_path.exists():
-        return FileResponse(
-            mp4_path,
-            media_type="video/mp4",
-            filename=f"Photobooth_Process_{export_id}.mp4",
-            headers={"Content-Disposition": f'attachment; filename="Photobooth_Process_{export_id}.mp4"'},
-        )
-    remote = (rec.get("mp4_url") or "").strip()
+    bs, rec = _resolve_session_or_export(export_id)
+    mp4_name = (rec.get("mp4_filename") if rec else "") or (bs.get("process_video_filename") if bs else "")
+    if mp4_name and mp4_name.lower().endswith(".mp4"):
+        mp4_path = EXPORTS_DIR / mp4_name
+        if mp4_path.exists():
+            return FileResponse(
+                mp4_path,
+                media_type="video/mp4",
+                filename=f"Photobooth_Process_{export_id}.mp4",
+                headers={"Content-Disposition": f'attachment; filename="Photobooth_Process_{export_id}.mp4"'},
+            )
+    remote = ((rec.get("mp4_url") if rec else "") or (bs.get("process_video_url") if bs else "")).strip()
     if remote.startswith(("http://", "https://")):
         return RedirectResponse(url=_cloudinary_attachment_url(remote), status_code=302)
+    drive_vid_id = (bs.get("drive_video_file_id") if bs else "") or ""
+    if drive_vid_id:
+        dl = await asyncio.to_thread(download_drive_file_bytes, drive_vid_id)
+        if dl and dl[0]:
+            mt = dl[1] or "video/mp4"
+            ext = ".mp4" if "mp4" in mt else ".gif"
+            return StreamingResponse(
+                BytesIO(dl[0]),
+                media_type=mt,
+                headers={"Content-Disposition": f'attachment; filename="Photobooth_Process_{export_id}{ext}"'},
+            )
     raise HTTPException(status_code=404, detail="File Video MP4 không tồn tại")
 
 

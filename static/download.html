@@ -418,10 +418,22 @@
         if (mp4DlUrl && gifDlUrl) {
           const gifLink = document.createElement("a");
           gifLink.className = "btn-gif";
+          gifLink.style.marginBottom = "10px";
           gifLink.href = gifDlUrl;
           gifLink.setAttribute("download", "");
           gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
           content.appendChild(gifLink);
+        }
+
+        const driveFolderUrl = safeUrl(data.drive_folder_url);
+        if (driveFolderUrl) {
+          const drvLink = document.createElement("a");
+          drvLink.className = "btn-gif";
+          drvLink.href = driveFolderUrl;
+          drvLink.target = "_blank";
+          drvLink.rel = "noopener";
+          drvLink.textContent = "☁️ Xem toàn bộ ảnh gốc & video trên Google Drive";
+          content.appendChild(drvLink);
         }
 
         // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)
