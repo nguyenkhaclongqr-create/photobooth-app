@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hmac
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -288,23 +289,55 @@ def _cleanup_stale_local_files(max_age_hours: int = 48) -> None:
             pass
 
 
+def _run_heavy_startup_tasks() -> None:
+    """Run non-critical frame seeding & cleanup off the event loop so uvicorn binds $PORT immediately."""
+    boot_log = logging.getLogger("photobooth.startup")
+    for label, fn in (
+        ("ensure_default_frames", ensure_default_frames),
+        ("generate_and_seed_test_frames", lambda: generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)),
+        ("cleanup_stale_local_files", lambda: _cleanup_stale_local_files(48)),
+    ):
+        try:
+            fn()
+        except Exception as exc:
+            boot_log.warning("Startup background task '%s' failed: %s", label, exc)
+    try:
+        if not scan_sessions():
+            generate_mock_session(photo_count=6)
+    except Exception as exc:
+        boot_log.warning("Startup mock session seed failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _event_loop
     _event_loop = asyncio.get_running_loop()
+    boot_log = logging.getLogger("photobooth.startup")
     ensure_directories()
-    init_db()
-    seed_admin_from_env()
-    seed_default_packages()
-    seed_default_print_packages()
-    ensure_default_frames()
-    generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)
-    try:
-        await asyncio.to_thread(_cleanup_stale_local_files, 48)
-    except Exception:
-        pass
-    if not scan_sessions():
-        generate_mock_session(photo_count=6)
+
+    # Resilient DB init (retry once on transient Render PostgreSQL wakeup)
+    for attempt in (1, 2):
+        try:
+            await asyncio.to_thread(init_db)
+            break
+        except Exception as exc:
+            boot_log.warning("init_db attempt %s failed: %s", attempt, exc)
+            if attempt == 1:
+                await asyncio.sleep(1.5)
+
+    for label, fn in (
+        ("seed_admin_from_env", seed_admin_from_env),
+        ("seed_default_packages", seed_default_packages),
+        ("seed_default_print_packages", seed_default_print_packages),
+    ):
+        try:
+            await asyncio.to_thread(fn)
+        except Exception as exc:
+            boot_log.warning("Startup seed '%s' failed: %s", label, exc)
+
+    # Defer heavier 40-frame DB/disk verification to background so Render /health responds in <2s
+    bg_seed_task = asyncio.create_task(asyncio.to_thread(_run_heavy_startup_tasks))
+
     try:
         _watcher.start()
     except Exception:
@@ -312,6 +345,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if not bg_seed_task.done():
+            bg_seed_task.cancel()
         _watcher.stop()
 
 

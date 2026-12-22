@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import uuid
@@ -36,12 +37,13 @@ engine_kwargs: Dict[str, Any] = {"pool_pre_ping": True}
 if IS_SQLITE:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
-    # Tuned for 30-50 concurrent photobooth groups + 3s payment polling on Render PostgreSQL
+    # Tuned for Render Free PostgreSQL max_connections safety during overlapping zero-downtime deploys
     engine_kwargs.update({
-        "pool_size": 10,
-        "max_overflow": 20,
-        "pool_recycle": 300,
-        "pool_timeout": 30,
+        "pool_size": 4,
+        "max_overflow": 6,
+        "pool_recycle": 240,
+        "pool_timeout": 15,
+        "connect_args": {"connect_timeout": 10},
     })
 
 engine = create_engine(DATABASE_URL, **engine_kwargs)
@@ -349,16 +351,34 @@ def init_db() -> None:
         ("print_jobs", "drive_upload_status", "ALTER TABLE print_jobs ADD COLUMN drive_upload_status VARCHAR(24) NOT NULL DEFAULT 'pending'"),
         ("print_jobs", "payment_tx_id", "ALTER TABLE print_jobs ADD COLUMN payment_tx_id VARCHAR(128)"),
     ]
+    mig_log = logging.getLogger("photobooth.db")
     try:
         insp = inspect(engine)
+        existing_tables = set(insp.get_table_names())
+        cols_cache: Dict[str, set] = {}
         for tbl, col, ddl in migrations:
-            if insp.has_table(tbl):
-                cols = {c["name"] for c in insp.get_columns(tbl)}
-                if col not in cols:
+            if tbl not in existing_tables:
+                continue
+            if tbl not in cols_cache:
+                try:
+                    cols_cache[tbl] = {c["name"] for c in insp.get_columns(tbl)}
+                except Exception as exc:
+                    mig_log.warning("Could not inspect columns for %s: %s", tbl, exc)
+                    continue
+            if col not in cols_cache[tbl]:
+                pg_ddl = ddl
+                if not IS_SQLITE and "ADD COLUMN " in ddl and "IF NOT EXISTS" not in ddl:
+                    pg_ddl = ddl.replace("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ", 1)
+                try:
                     with engine.begin() as conn:
-                        conn.execute(text(ddl))
-    except Exception:
-        pass
+                        if not IS_SQLITE:
+                            conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                        conn.execute(text(pg_ddl))
+                    cols_cache[tbl].add(col)
+                except Exception as exc:
+                    mig_log.warning("Migration skipped/failed for %s.%s: %s", tbl, col, exc)
+    except Exception as exc:
+        mig_log.warning("Database inspection/migration warning: %s", exc)
 
 
 # ---------- Password Hashing (bcrypt) ----------
