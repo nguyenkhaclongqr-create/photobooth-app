@@ -50,7 +50,9 @@ from services.compositor import (
     render_sheet_4x6_png_bytes,
 )
 from services.google_drive import (
+    MIN_VALID_IMAGE_BYTES,
     build_drive_view_url,
+    detect_valid_image_magic,
     download_drive_file_bytes,
     format_session_code,
     get_drive_file_metadata,
@@ -3966,13 +3968,14 @@ def _archive_session_to_drive_bg(
     original_photo_paths: List[Path],
 ) -> None:
     """Background task: upload composite PNG, MP4 video & remaining originals to GOOGLE_DRIVE_FOLDER_ID (3x retry) & persist status."""
-    import logging
     drv_log = logging.getLogger("photobooth.google_drive")
     if not is_google_drive_configured():
         return
+    bs = get_booth_session(session_token)
+    existing_comp_id = ((bs.get("drive_composite_file_id") or bs.get("drive_file_id")) if bs else "") or ""
     try:
-        set_booth_session_drive(session_token=session_token, drive_upload_status="pending")
-        bs = get_booth_session(session_token)
+        if not existing_comp_id:
+            set_booth_session_drive(session_token=session_token, drive_upload_status="pending")
         existing_folder_id = (bs.get("drive_folder_id") if bs else "") or ""
         already_local = [
             str(item.get("local_filename") or "")
@@ -3990,12 +3993,12 @@ def _archive_session_to_drive_bg(
             existing_folder_id=existing_folder_id,
             already_uploaded_originals=already_local,
         )
-        if res and res.get("folder_id") and res.get("composite_file_id"):
+        if res and res.get("folder_id") and (res.get("composite_file_id") or existing_comp_id):
             set_booth_session_drive(
                 session_token=session_token,
                 drive_folder_id=res["folder_id"],
                 drive_folder_url=res["folder_url"],
-                drive_composite_file_id=res.get("composite_file_id") or None,
+                drive_composite_file_id=res.get("composite_file_id") or existing_comp_id or None,
                 drive_composite_filename=res.get("composite_file_name") or None,
                 drive_video_file_id=res.get("video_file_id") or None,
                 drive_video_filename=res.get("video_file_name") or None,
@@ -4004,15 +4007,16 @@ def _archive_session_to_drive_bg(
             )
             _broadcast_event("booth_sessions_updated", {"session_token": session_token})
             _broadcast_event("print_queue_updated")
-        else:
+        elif not existing_comp_id:
             set_booth_session_drive(session_token=session_token, drive_upload_status="failed")
             _broadcast_event("print_queue_updated")
             drv_log.warning("Google Drive upload returned incomplete result for session %s; marked failed.", session_token)
     except Exception as exc:
-        try:
-            set_booth_session_drive(session_token=session_token, drive_upload_status="failed")
-        except Exception:
-            pass
+        if not existing_comp_id:
+            try:
+                set_booth_session_drive(session_token=session_token, drive_upload_status="failed")
+            except Exception:
+                pass
         drv_log.warning("Background session Drive archive failed (%s): %s", session_token, exc)
 
 
@@ -4462,13 +4466,52 @@ async def api_complete_booth_session(
         expires_hours=24,
     )
 
-    # Prepare lossless 300 DPI PNG bytes & schedule ALL heavy media (FFmpeg + Cloudinary + Google Drive 3x retry) in background!
+    # Prepare & validate lossless 300 DPI PNG bytes (PIL + magic bytes + > 1024B) BEFORE persisting!
     lossless_png_path = EXPORTS_DIR / f"photobooth_{export_id}.png"
     lossless_png_bytes = (
         lossless_png_path.read_bytes()
         if lossless_png_path.exists()
         else render_lossless_300dpi_png_bytes(output_path.read_bytes(), dpi=300)
     )
+    if not _validate_image_bytes_strict(lossless_png_bytes):
+        raise HTTPException(status_code=500, detail="Ảnh ghép xuất ra không hợp lệ (file rỗng hoặc sai định dạng PNG).")
+
+    # Persist composite PNG to Google Drive IMMEDIATELY before heavy GIF/video encoding so a Render Free restart NEVER loses the photo!
+    if is_google_drive_configured():
+        try:
+            sess_code_now = format_session_code(token)
+            grp_now = f"{completed_bs.get('customer_class') or ''} {completed_bs.get('customer_name') or (actor.get('name') or '')}".strip() or "Khach"
+            drv_up = await asyncio.wait_for(
+                asyncio.to_thread(
+                    upload_single_file_to_drive,
+                    session_code=sess_code_now,
+                    group_name=grp_now,
+                    file_type="final",
+                    file_bytes=lossless_png_bytes,
+                    ext="png",
+                    mime_type="image/png",
+                    customer_class=completed_bs.get("customer_class") or "",
+                    existing_folder_id=completed_bs.get("drive_folder_id") or "",
+                    share_public=True,
+                ),
+                timeout=12.0,
+            )
+            if drv_up and drv_up.get("file_id"):
+                updated_after_drv = set_booth_session_drive(
+                    session_token=token,
+                    drive_folder_id=drv_up.get("folder_id") or None,
+                    drive_folder_url=drv_up.get("folder_url") or None,
+                    drive_composite_file_id=drv_up["file_id"],
+                    drive_composite_filename=drv_up.get("filename") or f"{sess_code_now}_final.png",
+                    drive_upload_status="uploaded",
+                )
+                if updated_after_drv:
+                    completed_bs = updated_after_drv
+        except Exception as exc:
+            logging.getLogger("photobooth.google_drive").warning(
+                "Immediate Drive composite upload deferred to background retry (%s): %s", token, exc
+            )
+
     has_upfront_print = bool(
         completed_bs.get("print_package_id")
         and (completed_bs.get("print_paid") or not pricing_on)
@@ -4478,6 +4521,8 @@ async def api_complete_booth_session(
         if (is_strip and has_upfront_print)
         else None
     )
+    # Only re-upload composite PNG in background if immediate upload above didn't finish yet
+    bg_composite_bytes = b"" if completed_bs.get("drive_composite_file_id") else lossless_png_bytes
     background_tasks.add_task(
         _finalize_session_media_bg,
         session_token=token,
@@ -4490,7 +4535,7 @@ async def api_complete_booth_session(
         footer_text=payload.footer_text,
         customer_class=completed_bs.get("customer_class") or "",
         customer_name=completed_bs.get("customer_name") or (actor.get("name") or ""),
-        lossless_png_bytes=lossless_png_bytes,
+        lossless_png_bytes=bg_composite_bytes,
         paired_strip_png_bytes=paired_strip_bytes,
     )
 
@@ -5101,6 +5146,84 @@ def _parse_http_range(range_header: Optional[str], file_size: int) -> Optional[t
     return start, end
 
 
+def _validate_image_bytes_strict(raw: bytes) -> Optional[str]:
+    """Verify bytes are > 1024B, start with PNG/JPEG magic bytes, and decode cleanly via PIL."""
+    if not raw or len(raw) <= MIN_VALID_IMAGE_BYTES:
+        return None
+    mt = detect_valid_image_magic(raw[:16])
+    if not mt:
+        return None
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            im.verify()
+        return mt
+    except Exception:
+        return None
+
+
+def _decode_base64_image_safe(data_str: str) -> bytes:
+    """Safely strip optional `data:image/...;base64,` prefix before base64 decoding."""
+    raw = (data_str or "").strip()
+    if not raw:
+        return b""
+    if raw.lower().startswith("data:") and "," in raw:
+        raw = raw.split(",", 1)[1].strip()
+    try:
+        return base64.b64decode(raw, validate=False)
+    except Exception:
+        return b""
+
+
+def _verify_local_image_file(file_path: Path) -> Optional[tuple[Path, str, int, str]]:
+    """
+    Verify a local composite image file is strictly > 1024 bytes and starts with PNG/JPEG magic bytes.
+    Returns `(path, media_type, file_size, etag)` or `None` if missing, truncated, or corrupt.
+    """
+    try:
+        st = file_path.stat()
+        if st.st_size <= MIN_VALID_IMAGE_BYTES:
+            return None
+        with file_path.open("rb") as f:
+            head = f.read(16)
+        mt = detect_valid_image_magic(head)
+        if not mt:
+            return None
+        etag = f'"{st.st_size}-{st.st_mtime_ns}"'
+        return file_path, mt, st.st_size, etag
+    except OSError:
+        return None
+
+
+def _is_session_recently_processing(bs: Optional[Dict[str, Any]], max_age_sec: int = 90) -> bool:
+    """Return True if a completed session's Drive upload is still actively in progress (< 90s old)."""
+    if not bs:
+        return False
+    if (bs.get("drive_upload_status") or "").lower() != "pending":
+        return False
+    if bs.get("drive_composite_file_id") or bs.get("drive_file_id"):
+        return False
+    ts_str = (bs.get("completed_at") or bs.get("created_at") or "").strip()
+    if not ts_str:
+        return False
+    try:
+        from datetime import timezone as _tz
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_tz.utc)
+        age = (datetime.now(_tz.utc) - dt).total_seconds()
+        return 0 <= age <= max_age_sec
+    except Exception:
+        return False
+
+
+def _no_store_json_error(status_code: int, detail: str, status_tag: str = "error") -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "status": status_tag, "detail": detail},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
 def _stream_local_file_response(
     file_path: Path,
     media_type: str,
@@ -5108,6 +5231,7 @@ def _stream_local_file_response(
     request: Optional[Request] = None,
     attachment_filename: Optional[str] = None,
     cache_control: str = "private, max-age=300",
+    etag: Optional[str] = None,
     chunk_size: int = 131072,
 ) -> StreamingResponse:
     """Memory-safe chunked StreamingResponse for local files with HTTP Range (`206 Partial Content`) support."""
@@ -5121,6 +5245,8 @@ def _stream_local_file_response(
         "Accept-Ranges": "bytes",
         "Cache-Control": cache_control,
     }
+    if etag:
+        headers["ETag"] = etag
     if attachment_filename:
         headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
 
@@ -5137,7 +5263,8 @@ def _stream_local_file_response(
 
     def _iter_file():
         remaining = end - start + 1
-        with file_path.open("rb") as f:
+        f = file_path.open("rb")
+        try:
             if start > 0:
                 f.seek(start)
             while remaining > 0:
@@ -5146,6 +5273,8 @@ def _stream_local_file_response(
                     break
                 remaining -= len(chunk)
                 yield chunk
+        finally:
+            f.close()
 
     return StreamingResponse(_iter_file(), status_code=status_code, media_type=media_type, headers=headers)
 
@@ -5157,10 +5286,11 @@ async def _stream_drive_file_response(
     default_media_type: str = "application/octet-stream",
     attachment_filename: Optional[str] = None,
     cache_control: str = "private, max-age=300",
+    require_image_magic: bool = False,
 ) -> Optional[StreamingResponse]:
     """
-    True chunked streaming directly from Google Drive via Service Account (NEVER loads entire file into RAM!).
-    Supports HTTP Range (`206 Partial Content` + `Accept-Ranges: bytes`) for iPhone/Safari video playback.
+    True chunked streaming directly from Google Drive API v3 (`files().get_media` / `alt=media`) via Service Account.
+    NEVER fetches public `uc?export=download` URLs; verifies PNG/JPEG magic bytes + > 1024B when `require_image_magic=True`.
     """
     fid = (drive_file_id or "").strip()
     if not fid:
@@ -5174,8 +5304,8 @@ async def _stream_drive_file_response(
     meta = await asyncio.to_thread(get_drive_file_metadata, fid)
     if meta:
         total_size = int(meta.get("size") or 0)
-        if total_size <= 0:
-            # Guard against 0-byte Drive files
+        min_req = MIN_VALID_IMAGE_BYTES if require_image_magic else 0
+        if total_size <= min_req:
             return None
         raw_mt = (meta.get("mimeType") or "").split(";")[0].strip().lower()
         if raw_mt and raw_mt != "application/octet-stream":
@@ -5183,33 +5313,44 @@ async def _stream_drive_file_response(
         if range_header:
             byte_range = _parse_http_range(range_header, total_size)
 
-    opened = await asyncio.to_thread(open_drive_file_stream, fid, byte_range, 262144)
+    opened = await asyncio.to_thread(open_drive_file_stream, fid, byte_range, 262144, require_image_magic)
     if opened is not None:
         chunk_gen, st_code, resp_ctype, clen, crange = opened
         final_mt = resp_ctype if (resp_ctype and resp_ctype != "application/octet-stream") else meta_mime
+        if require_image_magic and final_mt not in ("image/png", "image/jpeg"):
+            try:
+                chunk_gen.close()
+            except Exception:
+                pass
+            return None
         headers: Dict[str, str] = {
             "Accept-Ranges": "bytes",
             "Cache-Control": cache_control,
+            "ETag": f'"drv-{fid}"',
         }
         if clen:
             headers["Content-Length"] = str(clen)
-        elif total_size > 0 and byte_range is None:
-            headers["Content-Length"] = str(total_size)
         if crange:
             headers["Content-Range"] = str(crange)
         if attachment_filename:
             headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
         return StreamingResponse(chunk_gen, status_code=st_code, media_type=final_mt, headers=headers)
 
-    # Compatibility fallback (e.g. unit tests mocking download_drive_file_bytes)
+    # Fallback via official Drive API `files().get_media()` (also used in unit tests mocking download_drive_file_bytes)
     dl = await asyncio.to_thread(download_drive_file_bytes, fid)
-    if not dl or not dl[0] or len(dl[0]) <= 0:
+    if not dl or not dl[0] or len(dl[0]) <= (MIN_VALID_IMAGE_BYTES if require_image_magic else 0):
         return None
     raw_bytes = dl[0]
-    mt = (dl[1] or default_media_type).split(";")[0].strip().lower() or default_media_type
+    if require_image_magic:
+        detected = detect_valid_image_magic(raw_bytes[:16])
+        if not detected:
+            return None
+        mt = detected
+    else:
+        mt = (dl[1] or default_media_type).split(";")[0].strip().lower() or default_media_type
     size = len(raw_bytes)
     b_range = _parse_http_range(range_header, size)
-    headers = {"Accept-Ranges": "bytes", "Cache-Control": cache_control}
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": cache_control, "ETag": f'"drv-{fid}"'}
     if attachment_filename:
         headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
     if b_range is not None:
@@ -5228,34 +5369,72 @@ async def _stream_remote_url_response(
     expected_prefix: str = "",
     attachment_filename: Optional[str] = None,
     cache_control: str = "private, max-age=300",
+    require_image_magic: bool = False,
 ) -> Optional[StreamingResponse]:
-    """Chunked async proxy stream for Cloudinary HTTPS fallback (never buffers full media in RAM)."""
+    """Chunked async proxy stream for Cloudinary HTTPS fallback (verifies magic bytes + > 1024B before 200 OK)."""
     url = (remote_url or "").strip()
     if not url.startswith(("http://", "https://")) or "drive.google.com" in url.lower():
         return None
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+    resp = None
     try:
-        req = client.build_request("GET", url)
+        req = client.build_request("GET", url, headers={"Accept-Encoding": "identity"})
         resp = await client.send(req, stream=True)
         ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        cenc = (resp.headers.get("content-encoding") or "").strip().lower()
         clen_raw = resp.headers.get("content-length")
-        clen_ok = (clen_raw is None) or (clen_raw.isdigit() and int(clen_raw) > 0)
+        min_req = MIN_VALID_IMAGE_BYTES if require_image_magic else 0
+        clen_ok = (clen_raw is None) or (clen_raw.isdigit() and int(clen_raw) > min_req)
         if resp.status_code != 200 or not clen_ok or (expected_prefix and not ctype.startswith(expected_prefix)):
             await resp.aclose()
             await client.aclose()
             return None
+
+        aiter = resp.aiter_bytes(chunk_size=131072)
+        first_chunk = b""
+        async for ch in aiter:
+            if ch:
+                first_chunk = ch
+                break
+        if not first_chunk:
+            await resp.aclose()
+            await client.aclose()
+            return None
+
+        extra_chunks: List[bytes] = []
+        if require_image_magic:
+            detected = detect_valid_image_magic(first_chunk)
+            acc = len(first_chunk)
+            while detected and acc <= MIN_VALID_IMAGE_BYTES:
+                try:
+                    nxt = await aiter.__anext__()
+                except StopAsyncIteration:
+                    break
+                if nxt:
+                    extra_chunks.append(nxt)
+                    acc += len(nxt)
+            declared = int(clen_raw) if (clen_raw and clen_raw.isdigit()) else 0
+            if not detected or max(declared, acc) <= MIN_VALID_IMAGE_BYTES:
+                await resp.aclose()
+                await client.aclose()
+                return None
+            ctype = detected
+
         headers: Dict[str, str] = {
             "Accept-Ranges": "bytes",
             "Cache-Control": cache_control,
         }
-        if clen_raw:
+        if clen_raw and clen_raw.isdigit() and int(clen_raw) > 0 and cenc in ("", "identity"):
             headers["Content-Length"] = clen_raw
         if attachment_filename:
             headers["Content-Disposition"] = f'attachment; filename="{attachment_filename}"'
 
         async def _aiter():
             try:
-                async for chunk in resp.aiter_bytes(chunk_size=131072):
+                yield first_chunk
+                for ec in extra_chunks:
+                    yield ec
+                async for chunk in aiter:
                     if chunk:
                         yield chunk
             finally:
@@ -5264,6 +5443,11 @@ async def _stream_remote_url_response(
 
         return StreamingResponse(_aiter(), status_code=200, media_type=ctype or "application/octet-stream", headers=headers)
     except Exception:
+        if resp is not None:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
         await client.aclose()
         return None
 
@@ -5281,14 +5465,25 @@ def api_get_export(export_id: str):
         drive_vid_id = (bs.get("drive_video_file_id") or "").strip()
         drive_vid_fname = (bs.get("drive_video_filename") or "").strip()
 
-        local_img = _is_valid_composite_local_file((bs.get("result_filename") or (rec.get("filename") if rec else "") or ""))
+        local_img_raw = _is_valid_composite_local_file((bs.get("result_filename") or (rec.get("filename") if rec else "") or ""))
+        local_img_verified = _verify_local_image_file(local_img_raw) if local_img_raw else None
         raw_cloud_img = ((rec.get("image_url") if rec else "") or bs.get("result_image_url") or "").strip()
         has_cloud_img = bool(
             raw_cloud_img.startswith(("http://", "https://"))
             and "drive.google.com" not in raw_cloud_img.lower()
             and not _is_blocked_demo_or_frame_url(raw_cloud_img)
         )
-        image_ready = bool(local_img or drive_comp_id or has_cloud_img)
+        image_ready = bool(local_img_verified or drive_comp_id or has_cloud_img)
+        image_status = (
+            "ready"
+            if image_ready
+            else ("processing" if _is_session_recently_processing(bs) else "expired")
+        )
+        image_version = (
+            drive_comp_id[:12]
+            if drive_comp_id
+            else (local_img_verified[3].strip('"') if local_img_verified else (bs.get("updated_at") or "1"))
+        )
 
         # Resolve video strictly: local >0B -> Drive video_drive_file_id -> Cloudinary HTTPS
         local_vid_fname = (bs.get("process_video_filename") or (rec.get("mp4_filename") if rec else "") or "").strip()
@@ -5335,7 +5530,7 @@ def api_get_export(export_id: str):
         stored_vstatus = (bs.get("video_status") or "").strip().lower()
         if has_video_file or has_gif_file:
             video_status = "ready"
-        elif stored_vstatus == "no_video":
+        elif stored_vstatus == "no_video" or (image_status == "expired" and not _is_session_recently_processing(bs)):
             video_status = "no_video"
         else:
             video_status = "processing"
@@ -5363,6 +5558,8 @@ def api_get_export(export_id: str):
                 "drive_video_file_id": drive_vid_id,
                 "video_drive_file_id": drive_vid_id,
                 "image_ready": image_ready,
+                "image_status": image_status,
+                "image_version": image_version,
                 "frame_name": (fr_meta.get("name") if fr_meta else (rec.get("frame_name") if rec else "Photobooth Studio")),
                 "footer_text": bs.get("footer_text") or (rec.get("footer_text") if rec else ""),
                 "created_at": bs.get("completed_at") or bs.get("created_at") or "",
@@ -5473,26 +5670,29 @@ async def _stream_verified_export_image(
     request: Request,
     as_attachment: bool,
     export_id: str,
-) -> StreamingResponse:
+):
     """
-    Memory-safe chunked image stream in strict priority order:
-    (1) Local file (> 0 bytes) -> (2) Google Drive Service Account -> (3) Cloudinary HTTPS.
-    NEVER buffers full file in RAM or serves 0-byte responses.
+    Memory-safe chunked image stream with STRICT magic-bytes (PNG/JPEG) + > 1024B verification:
+    (1) Local file (> 1024B + valid magic bytes) -> (2) Google Drive Service Account -> (3) Cloudinary HTTPS.
+    NEVER returns 200 OK with corrupt/HTML/JSON/0-byte data; errors always include `Cache-Control: no-store, max-age=0`.
     """
     sess_code = format_session_code(bs["session_token"]) if bs else f"PB_{export_id[:6].upper()}"
 
     fname = (bs.get("result_filename") if bs else "") or (rec.get("filename") if rec else "")
     local_fp = _is_valid_composite_local_file(fname)
     if local_fp:
-        mt = "image/png" if local_fp.suffix.lower() == ".png" else "image/jpeg"
-        ext = ".png" if mt == "image/png" else ".jpg"
-        return _stream_local_file_response(
-            local_fp,
-            mt,
-            request=request,
-            attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
-            cache_control="private, max-age=300",
-        )
+        verified = _verify_local_image_file(local_fp)
+        if verified:
+            v_path, mt, _, etag = verified
+            ext = ".png" if mt == "image/png" else ".jpg"
+            return _stream_local_file_response(
+                v_path,
+                mt,
+                request=request,
+                attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
+                cache_control="private, max-age=300",
+                etag=etag,
+            )
 
     drive_fid = (
         (bs.get("drive_composite_file_id") if bs else "")
@@ -5509,6 +5709,7 @@ async def _stream_verified_export_image(
             default_media_type=def_mt,
             attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
             cache_control="private, max-age=300",
+            require_image_magic=True,
         )
         if resp is not None:
             return resp
@@ -5521,11 +5722,22 @@ async def _stream_verified_export_image(
             expected_prefix="image/",
             attachment_filename=f"{sess_code}{ext}" if as_attachment else None,
             cache_control="private, max-age=300",
+            require_image_magic=True,
         )
         if resp is not None:
             return resp
 
-    raise HTTPException(status_code=404, detail="File đã hết hạn lưu trữ")
+    if _is_session_recently_processing(bs):
+        return _no_store_json_error(
+            503,
+            "Ảnh đang hoàn tất và đồng bộ lên Google Drive, vui lòng thử lại sau vài giây.",
+            status_tag="processing",
+        )
+    return _no_store_json_error(
+        404,
+        "Ảnh đã hết hạn lưu trữ hoặc chưa đồng bộ kịp.",
+        status_tag="expired",
+    )
 
 
 @app.get("/api/exports/{export_id}/image")

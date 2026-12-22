@@ -493,15 +493,32 @@ def get_drive_file_metadata(file_id: str, drive_service: Any = None) -> Optional
         return None
 
 
+MIN_VALID_IMAGE_BYTES = 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
+
+
+def detect_valid_image_magic(head: bytes) -> Optional[str]:
+    """Return canonical image MIME type ONLY if header matches PNG or JPEG magic bytes."""
+    if not head or len(head) < 8:
+        return None
+    if head.startswith(PNG_MAGIC):
+        return "image/png"
+    if head.startswith(JPEG_MAGIC):
+        return "image/jpeg"
+    return None
+
+
 def open_drive_file_stream(
     file_id: str,
     byte_range: Optional[Tuple[int, int]] = None,
     chunk_size: int = 262144,
+    require_image_magic: bool = False,
 ):
     """
-    Open a true chunked HTTP stream directly from Google Drive API using the Service Account.
-    Supports HTTP Range (`bytes=start-end`) for iOS Safari `<video>` playback without ever buffering
-    the full file into RAM (critical for 512MB Render Free).
+    Open a true chunked HTTP stream directly from Google Drive API v3 (`alt=media`) using the Service Account.
+    NEVER fetches public `uc?export=download` URLs (which can return HTML virus-scan/error pages).
+    Reads & validates the first chunk BEFORE returning so corrupt/HTML/0-byte responses NEVER return 200 OK.
     Returns `(generator, status_code, content_type, content_length, content_range)` or `None`.
     """
     fid = (file_id or "").strip()
@@ -517,11 +534,12 @@ def open_drive_file_stream(
 
     session = AuthorizedSession(creds)
     url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=True"
-    req_headers: Dict[str, str] = {}
+    req_headers: Dict[str, str] = {"Accept-Encoding": "identity"}
     if byte_range is not None:
         start, end = byte_range
         req_headers["Range"] = f"bytes={start}-{end}"
 
+    resp = None
     try:
         resp = session.get(url, headers=req_headers, stream=True, timeout=30)
         if resp.status_code not in (200, 206):
@@ -529,14 +547,62 @@ def open_drive_file_stream(
             session.close()
             return None
 
-        ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip()
+        ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
         clen = resp.headers.get("Content-Length")
+        cenc = (resp.headers.get("Content-Encoding") or "").strip().lower()
         crange = resp.headers.get("Content-Range")
         status_code = resp.status_code
 
+        # Never forward mismatched Content-Length if upstream sent compressed encoding
+        safe_clen = clen if (clen and clen.isdigit() and int(clen) > 0 and cenc in ("", "identity")) else None
+
+        raw_iter = resp.iter_content(chunk_size=chunk_size)
+        first_chunk = b""
+        for ch in raw_iter:
+            if ch:
+                first_chunk = ch
+                break
+
+        if not first_chunk:
+            resp.close()
+            session.close()
+            return None
+
+        if require_image_magic and byte_range is None:
+            detected_mt = detect_valid_image_magic(first_chunk)
+            declared_size = int(safe_clen) if safe_clen else len(first_chunk)
+            # If first chunk is small (<1024) and no Content-Length, pull one more chunk to confirm size > 1024
+            extra_chunks: List[bytes] = []
+            acc_len = len(first_chunk)
+            while detected_mt and acc_len <= MIN_VALID_IMAGE_BYTES:
+                try:
+                    nxt = next(raw_iter)
+                except StopIteration:
+                    break
+                if nxt:
+                    extra_chunks.append(nxt)
+                    acc_len += len(nxt)
+            if not detected_mt or max(declared_size, acc_len) <= MIN_VALID_IMAGE_BYTES:
+                logger.warning(
+                    "Rejected corrupt/non-image Drive stream file_id=%s ctype=%s head=%s len=%d",
+                    fid,
+                    ctype,
+                    first_chunk[:16].hex(),
+                    max(declared_size, acc_len),
+                )
+                resp.close()
+                session.close()
+                return None
+            ctype = detected_mt
+        else:
+            extra_chunks = []
+
         def _chunk_iter():
             try:
-                for chunk in resp.iter_content(chunk_size=chunk_size):
+                yield first_chunk
+                for ec in extra_chunks:
+                    yield ec
+                for chunk in raw_iter:
                     if chunk:
                         yield chunk
             finally:
@@ -545,8 +611,13 @@ def open_drive_file_stream(
                 finally:
                     session.close()
 
-        return _chunk_iter(), status_code, ctype, clen, crange
+        return _chunk_iter(), status_code, ctype, safe_clen, crange
     except Exception as exc:
+        try:
+            if resp is not None:
+                resp.close()
+        except Exception:
+            pass
         try:
             session.close()
         except Exception:

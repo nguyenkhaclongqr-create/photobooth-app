@@ -354,12 +354,14 @@
         return "";
       }
 
-      const parts = window.location.pathname.split("/").filter(Boolean);
-      const exportId = parts[parts.length - 1] || "";
+      // Cleanly extract session_token from pathname, ignoring ALL Zalo/FB query params (?zarsrc=..., utm_...)
+      const cleanPathname = (window.location.pathname || "").split("?")[0].split("#")[0];
+      const parts = cleanPathname.split("/").filter(Boolean);
+      const exportId = decodeURIComponent(parts[parts.length - 1] || "").trim();
       const meta = document.getElementById("meta");
       const content = document.getElementById("content");
       try {
-        const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}`, { cache: "no-store" });
+        const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
         if (res.status === 410) {
           throw new Error("Mã QR / Link đã hết hạn (chỉ có hiệu lực 24 giờ sau khi chụp).");
         }
@@ -386,6 +388,8 @@
         const imgUrl = safeUrl(data.image_url);
         const dlUrl = safeUrl(data.download_url);
         const dlName = data.download_filename || `${data.session_code || exportId}.png`;
+        const imgVer = encodeURIComponent(String(data.image_version || Date.now()));
+        const initialImgStatus = String(data.image_status || (data.image_ready === false ? "expired" : "ready")).toLowerCase();
 
         const tabsSlot = document.createElement("div");
         content.appendChild(tabsSlot);
@@ -393,8 +397,11 @@
         const photoWrap = document.createElement("div");
         photoWrap.className = "photo-wrap";
 
+        const imgStatusBanner = document.createElement("div");
+        imgStatusBanner.className = "hidden";
+        photoWrap.appendChild(imgStatusBanner);
+
         const imgPhoto = document.createElement("img");
-        imgPhoto.src = imgUrl ? `${imgUrl}?_t=${Date.now()}` : "";
         imgPhoto.alt = "Ảnh Photobooth siêu nét";
         photoWrap.appendChild(imgPhoto);
 
@@ -411,10 +418,80 @@
 
         const dlLink = document.createElement("a");
         dlLink.className = "btn-download";
-        dlLink.href = dlUrl || "#";
-        dlLink.setAttribute("download", dlName);
+        dlLink.href = "#";
         dlLink.textContent = "⬇️ Tải ảnh gốc siêu nét";
         content.appendChild(dlLink);
+
+        function applyImageStatusUI(d) {
+          const st = String(d.image_status || (d.image_ready === false ? "expired" : "ready")).toLowerCase();
+          const ver = encodeURIComponent(String(d.image_version || Date.now()));
+          const curImgUrl = safeUrl(d.image_url);
+          const curDlUrl = safeUrl(d.download_url);
+          const curDlName = d.download_filename || dlName;
+
+          if (st === "ready" && curImgUrl) {
+            imgStatusBanner.className = "hidden";
+            imgStatusBanner.textContent = "";
+            imgPhoto.classList.remove("hidden");
+            const targetSrc = `${curImgUrl}?v=${ver}`;
+            if (imgPhoto.getAttribute("data-ver") !== ver) {
+              imgPhoto.setAttribute("data-ver", ver);
+              imgPhoto.src = targetSrc;
+            }
+            dlLink.href = `${curDlUrl}?v=${ver}`;
+            dlLink.setAttribute("download", curDlName);
+            dlLink.style.opacity = "1";
+            dlLink.style.pointerEvents = "auto";
+            dlLink.textContent = "⬇️ Tải ảnh gốc siêu nét";
+            iosHint.classList.remove("hidden");
+          } else if (st === "processing") {
+            imgPhoto.classList.add("hidden");
+            imgPhoto.removeAttribute("src");
+            imgStatusBanner.className = "processing-banner";
+            imgStatusBanner.style.margin = "16px 0";
+            imgStatusBanner.textContent = "⏳ Ảnh đang hoàn tất và đồng bộ lên Google Drive, vui lòng đợi vài giây...";
+            dlLink.href = "#";
+            dlLink.removeAttribute("download");
+            dlLink.style.opacity = "0.5";
+            dlLink.style.pointerEvents = "none";
+            dlLink.textContent = "⏳ Đang chuẩn bị ảnh gốc...";
+            iosHint.classList.add("hidden");
+          } else {
+            imgPhoto.classList.add("hidden");
+            imgPhoto.removeAttribute("src");
+            imgStatusBanner.className = "err";
+            imgStatusBanner.textContent = "⚠️ Ảnh không còn trên máy chủ hoặc đã hết hạn lưu trữ (chỉ lưu 24 giờ).";
+            dlLink.href = "#";
+            dlLink.removeAttribute("download");
+            dlLink.style.opacity = "0.45";
+            dlLink.style.pointerEvents = "none";
+            dlLink.textContent = "⚠️ File ảnh không khả dụng";
+            iosHint.classList.add("hidden");
+          }
+          return st;
+        }
+
+        // Guard: if <img> fails to load (e.g. 404/503), NEVER show broken '?' icon or allow downloading a corrupt file
+        imgPhoto.addEventListener("error", () => {
+          imgPhoto.classList.add("hidden");
+          imgStatusBanner.className = "err";
+          imgStatusBanner.textContent = "⚠️ Không thể tải ảnh gốc lúc này (máy chủ vừa khởi động lại hoặc ảnh đã hết hạn). Hãy tải lại trang sau vài giây.";
+          dlLink.href = "#";
+          dlLink.removeAttribute("download");
+          dlLink.style.opacity = "0.45";
+          dlLink.style.pointerEvents = "none";
+          dlLink.textContent = "⚠️ File ảnh chưa sẵn sàng";
+        });
+
+        // Prevent clicking disabled download link from saving an empty/corrupt file
+        dlLink.addEventListener("click", (e) => {
+          const href = dlLink.getAttribute("href") || "";
+          if (!href || href === "#") {
+            e.preventDefault();
+          }
+        });
+
+        const curImgSt = applyImageStatusUI(data);
 
         const vidSlot = document.createElement("div");
         content.appendChild(vidSlot);
@@ -523,7 +600,7 @@
         }
 
         const initialVideoState = renderMediaAndVideoState(data);
-        const needsMediaPoll = initialVideoState === "processing" || data.image_ready === false;
+        const needsMediaPoll = initialVideoState === "processing" || curImgSt === "processing";
         if (needsMediaPoll) {
           let mediaTries = 0;
           const MAX_MEDIA_TRIES = 12; // 5s * 12 = max 60s
@@ -539,12 +616,10 @@
               const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
               if (vr.ok) {
                 const vd = await vr.json();
-                if (vd.image_ready && (!imgPhoto.complete || imgPhoto.naturalWidth === 0)) {
-                  imgPhoto.src = `${safeUrl(vd.image_url)}?_t=${Date.now()}`;
-                }
-                const st = renderMediaAndVideoState(vd);
-                if (st !== "processing" && vd.image_ready !== false) {
-                  return; // Done (either ready or no_video)
+                const iSt = applyImageStatusUI(vd);
+                const vSt = renderMediaAndVideoState(vd);
+                if (vSt !== "processing" && iSt !== "processing") {
+                  return; // Done (either ready or expired/no_video)
                 }
               }
             } catch (_) {}
