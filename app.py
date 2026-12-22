@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gc
 import hmac
 import json
 import logging
@@ -86,6 +87,7 @@ from services.database import (
     get_booth_session_by_export_id,
     get_booth_session_by_folder,
     get_booth_session_by_order_code,
+    get_booth_sessions_by_tokens,
     get_camera_tether_mode,
     get_db_export,
     get_db_frame,
@@ -990,6 +992,23 @@ def _resolve_tether_composed_url(meta: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_tether_qr_uri_cache: Dict[str, str] = {}
+
+
+def _get_cached_tether_qr(qr_url: str) -> str:
+    """Tiny bounded cache (max 8 QR data URIs, ~2KB each) so /api/admin/tether polls never reallocate PIL images."""
+    if not qr_url:
+        return ""
+    cached = _tether_qr_uri_cache.get(qr_url)
+    if cached is not None:
+        return cached
+    uri = generate_qr_data_uri(qr_url)
+    if len(_tether_qr_uri_cache) >= 8:
+        _tether_qr_uri_cache.clear()
+    _tether_qr_uri_cache[qr_url] = uri
+    return uri
+
+
 def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
     switches = get_all_switch_states()
     enabled = switches["camera_tether_mode"]
@@ -1010,7 +1029,7 @@ def _build_tether_admin_snapshot(request: Request) -> Dict[str, Any]:
     composed_url = _resolve_tether_composed_url(active_meta) if active_meta else None
 
     qr_url = f"{base_url}/album/{active_sid}" if active_meta else ""
-    qr_data_uri = generate_qr_data_uri(qr_url) if qr_url else ""
+    qr_data_uri = _get_cached_tether_qr(qr_url) if qr_url else ""
 
     recent = []
     for item in list_tether_sessions(limit=10):
@@ -2686,14 +2705,15 @@ async def api_order_status(
 
 
 @app.get("/api/admin/frame-orders")
-async def api_admin_list_pending_frame_orders(
+def api_admin_list_pending_frame_orders(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    """List pending `FR...` paid-frame unlock orders for Admin counter cash confirmation."""
+    """List pending `FR...` paid-frame unlock orders for Admin counter cash confirmation (threadpool, batched)."""
     rows = list_pending_frame_orders(limit=50)
+    frame_map = {f["id"]: f for f in list_db_frames()} if rows else {}
     enriched = []
     for o in rows:
-        fr = get_db_frame(o["frame_id"]) if o.get("frame_id") else None
+        fr = frame_map.get(o.get("frame_id") or "")
         bs = get_booth_session_by_folder(o["session_id"]) if o.get("session_id") else None
         cust_label = (
             " - ".join([x for x in ((bs.get("customer_class") if bs else ""), (bs.get("customer_name") if bs else "")) if x])
@@ -2706,7 +2726,7 @@ async def api_admin_list_pending_frame_orders(
         })
     return JSONResponse(
         {"ok": True, "orders": enriched, "pending_count": len(enriched)},
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
 
 
@@ -3609,7 +3629,7 @@ async def api_admin_create_booth_session(
 
 
 @app.get("/api/admin/sessions")
-async def api_admin_list_booth_sessions(
+def api_admin_list_booth_sessions(
     request: Request,
     limit: int = 30,
     admin: Dict[str, Any] = Depends(require_admin_user),
@@ -3617,10 +3637,13 @@ async def api_admin_list_booth_sessions(
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
     rows = list_booth_sessions(limit=max(1, min(100, limit)))
-    return {
-        "ok": True,
-        "sessions": [_enrich_booth_session(r, base_url) for r in rows],
-    }
+    return JSONResponse(
+        {
+            "ok": True,
+            "sessions": [_enrich_booth_session(r, base_url) for r in rows],
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/sessions/start")
@@ -4410,12 +4433,23 @@ async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
     raise FileNotFoundError(f"Không tìm thấy ảnh gốc cho đơn in {job.get('print_code')}")
 
 
-def _enrich_print_job(job: Dict[str, Any]) -> Dict[str, Any]:
-    bs = get_booth_session(job.get("session_token") or "")
-    pp = get_db_print_package(job["print_package_id"]) if job.get("print_package_id") else None
+def _enrich_print_job(
+    job: Dict[str, Any],
+    session_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    print_pkg_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    tok = (job.get("session_token") or "").strip()
+    if session_map is not None:
+        bs = session_map.get(tok)
+    else:
+        bs = get_booth_session(tok)
+    pp_id = job.get("print_package_id")
+    if print_pkg_map is not None:
+        pp = print_pkg_map.get(pp_id) if pp_id else None
+    else:
+        pp = get_db_print_package(pp_id) if pp_id else None
     cls_str = (bs.get("customer_class") if bs else "") or ""
     name_str = (bs.get("customer_name") if bs else "") or ""
-    tok = (job.get("session_token") or "").strip()
     session_code = format_session_code(tok)
     customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên {session_code}"
     drive_fid = (job.get("drive_file_id") or "") or ((bs.get("drive_composite_file_id") if bs else "") or "")
@@ -4623,29 +4657,35 @@ async def api_admin_confirm_print_job_payment(
 
 
 @app.get("/api/admin/print-queue")
-async def api_admin_list_print_queue(
+def api_admin_list_print_queue(
     status: str = "pending",
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     """
-    Main Admin Print Queue:
+    Main Admin Print Queue (batch-loaded in O(1) DB queries, threadpool-safe for 512MB Render Free):
     - `jobs`: ONLY paid / free_mode jobs ready to print.
     - `awaiting_payment_jobs`: separate list of Pay-to-Print orders waiting for VietQR / cash confirmation.
     - `revenue_stats`: separated shoot_revenue vs print_revenue.
     """
-    ready_jobs = [_enrich_print_job(j) for j in list_print_jobs(status_filter=status, payment_filter="ready", limit=150)]
-    awaiting_jobs = [
-        _enrich_print_job(j)
-        for j in list_print_jobs(status_filter="pending", payment_filter="awaiting_payment", limit=100)
-    ]
-    return {
-        "ok": True,
-        "jobs": ready_jobs,
-        "awaiting_payment_jobs": awaiting_jobs,
-        "pending_count": count_pending_print_jobs(),
-        "awaiting_payment_count": count_awaiting_payment_print_jobs(),
-        "revenue_stats": get_revenue_stats(),
-    }
+    raw_ready = list_print_jobs(status_filter=status, payment_filter="ready", limit=100)
+    raw_awaiting = list_print_jobs(status_filter="pending", payment_filter="awaiting_payment", limit=60)
+    all_tokens = [j.get("session_token") or "" for j in raw_ready] + [j.get("session_token") or "" for j in raw_awaiting]
+    session_map = get_booth_sessions_by_tokens(all_tokens)
+    print_pkg_map = {p["id"]: p for p in list_db_print_packages(include_inactive=True)}
+
+    ready_jobs = [_enrich_print_job(j, session_map=session_map, print_pkg_map=print_pkg_map) for j in raw_ready]
+    awaiting_jobs = [_enrich_print_job(j, session_map=session_map, print_pkg_map=print_pkg_map) for j in raw_awaiting]
+    return JSONResponse(
+        {
+            "ok": True,
+            "jobs": ready_jobs,
+            "awaiting_payment_jobs": awaiting_jobs,
+            "pending_count": count_pending_print_jobs(),
+            "awaiting_payment_count": count_awaiting_payment_print_jobs(),
+            "revenue_stats": get_revenue_stats(),
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.post("/api/admin/print-queue/export-zip")
@@ -4693,6 +4733,8 @@ async def api_admin_export_print_queue_zip(
                 entry_name = f"{code}_4x6_x{copies}.png"
                 fmt_txt = "4x6 (1200x1800)"
             zf.writestr(entry_name, png_bytes)
+            del raw_bytes
+            del png_bytes
             added += 1
 
             cust = (enriched.get("customer_label") or "-")[:25]
@@ -4711,6 +4753,7 @@ async def api_admin_export_print_queue_zip(
         raise HTTPException(status_code=500, detail="Không thể tải ảnh nguồn cho các đơn in đã chọn.")
 
     zip_buf.seek(0)
+    gc.collect()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     zip_name = f"Photobooth_PrintBatch_300DPI_{stamp}.zip"
     return StreamingResponse(

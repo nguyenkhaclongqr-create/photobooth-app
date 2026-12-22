@@ -250,10 +250,33 @@
     }
   }
 
+  // Polling scheduler state (chained setTimeout — ZERO setInterval overlap, visibility pause, 502/503 backoff)
+  const ADMIN_POLL_NORMAL_MS = 12000;
+  const ADMIN_POLL_BACKOFF_1_MS = 20000;
+  const ADMIN_POLL_BACKOFF_MAX_MS = 30000;
+  let adminPollTimer = null;
+  let adminPollActive = false;
+  let isPolling = false;
+  let pollFailStreak = 0;
+  let sseSource = null;
+
+  function clearAdminPollTimeout() {
+    if (adminPollTimer) {
+      clearTimeout(adminPollTimer);
+      adminPollTimer = null;
+    }
+  }
+
   function stopAdminPolling() {
-    if (tetherPollTimer) {
-      clearInterval(tetherPollTimer);
-      tetherPollTimer = null;
+    adminPollActive = false;
+    pollFailStreak = 0;
+    clearAdminPollTimeout();
+    if (sseSource) {
+      try {
+        sseSource.close();
+      } catch (_) {}
+      sseSource = null;
+      sseStarted = false;
     }
   }
 
@@ -1284,7 +1307,6 @@
   });
 
   // ---------- Camera Tether Mode & 3 Master Switches (Admin Only) ----------
-  let tetherPollTimer = null;
   let switchUpdateInFlight = false;
   let switchMutationSeq = 0;
   let tetherPollInFlight = false;
@@ -1468,19 +1490,23 @@
   }
 
   async function fetchTetherStatus() {
-    if (tetherPollInFlight || switchUpdateInFlight) return;
+    if (tetherPollInFlight || switchUpdateInFlight) return "skipped";
     tetherPollInFlight = true;
     const seqAtStart = switchMutationSeq;
     try {
       const res = await adminFetchWithTimeout(`/api/admin/tether?_t=${Date.now()}`, {}, 12000);
-      if (handleAdminAuthError(res.status)) return;
-      if (!res.ok) return;
+      if (handleAdminAuthError(res.status)) return "auth_error";
+      if (!res.ok) {
+        return res.status >= 500 || res.status === 429 ? "transient_error" : "error";
+      }
       const data = await res.json();
       // Never overwrite a newer user switch toggle with an older in-flight poll response
-      if (seqAtStart !== switchMutationSeq || switchUpdateInFlight) return;
+      if (seqAtStart !== switchMutationSeq || switchUpdateInFlight) return "ok";
       renderTetherSnapshot(data);
+      return "ok";
     } catch (e) {
       if (!e || e.name !== "AbortError") console.error(e);
+      return "transient_error";
     } finally {
       tetherPollInFlight = false;
     }
@@ -2286,7 +2312,7 @@
 
   let boothSessionsPollInFlight = false;
   async function fetchBoothSessions() {
-    if (!adminBoothSessionsList || boothSessionsPollInFlight) return;
+    if (!adminBoothSessionsList || boothSessionsPollInFlight) return "skipped";
     boothSessionsPollInFlight = true;
     try {
       const ts = Date.now();
@@ -2294,7 +2320,8 @@
         adminFetchWithTimeout(`/api/admin/sessions?_t=${ts}`, {}, 12000),
         adminFetchWithTimeout(`/api/admin/frame-orders?_t=${ts}`, {}, 12000),
       ]);
-      if (handleAdminAuthError(res.status)) return;
+      if (handleAdminAuthError(res.status) || handleAdminAuthError(fRes.status)) return "auth_error";
+      if (res.status >= 500 || fRes.status >= 500) return "transient_error";
       if (res.ok) {
         const data = await res.json();
         state.boothSessions = data.sessions || [];
@@ -2306,8 +2333,10 @@
       updateWaitingPayBadge();
       renderBoothSessions();
       renderPendingFrameOrders();
+      return "ok";
     } catch (e) {
       if (!e || e.name !== "AbortError") console.error(e);
+      return "transient_error";
     } finally {
       boothSessionsPollInFlight = false;
     }
@@ -2526,7 +2555,7 @@
 
   let printQueuePollInFlight = false;
   async function fetchPrintQueue() {
-    if (!printQueueList || printQueuePollInFlight) return;
+    if (!printQueueList || printQueuePollInFlight) return "skipped";
     printQueuePollInFlight = true;
     try {
       const res = await adminFetchWithTimeout(
@@ -2534,8 +2563,10 @@
         {},
         12000
       );
-      if (handleAdminAuthError(res.status)) return;
-      if (!res.ok) return;
+      if (handleAdminAuthError(res.status)) return "auth_error";
+      if (!res.ok) {
+        return res.status >= 500 || res.status === 429 ? "transient_error" : "error";
+      }
       const data = await res.json();
       state.printJobs = data.jobs || [];
       state.awaitingPrintJobs = data.awaiting_payment_jobs || [];
@@ -2582,8 +2613,10 @@
       }
       renderPrintQueue();
       renderAwaitingPrintQueue();
+      return "ok";
     } catch (e) {
       if (!e || e.name !== "AbortError") console.error(e);
+      return "transient_error";
     } finally {
       printQueuePollInFlight = false;
     }
@@ -3019,8 +3052,16 @@
 
   // ---------- SSE Live Updates ----------
   function connectSSE() {
+    if (sseSource) {
+      try {
+        sseSource.close();
+      } catch (_) {}
+      sseSource = null;
+    }
     const es = new EventSource("/api/events");
+    sseSource = es;
     es.onmessage = (event) => {
+      if (document.hidden) return;
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "sessions_updated") fetchSessions();
@@ -3050,6 +3091,90 @@
     };
   }
 
+  // ---------- Sequential Non-Overlapping Admin Polling (setTimeout + visibilitychange + backoff) ----------
+  function scheduleNextAdminPoll(delayMs = ADMIN_POLL_NORMAL_MS) {
+    clearAdminPollTimeout();
+    if (!adminPollActive || document.hidden || adminAppShell.classList.contains("hidden")) {
+      return;
+    }
+    adminPollTimer = setTimeout(() => {
+      adminPollTimer = null;
+      runAdminPollCycle();
+    }, delayMs);
+  }
+
+  async function runAdminPollCycle() {
+    if (!adminPollActive || isPolling || document.hidden || adminAppShell.classList.contains("hidden")) {
+      return;
+    }
+    clearAdminPollTimeout();
+    isPolling = true;
+    let hadTransientErr = false;
+    let authFailed = false;
+    try {
+      // Run sequentially (never bursts concurrent connections on Render Free 512MB)
+      if (!switchUpdateInFlight) {
+        const rTether = await fetchTetherStatus();
+        if (rTether === "auth_error") {
+          authFailed = true;
+          return;
+        }
+        if (rTether === "transient_error") hadTransientErr = true;
+      }
+
+      const rQueue = await fetchPrintQueue();
+      if (rQueue === "auth_error") {
+        authFailed = true;
+        return;
+      }
+      if (rQueue === "transient_error") hadTransientErr = true;
+
+      // Only poll booth sessions when the Sessions tab is open (SSE already pushes real-time updates)
+      const sessionsTab = document.getElementById("tab-sessions");
+      if (sessionsTab && !sessionsTab.classList.contains("hidden")) {
+        const rSess = await fetchBoothSessions();
+        if (rSess === "auth_error") {
+          authFailed = true;
+          return;
+        }
+        if (rSess === "transient_error") hadTransientErr = true;
+      }
+    } finally {
+      isPolling = false;
+      if (authFailed || !adminPollActive || document.hidden || adminAppShell.classList.contains("hidden")) {
+        return;
+      }
+      if (hadTransientErr) {
+        pollFailStreak += 1;
+        const backoffMs = pollFailStreak === 1 ? ADMIN_POLL_BACKOFF_1_MS : ADMIN_POLL_BACKOFF_MAX_MS;
+        scheduleNextAdminPoll(backoffMs);
+      } else {
+        pollFailStreak = 0;
+        scheduleNextAdminPoll(ADMIN_POLL_NORMAL_MS);
+      }
+    }
+  }
+
+  function startAdminPolling() {
+    adminPollActive = true;
+    pollFailStreak = 0;
+    if (!document.hidden) {
+      scheduleNextAdminPoll(ADMIN_POLL_NORMAL_MS);
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!adminPollActive || adminAppShell.classList.contains("hidden")) return;
+    if (document.hidden) {
+      // Pause polling while tab is hidden to save Render Free RAM/CPU
+      clearAdminPollTimeout();
+    } else {
+      // Immediately fetch 1 fresh snapshot on return, then resume 12s cadence
+      pollFailStreak = 0;
+      runAdminPollCycle();
+    }
+  });
+
   // ---------- Admin Auth Flow & Boot ----------
   let sseStarted = false;
 
@@ -3064,29 +3189,24 @@
     adminLoginGate.classList.add("hidden");
     adminAppShell.classList.remove("hidden");
 
+    // Stagger initial loads in 2 light waves so Render Free doesn't get hit by 7 parallel requests on boot
     await Promise.all([
+      fetchTetherStatus(),
+      fetchPrintQueue(),
       fetchInfoAndSettings(),
+    ]);
+    await Promise.all([
       fetchFrames(),
       fetchPackages(),
       fetchSessions(),
       fetchBoothSessions(),
-      fetchPrintQueue(),
-      fetchTetherStatus(),
     ]);
     renderStage();
     if (!sseStarted) {
       sseStarted = true;
       connectSSE();
     }
-    if (!tetherPollTimer) {
-      tetherPollTimer = setInterval(() => {
-        if (!adminAppShell.classList.contains("hidden") && !switchUpdateInFlight) {
-          fetchTetherStatus();
-          fetchPrintQueue();
-          fetchBoothSessions();
-        }
-      }, 6000);
-    }
+    startAdminPolling();
   }
 
   formAdminLogin.addEventListener("submit", async (e) => {

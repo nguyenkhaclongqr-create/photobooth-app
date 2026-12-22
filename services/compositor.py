@@ -487,9 +487,12 @@ def render_lossless_300dpi_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
     """Convert raw image bytes into a lossless RGB/sRGB PNG with explicit 300 DPI metadata."""
     with Image.open(io.BytesIO(img_bytes)) as im:
         rgb = ImageOps.exif_transpose(im).convert("RGB")
-    buf = io.BytesIO()
-    rgb.save(buf, format="PNG", dpi=(dpi, dpi))
-    return buf.getvalue()
+    try:
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG", dpi=(dpi, dpi))
+        return buf.getvalue()
+    finally:
+        rgb.close()
 
 
 def render_paired_strip_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
@@ -500,20 +503,26 @@ def render_paired_strip_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
     with Image.open(io.BytesIO(img_bytes)) as im:
         strip = im.convert("RGB")
         if strip.size != (600, 1800):
-            strip = ImageOps.fit(strip, (600, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            fitted = ImageOps.fit(strip, (600, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            strip.close()
+            strip = fitted
 
     sheet = Image.new("RGB", (1200, 1800), (255, 255, 255))
-    sheet.paste(strip, (0, 0))
-    sheet.paste(strip, (600, 0))
+    try:
+        sheet.paste(strip, (0, 0))
+        sheet.paste(strip, (600, 0))
 
-    # Subtle faint dashed cut-guide line down exact center (x = 600)
-    d = ImageDraw.Draw(sheet)
-    for y in range(12, 1788, 26):
-        d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
+        # Subtle faint dashed cut-guide line down exact center (x = 600)
+        d = ImageDraw.Draw(sheet)
+        for y in range(12, 1788, 26):
+            d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
 
-    buf = io.BytesIO()
-    sheet.save(buf, format="PNG", dpi=(dpi, dpi))
-    return buf.getvalue()
+        buf = io.BytesIO()
+        sheet.save(buf, format="PNG", dpi=(dpi, dpi))
+        return buf.getvalue()
+    finally:
+        strip.close()
+        sheet.close()
 
 
 def render_sheet_4x6_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
@@ -521,10 +530,15 @@ def render_sheet_4x6_png_bytes(img_bytes: bytes, dpi: int = 300) -> bytes:
     with Image.open(io.BytesIO(img_bytes)) as im:
         sheet = im.convert("RGB")
         if sheet.size != (1200, 1800):
-            sheet = ImageOps.fit(sheet, (1200, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-    buf = io.BytesIO()
-    sheet.save(buf, format="PNG", dpi=(dpi, dpi))
-    return buf.getvalue()
+            fitted = ImageOps.fit(sheet, (1200, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            sheet.close()
+            sheet = fitted
+    try:
+        buf = io.BytesIO()
+        sheet.save(buf, format="PNG", dpi=(dpi, dpi))
+        return buf.getvalue()
+    finally:
+        sheet.close()
 
 
 def compose_strip_double_sheet(
@@ -542,27 +556,33 @@ def compose_strip_double_sheet(
     with Image.open(strip_path) as im:
         strip = im.convert("RGB")
         if strip.size != (600, 1800):
-            strip = ImageOps.fit(strip, (600, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            fitted = ImageOps.fit(strip, (600, 1800), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            strip.close()
+            strip = fitted
 
     sheet = Image.new("RGB", (1200, 1800), (255, 255, 255))
-    sheet.paste(strip, (0, 0))
-    sheet.paste(strip, (600, 0))
+    try:
+        sheet.paste(strip, (0, 0))
+        sheet.paste(strip, (600, 0))
 
-    # Faint dashed center cut line at x = 600
-    d = ImageDraw.Draw(sheet)
-    for y in range(12, 1788, 26):
-        d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
+        # Faint dashed center cut line at x = 600
+        d = ImageDraw.Draw(sheet)
+        for y in range(12, 1788, 26):
+            d.line([(600, y), (600, min(1788, y + 12))], fill=(185, 185, 185), width=1)
 
-    out_path = EXPORTS_DIR / f"photobooth_print2x_{export_id}.jpg"
-    sheet.save(
-        out_path,
-        format="JPEG",
-        quality=95,
-        subsampling=0,
-        dpi=(dpi, dpi),
-        optimize=True,
-    )
-    return out_path
+        out_path = EXPORTS_DIR / f"photobooth_print2x_{export_id}.jpg"
+        sheet.save(
+            out_path,
+            format="JPEG",
+            quality=95,
+            subsampling=0,
+            dpi=(dpi, dpi),
+            optimize=True,
+        )
+        return out_path
+    finally:
+        strip.close()
+        sheet.close()
 
 
 def compose_loop_mp4_if_ffmpeg(

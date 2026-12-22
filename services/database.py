@@ -2219,6 +2219,16 @@ def get_booth_session_by_export_id(export_id: str) -> Optional[Dict[str, Any]]:
         return _booth_session_to_dict(row) if row else None
 
 
+def get_booth_sessions_by_tokens(tokens: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Batch-fetch BoothSessions by session_token in ONE query to eliminate N+1 polling overhead."""
+    clean = list({str(t or "").strip() for t in tokens if str(t or "").strip()})
+    if not clean:
+        return {}
+    with SessionLocal() as db:
+        rows = db.query(BoothSession).filter(BoothSession.session_token.in_(clean)).all()
+        return {r.session_token: _booth_session_to_dict(r) for r in rows}
+
+
 def soft_hide_album_item(
     identifier: str,
     user_id: str,
