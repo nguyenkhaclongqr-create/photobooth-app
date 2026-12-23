@@ -461,8 +461,19 @@ def compose_photobooth_image(
         radius = int(slot.get("border_radius", 0))
         crop_cfg = crops_list[idx] if idx < len(crops_list) and isinstance(crops_list[idx], dict) else {}
 
-        with Image.open(p_path) as raw_img:
-            img = ImageOps.exif_transpose(raw_img).convert("RGB")
+        # Sequential low-RAM pipeline (protects 512MB Render Free on 10-slot frames):
+        # open 1 photo -> cover-crop to exact slot size -> filter -> paste -> close & free immediately!
+        img = None
+        cropped = None
+        filtered = None
+        cropped_rgba = None
+        mask = None
+        try:
+            with Image.open(p_path) as raw_img:
+                transposed = ImageOps.exif_transpose(raw_img)
+                img = transposed.convert("RGB")
+                if transposed is not raw_img and transposed is not img:
+                    transposed.close()
             cropped = _crop_with_pan_zoom(
                 img,
                 sw,
@@ -471,15 +482,33 @@ def compose_photobooth_image(
                 offset_x=float(crop_cfg.get("offset_x", 0.0)),
                 offset_y=float(crop_cfg.get("offset_y", 0.0)),
             )
-            cropped = apply_photo_filter(cropped, photo_filter)
+            img.close()
+            img = None
 
-        cropped_rgba = cropped.convert("RGBA")
-        if radius > 0:
-            scaled_radius = max(1, round(radius * (h_out / 1800.0)))
-            mask = _make_rounded_mask(sw, sh, scaled_radius)
-            canvas.paste(cropped_rgba, (sx, sy), mask)
-        else:
-            canvas.paste(cropped_rgba, (sx, sy))
+            filtered = apply_photo_filter(cropped, photo_filter)
+            if filtered is not cropped:
+                cropped.close()
+            cropped = None
+
+            cropped_rgba = filtered.convert("RGBA")
+            filtered.close()
+            filtered = None
+
+            if radius > 0:
+                scaled_radius = max(1, round(radius * (h_out / 1800.0)))
+                mask = _make_rounded_mask(sw, sh, scaled_radius)
+                canvas.paste(cropped_rgba, (sx, sy), mask)
+            else:
+                canvas.paste(cropped_rgba, (sx, sy))
+        finally:
+            for _im in (img, cropped, filtered, cropped_rgba, mask):
+                if _im is not None:
+                    try:
+                        _im.close()
+                    except Exception:
+                        pass
+            if (idx + 1) % 4 == 0:
+                gc.collect()
 
     # Overlay the transparent PNG frame on top (supports both local files & Cloudinary URLs)
     overlay = _load_frame_overlay_image(frame)

@@ -4196,7 +4196,8 @@
       previewCanvas.height = targetCh;
     }
     previewCanvas.style.aspectRatio = isStrip ? "1 / 3" : "2 / 3";
-    previewCanvas.style.maxWidth = isStrip ? "228px" : "380px";
+    previewCanvas.style.maxWidth = "100%";
+    previewCanvas.style.touchAction = "none";
 
     const cw = previewCanvas.width;
     const ch = previewCanvas.height;
@@ -4351,9 +4352,12 @@
 
   function getCanvasNormCoords(e) {
     const rect = previewCanvas.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return { nx: 0.5, ny: 0.5 };
+    }
     return {
-      nx: (e.clientX - rect.left) / rect.width,
-      ny: (e.clientY - rect.top) / rect.height,
+      nx: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      ny: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
     };
   }
 
