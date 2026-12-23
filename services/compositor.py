@@ -1,10 +1,13 @@
 import base64
+from collections import OrderedDict
+import gc
 import hashlib
 import io
 import math
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +20,21 @@ from .chroma_key import chroma_key_green_to_alpha
 from .storage import DATA_DIR, EXPORTS_DIR, FRAMES_DIR
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
+
+_FRAME_OVERLAY_CACHE_LOCK = threading.Lock()
+_FRAME_OVERLAY_RAM_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+_FRAME_OVERLAY_RAM_MAX = 6  # Keep <= 6 processed PNG byte buffers in RAM (~1-3 MB total, safe for 512MB Render)
+
+
+def invalidate_frame_overlay_cache(frame_id: Optional[str] = None) -> None:
+    """Clear RAM overlay cache when Admin edits/deletes a frame so new artwork takes effect immediately."""
+    with _FRAME_OVERLAY_CACHE_LOCK:
+        if not frame_id:
+            _FRAME_OVERLAY_RAM_CACHE.clear()
+        else:
+            prefix = f"{frame_id}:"
+            for k in [key for key in _FRAME_OVERLAY_RAM_CACHE.keys() if key.startswith(prefix)]:
+                _FRAME_OVERLAY_RAM_CACHE.pop(k, None)
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
@@ -251,40 +269,71 @@ def _draw_footer_caption(canvas: Image.Image, footer_text: str, footer_color: st
 
 def _load_frame_overlay_image(frame: Dict[str, Any]) -> Optional[Image.Image]:
     """
-    Load the transparent PNG frame overlay either from local disk (starter/local mode)
-    or from a remote Cloudinary HTTPS secure_url (with local disk caching for speed).
-    Applies a defensive Chroma Key (#00FF00 -> transparent) pass so even legacy frames
-    that still contain opaque green windows never cover customer photos underneath.
+    Fast local-disk + bounded RAM cached loader for transparent PNG frame overlays.
+    Keyed strictly by `(frame_id, updated_at, url/filename)` so chroma-key (#00FF00 -> alpha)
+    runs ONCE per frame version instead of burning 3-6s CPU on every customer export!
     """
+    fid = str(frame.get("id") or "frame").strip()
+    upd = str(frame.get("updated_at") or "").strip()
+    fname = (frame.get("filename") or "").strip()
+    url = (frame.get("raw_image_url") or frame.get("image_url") or "").strip()
+    mem_key = f"{fid}:{upd}:{fname or url}"
+
+    # 1. Fast RAM cache hit (< 1ms decode, zero disk/network/NumPy overhead)
+    with _FRAME_OVERLAY_CACHE_LOCK:
+        cached_png = _FRAME_OVERLAY_RAM_CACHE.get(mem_key)
+        if cached_png is not None:
+            _FRAME_OVERLAY_RAM_CACHE.move_to_end(mem_key)
+    if cached_png is not None:
+        with Image.open(io.BytesIO(cached_png)) as im:
+            return im.convert("RGBA")
+
+    # 2. Local disk processed-overlay cache (survives across requests with zero NumPy pass)
+    cache_dir = DATA_DIR / "frame_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    disk_hash = hashlib.md5(f"v3:{mem_key}".encode("utf-8")).hexdigest()
+    cache_path = cache_dir / f"{disk_hash}.png"
+    if cache_path.exists() and cache_path.stat().st_size > 100:
+        png_bytes = cache_path.read_bytes()
+        with _FRAME_OVERLAY_CACHE_LOCK:
+            _FRAME_OVERLAY_RAM_CACHE[mem_key] = png_bytes
+            while len(_FRAME_OVERLAY_RAM_CACHE) > _FRAME_OVERLAY_RAM_MAX:
+                _FRAME_OVERLAY_RAM_CACHE.popitem(last=False)
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            return im.convert("RGBA")
+
+    # 3. Cold miss: load from local FRAMES_DIR or remote Cloudinary HTTPS, run chroma-key ONCE, and cache!
     loaded: Optional[Image.Image] = None
-    fname = frame.get("filename") or ""
     if fname:
         local_path = FRAMES_DIR / fname
         if local_path.exists():
             with Image.open(local_path) as f_img:
                 loaded = f_img.convert("RGBA")
 
-    if loaded is None:
-        url = (frame.get("raw_image_url") or frame.get("image_url") or "").strip()
-        if url.startswith("http://") or url.startswith("https://"):
-            cache_dir = DATA_DIR / "frame_cache"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_key = hashlib.md5(f"v2:{url}".encode("utf-8")).hexdigest()
-            cache_path = cache_dir / f"{cache_key}.png"
-            if not cache_path.exists():
-                resp = httpx.get(url, timeout=20.0, follow_redirects=True)
-                resp.raise_for_status()
-                with Image.open(io.BytesIO(resp.content)) as f_img:
-                    rgba_img = f_img.convert("RGBA")
-                    rgba_img, _, _ = chroma_key_green_to_alpha(rgba_img)
-                    tmp = cache_path.with_suffix(".tmp.png")
-                    rgba_img.save(tmp, format="PNG")
-                    tmp.replace(cache_path)
-            with Image.open(cache_path) as f_img:
-                loaded = f_img.convert("RGBA")
+    if loaded is None and (url.startswith("http://") or url.startswith("https://")):
+        resp = httpx.get(url, timeout=20.0, follow_redirects=True)
+        resp.raise_for_status()
+        with Image.open(io.BytesIO(resp.content)) as f_img:
+            loaded = f_img.convert("RGBA")
 
-    if loaded is not None:
-        loaded, _, _ = chroma_key_green_to_alpha(loaded)
+    if loaded is None:
+        return None
+
+    # Defensive Chroma Key pass ONCE on cold cache fill (instant no-op if already transparent PNG)
+    loaded, _, _ = chroma_key_green_to_alpha(loaded)
+    buf = io.BytesIO()
+    loaded.save(buf, format="PNG", compress_level=4)
+    png_bytes = buf.getvalue()
+    try:
+        tmp = cache_path.with_suffix(".tmp.png")
+        tmp.write_bytes(png_bytes)
+        tmp.replace(cache_path)
+    except OSError:
+        pass
+    with _FRAME_OVERLAY_CACHE_LOCK:
+        _FRAME_OVERLAY_RAM_CACHE[mem_key] = png_bytes
+        while len(_FRAME_OVERLAY_RAM_CACHE) > _FRAME_OVERLAY_RAM_MAX:
+            _FRAME_OVERLAY_RAM_CACHE.popitem(last=False)
     return loaded
 
 
@@ -436,8 +485,13 @@ def compose_photobooth_image(
     overlay = _load_frame_overlay_image(frame)
     if overlay is not None:
         if overlay.size != (w_out, h_out):
-            overlay = overlay.resize((w_out, h_out), Image.Resampling.LANCZOS)
-        canvas = Image.alpha_composite(canvas, overlay)
+            resized_ov = overlay.resize((w_out, h_out), Image.Resampling.LANCZOS)
+            overlay.close()
+            overlay = resized_ov
+        composed = Image.alpha_composite(canvas, overlay)
+        canvas.close()
+        overlay.close()
+        canvas = composed
 
     # Optional footer caption
     if footer_text and footer_text.strip():
@@ -454,19 +508,22 @@ def compose_photobooth_image(
         px_x = round(nx * w_out - px_size / 2)
         px_y = round(ny * h_out - px_size / 2)
         canvas.alpha_composite(sticker_img, dest=(px_x, px_y))
+        sticker_img.close()
 
     if add_watermark:
         _draw_free_watermark(canvas)
 
     final_rgb = canvas.convert("RGB")
+    canvas.close()
     eid = export_id or uuid.uuid4().hex[:10]
 
-    # Save 100% lossless 300 DPI RGB/sRGB PNG master (for Batch Print Queue & Google Drive archive)
+    # Save 100% lossless 300 DPI RGB/sRGB PNG master (compress_level=5 is fast & compact on Render Free)
     lossless_png_path = EXPORTS_DIR / f"photobooth_{eid}.png"
     final_rgb.save(
         lossless_png_path,
         format="PNG",
         dpi=(dpi, dpi),
+        compress_level=5,
     )
 
     filename = f"photobooth_{eid}.jpg"
@@ -478,8 +535,9 @@ def compose_photobooth_image(
         quality=95,
         subsampling=0,
         dpi=(dpi, dpi),
-        optimize=True,
     )
+    final_rgb.close()
+    gc.collect()
     return eid, output_path
 
 

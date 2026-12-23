@@ -676,11 +676,33 @@
     }
   }
 
+  function buildCloudinaryThumbUrl(url, width = 400) {
+    const clean = safeUrl(url);
+    if (!clean || !clean.includes("res.cloudinary.com") || !clean.includes("/upload/")) return clean;
+    if (clean.includes("/upload/w_")) return clean;
+    return clean.replace("/upload/", `/upload/w_${width},f_auto,q_auto/`, 1);
+  }
+
   function stopScreen5Polling() {
     if (screen5PollTimer) {
-      clearInterval(screen5PollTimer);
+      clearTimeout(screen5PollTimer);
       screen5PollTimer = null;
     }
+  }
+
+  function scheduleScreen5Poll(pkg, delayMs = 3000) {
+    stopScreen5Polling();
+    if (!state.pendingOrder || state.currentScreen !== 5) return;
+    screen5PollTimer = setTimeout(async () => {
+      screen5PollTimer = null;
+      if (!state.pendingOrder || state.currentScreen !== 5) return;
+      if (!document.hidden) {
+        await checkPendingSessionPayment(pkg);
+      }
+      if (state.pendingOrder && state.currentScreen === 5) {
+        scheduleScreen5Poll(pkg, 3000);
+      }
+    }, delayMs);
   }
 
   function stopS8AutoResetTimer() {
@@ -692,9 +714,24 @@
 
   function stopBuyMorePolling() {
     if (buyMorePollTimer) {
-      clearInterval(buyMorePollTimer);
+      clearTimeout(buyMorePollTimer);
       buyMorePollTimer = null;
     }
+  }
+
+  function scheduleBuyMorePoll(delayMs = 3000) {
+    stopBuyMorePolling();
+    if (!state.buyMoreJobId) return;
+    buyMorePollTimer = setTimeout(async () => {
+      buyMorePollTimer = null;
+      if (!state.buyMoreJobId) return;
+      if (!document.hidden) {
+        await checkBuyMorePrintStatus();
+      }
+      if (state.buyMoreJobId) {
+        scheduleBuyMorePoll(3000);
+      }
+    }, delayMs);
   }
 
   function startS8AutoResetTimer() {
@@ -1077,11 +1114,7 @@
       btnScreen5RetryPoll.classList.add("hidden");
       if (screen5StatusPill) screen5StatusPill.textContent = "⏳ Đang kiểm tra lại trạng thái thanh toán...";
       checkPendingSessionPayment(matchedPkg);
-      stopScreen5Polling();
-      screen5PollTimer = setInterval(async () => {
-        if (!state.pendingOrder || state.currentScreen !== 5) return;
-        await checkPendingSessionPayment(matchedPkg);
-      }, 3000);
+      scheduleScreen5Poll(matchedPkg, 3000);
     });
   }
 
@@ -1952,11 +1985,7 @@
     }
 
     goToScreen(5);
-    stopScreen5Polling();
-    screen5PollTimer = setInterval(async () => {
-      if (!state.pendingOrder || state.currentScreen !== 5) return;
-      await checkPendingSessionPayment(pkg);
-    }, 3000);
+    scheduleScreen5Poll(pkg, 3000);
   }
 
   async function checkPendingSessionPayment(pkg) {
@@ -2082,30 +2111,45 @@
 
       vietqrModal.classList.remove("hidden");
       stopVietqrPolling();
-      vietqrPollTimer = setInterval(async () => {
+      const schedulePkgOrderPoll = () => {
         if (!state.pendingOrder) return;
-        try {
-          const stRes = await fetch(`/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`);
-          if (!stRes.ok) return;
-          const stData = await stRes.json();
-          if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
-            const paidPkgId = state.pendingOrder.package_id;
-            state.unlockedPackageIds.add(paidPkgId);
-            vietqrStatusPill.textContent = "✅ Thanh toán thành công! Đang kích hoạt gói...";
-            vietqrStatusPill.classList.add("ready");
-            stopVietqrPolling();
-            setTimeout(() => {
-              closeVietqrModal();
-              const matched = state.packages.find((p) => p.id === paidPkgId) || pkg;
-              applySelectedPackage(matched, true);
-              showToast(`🎉 Đã mở khóa ${matched.name}! Bắt đầu chụp ngay.`);
-            }, 650);
-          } else if (stData.order && stData.order.status === "expired") {
-            vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
-            stopVietqrPolling();
+        vietqrPollTimer = setTimeout(async () => {
+          vietqrPollTimer = null;
+          if (!state.pendingOrder) return;
+          if (!document.hidden) {
+            try {
+              const stRes = await fetchWithTimeout(
+                `/api/orders/${encodeURIComponent(state.pendingOrder.order_code)}/status`,
+                { cache: "no-store" },
+                10000
+              );
+              if (stRes.ok) {
+                const stData = await stRes.json();
+                if (stData.unlocked || (stData.order && stData.order.status === "paid")) {
+                  const paidPkgId = state.pendingOrder.package_id;
+                  state.unlockedPackageIds.add(paidPkgId);
+                  vietqrStatusPill.textContent = "✅ Thanh toán thành công! Đang kích hoạt gói...";
+                  vietqrStatusPill.classList.add("ready");
+                  stopVietqrPolling();
+                  setTimeout(() => {
+                    closeVietqrModal();
+                    const matched = state.packages.find((p) => p.id === paidPkgId) || pkg;
+                    applySelectedPackage(matched, true);
+                    showToast(`🎉 Đã mở khóa ${matched.name}! Bắt đầu chụp ngay.`);
+                  }, 650);
+                  return;
+                } else if (stData.order && stData.order.status === "expired") {
+                  vietqrStatusPill.textContent = "⚠️ Mã QR đã hết hạn — hãy đóng và tạo lại.";
+                  stopVietqrPolling();
+                  return;
+                }
+              }
+            } catch (_) {}
           }
-        } catch (_) {}
-      }, 2500);
+          if (state.pendingOrder) schedulePkgOrderPoll();
+        }, 3000);
+      };
+      schedulePkgOrderPoll();
     } catch (err) {
       showToast("❌ " + err.message);
     }
@@ -2128,7 +2172,7 @@
 
   function stopVietqrPolling() {
     if (vietqrPollTimer) {
-      clearInterval(vietqrPollTimer);
+      clearTimeout(vietqrPollTimer);
       vietqrPollTimer = null;
     }
   }
@@ -2202,10 +2246,20 @@
 
       vietqrModal.classList.remove("hidden");
       stopVietqrPolling();
-      vietqrPollTimer = setInterval(async () => {
+      const scheduleFrameOrderPoll = () => {
         if (!state.pendingOrder || !state.pendingOrder.frame_id) return;
-        await checkPendingFrameOrderStatus();
-      }, 3000);
+        vietqrPollTimer = setTimeout(async () => {
+          vietqrPollTimer = null;
+          if (!state.pendingOrder || !state.pendingOrder.frame_id) return;
+          if (!document.hidden) {
+            await checkPendingFrameOrderStatus();
+          }
+          if (state.pendingOrder && state.pendingOrder.frame_id) {
+            scheduleFrameOrderPoll();
+          }
+        }, 3000);
+      };
+      scheduleFrameOrderPoll();
     } catch (err) {
       showToast("❌ " + err.message);
     }
@@ -2819,8 +2873,13 @@
 
       const vw = cameraVideo.videoWidth || 1280;
       const vh = cameraVideo.videoHeight || 960;
-      captureCanvas.width = vw;
-      captureCanvas.height = vh;
+      // Scale camera capture to max 1400px (matches 1200x1800 print slot resolution cleanly, cuts upload/RAM overhead)
+      const MAX_CAM_SIDE = 1400;
+      const camScale = Math.min(1, MAX_CAM_SIDE / Math.max(vw, vh));
+      const cwOut = Math.max(2, Math.round(vw * camScale));
+      const chOut = Math.max(2, Math.round(vh * camScale));
+      captureCanvas.width = cwOut;
+      captureCanvas.height = chOut;
       const cctx = captureCanvas.getContext("2d");
 
       // Mall booth mirror rule: Live <video> is mirrored for posing,
@@ -2828,24 +2887,24 @@
       const filterDef = FILTERS[state.cameraFilter] || FILTERS.original;
       cctx.save();
       cctx.filter = filterDef.css;
-      cctx.drawImage(cameraVideo, 0, 0, vw, vh);
+      cctx.drawImage(cameraVideo, 0, 0, cwOut, chOut);
       cctx.restore();
 
       // Subtle tint overlay matching Korean presets
       if (filterDef.rosyOverlay > 0) {
         cctx.save();
         cctx.fillStyle = `rgba(255, 214, 228, ${filterDef.rosyOverlay})`;
-        cctx.fillRect(0, 0, vw, vh);
+        cctx.fillRect(0, 0, cwOut, chOut);
         cctx.restore();
       } else if (filterDef.warmOverlay > 0) {
         cctx.save();
         cctx.fillStyle = `rgba(255, 226, 178, ${filterDef.warmOverlay})`;
-        cctx.fillRect(0, 0, vw, vh);
+        cctx.fillRect(0, 0, cwOut, chOut);
         cctx.restore();
       } else if (filterDef.coolOverlay > 0) {
         cctx.save();
         cctx.fillStyle = `rgba(205, 232, 255, ${filterDef.coolOverlay})`;
-        cctx.fillRect(0, 0, vw, vh);
+        cctx.fillRect(0, 0, cwOut, chOut);
         cctx.restore();
       }
 
@@ -2866,7 +2925,7 @@
         if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
       })();
 
-      const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.92));
+      const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.90));
       const fd = new FormData();
       fd.append("file", blob, "capture.jpg");
       if (state.cameraSessionId) {
@@ -3506,7 +3565,8 @@
       const wrap = document.createElement("div");
       wrap.className = "frame-thumb-wrap";
       const img = document.createElement("img");
-      img.src = safeUrl(fr.image_url);
+      // Lightweight Cloudinary w_400 thumbnail for instant grid rendering; full-res PNG only loads when selected!
+      img.src = buildCloudinaryThumbUrl(fr.image_url, 400);
       img.alt = fr.name || "";
       img.loading = "lazy";
       wrap.appendChild(img);
@@ -3558,6 +3618,10 @@
         if (locked) {
           openVietqrForFrame(fr);
           return;
+        }
+        // Immediately preload full-res PNG with crossOrigin="anonymous" into cache for instant canvas composite
+        if (fr.image_url) {
+          loadImage(fr.image_url).catch(() => {});
         }
         if (fr.id !== state.selectedFrameId) {
           selectFrameNow(fr.id);
@@ -4277,7 +4341,7 @@
 
   function stopS8VideoPolling() {
     if (s8VideoPollTimer) {
-      clearInterval(s8VideoPollTimer);
+      clearTimeout(s8VideoPollTimer);
       s8VideoPollTimer = null;
     }
   }
@@ -4350,26 +4414,34 @@
     const hasVideoNow = applyVideoReady(data);
     updateS8PrintBox(data.print_job || null);
 
-    // Non-blocking background poll for FFmpeg video if it's still encoding in background
-    // NEVER re-renders away from Screen 8 or resets session on success or error.
+    // Non-blocking recursive setTimeout background poll for FFmpeg video (ZERO setInterval overlap, pauses when tab hidden)
     const tok = data.session_token || data.export_id || state.boothToken;
     if (!hasVideoNow && data.video_processing && tok) {
       let tries = 0;
-      s8VideoPollTimer = setInterval(async () => {
-        tries += 1;
-        if (state.currentScreen !== 8 || tries > 12) {
+      const pollVideoOnce = async () => {
+        s8VideoPollTimer = null;
+        if (state.currentScreen !== 8 || tries >= 10) {
           stopS8VideoPolling();
           return;
         }
-        try {
-          const vr = await fetchWithTimeout(`/api/exports/${encodeURIComponent(tok)}`, { cache: "no-store" }, 12000);
-          if (!vr.ok) return;
-          const vd = await vr.json();
-          if (applyVideoReady(vd)) {
-            stopS8VideoPolling();
-          }
-        } catch (_) {}
-      }, 2500);
+        if (!document.hidden) {
+          tries += 1;
+          try {
+            const vr = await fetchWithTimeout(`/api/exports/${encodeURIComponent(tok)}`, { cache: "no-store" }, 12000);
+            if (vr.ok) {
+              const vd = await vr.json();
+              if (applyVideoReady(vd)) {
+                stopS8VideoPolling();
+                return;
+              }
+            }
+          } catch (_) {}
+        }
+        if (state.currentScreen === 8 && tries < 10) {
+          s8VideoPollTimer = setTimeout(pollVideoOnce, 4000);
+        }
+      };
+      s8VideoPollTimer = setTimeout(pollVideoOnce, 4000);
     }
   }
 
@@ -4599,8 +4671,7 @@
           }
           if (buyMorePrintStepSelect) buyMorePrintStepSelect.classList.add("hidden");
           if (buyMorePrintStepQr) buyMorePrintStepQr.classList.remove("hidden");
-          stopBuyMorePolling();
-          buyMorePollTimer = setInterval(checkBuyMorePrintStatus, 3000);
+          scheduleBuyMorePoll(3000);
         } else {
           closeBuyMorePrintModal();
           updateS8PrintBox(data.print_job);
@@ -4753,7 +4824,7 @@
       }
 
       state.exporting = true;
-      setButtonBusy(btnExport, true, "Đang ghép ảnh & tạo QR...");
+      setButtonBusy(btnExport, true, "Đang ghép ảnh & tạo mã QR, vui lòng đợi...");
 
       try {
         const cropsPayload = [];
@@ -4765,6 +4836,7 @@
         const endpoint = state.boothToken
           ? `/api/sessions/${encodeURIComponent(state.boothToken)}/complete`
           : "/api/export";
+        // 90s ceiling for cold-start safety on Render Free; NEVER resets photos before 200 OK!
         const res = await fetchWithTimeout(
           endpoint,
           {
@@ -4788,7 +4860,7 @@
               order_code: state.activeOrderCodeByFrame[frame.id] || null,
             }),
           },
-          30000
+          90000
         );
         if (handleAuthFailure(res.status)) return;
         if (res.status === 402) {
@@ -4809,7 +4881,7 @@
       } catch (err) {
         const msg =
           err && err.name === "AbortError"
-            ? "Ghép ảnh quá thời gian (30s) — vui lòng bấm thử lại!"
+            ? "Ghép ảnh quá thời gian (90 giây) — máy chủ đang bận, ảnh của bạn vẫn giữ nguyên, hãy bấm thử lại!"
             : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
         showToast("❌ " + msg);
       } finally {

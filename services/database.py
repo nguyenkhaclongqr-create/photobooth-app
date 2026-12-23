@@ -415,6 +415,26 @@ def init_db() -> None:
     except Exception as exc:
         mig_log.warning("Frame slot_count sync warning: %s", exc)
 
+    # Safe query performance indexes (CREATE INDEX IF NOT EXISTS — works identically on PostgreSQL & SQLite)
+    perf_indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions (session_token)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions (status)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_print_jobs_session_token ON print_jobs (session_token)",
+        "CREATE INDEX IF NOT EXISTS idx_print_jobs_status ON print_jobs (status)",
+        "CREATE INDEX IF NOT EXISTS idx_print_jobs_created_at ON print_jobs (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_exports_created_at ON exports (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_frames_category ON frames (category)",
+    ]
+    for idx_ddl in perf_indexes:
+        try:
+            with engine.begin() as conn:
+                if not IS_SQLITE:
+                    conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                conn.execute(text(idx_ddl))
+        except Exception as exc:
+            mig_log.warning("Index creation skipped (%s): %s", idx_ddl, exc)
+
 
 # ---------- Password Hashing (bcrypt) ----------
 
@@ -1114,8 +1134,20 @@ def set_camera_tether_mode(enabled: bool) -> bool:
     return val
 
 
+def is_payment_bypass_active() -> bool:
+    """
+    Temporary testing bypass for SePay payment blocking so shoot -> frame -> QR -> print flows smoothly.
+    Set env `ENABLE_SEPAY_PAYMENT=true` on Render whenever ready to re-enable Paid Mode enforcement.
+    """
+    if os.environ.get("ENABLE_SEPAY_PAYMENT", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    return os.environ.get("BYPASS_PAYMENT", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
 def get_pricing_enabled() -> bool:
-    """Global Paid Mode switch (default True: enforce VietQR pricing for frames with price > 0)."""
+    """Global Paid Mode switch (temporarily bypassed to False while testing shoot -> print flow)."""
+    if is_payment_bypass_active():
+        return False
     return _parse_bool_setting(get_db_setting("pricing_enabled", "true"), default=True)
 
 

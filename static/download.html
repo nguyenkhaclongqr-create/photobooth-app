@@ -696,38 +696,6 @@
         }
 
         const initialVideoState = renderMediaAndVideoState(data);
-        const needsMediaPoll = initialVideoState === "processing" || curImgSt === "processing";
-        if (needsMediaPoll) {
-          let mediaTries = 0;
-          const MAX_MEDIA_TRIES = 12; // 5s * 12 = max 60s
-          let mediaPollTimer = null;
-
-          const pollMediaOnce = async () => {
-            mediaTries += 1;
-            if (mediaTries > MAX_MEDIA_TRIES) {
-              vidSlot.replaceChildren();
-              return;
-            }
-            try {
-              const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
-              if (vr.ok) {
-                const vd = await vr.json();
-                const iSt = applyImageStatusUI(vd);
-                const vSt = renderMediaAndVideoState(vd);
-                if (vSt !== "processing" && iSt !== "processing") {
-                  return; // Done (either ready or expired/no_video)
-                }
-              }
-            } catch (_) {}
-            if (mediaTries < MAX_MEDIA_TRIES) {
-              mediaPollTimer = setTimeout(pollMediaOnce, 5000);
-            } else {
-              vidSlot.replaceChildren();
-            }
-          };
-          mediaPollTimer = setTimeout(pollMediaOnce, 5000);
-        }
-
         const rawSectionSlot = document.createElement("div");
         content.appendChild(rawSectionSlot);
 
@@ -735,7 +703,7 @@
           rawSectionSlot.replaceChildren();
           const rawList = Array.isArray(d.raw_image_urls) ? d.raw_image_urls.filter((it) => it && safeUrl(it.secure_url)) : [];
           if (!rawList.length) {
-            return; // Legacy sessions without raw_image_urls: hide cleanly with zero error
+            return 0; // Legacy sessions without raw_image_urls: hide cleanly with zero error
           }
           const sec = document.createElement("div");
           sec.className = "raw-section";
@@ -785,8 +753,48 @@
 
           sec.append(head, rHint, grid);
           rawSectionSlot.appendChild(sec);
+          return rawList.length;
         }
-        renderRawPhotosSection(data);
+        const initialRawCount = renderRawPhotosSection(data);
+        const createdMs = data.created_at ? Date.parse(data.created_at) : 0;
+        const recentlyCompleted = Boolean(createdMs && (Date.now() - createdMs) < 90000);
+        const needsRawPoll = initialRawCount === 0 && curImgSt === "ready" && recentlyCompleted;
+        const needsMediaPoll = initialVideoState === "processing" || curImgSt === "processing" || needsRawPoll;
+        if (needsMediaPoll) {
+          let mediaTries = 0;
+          const MAX_MEDIA_TRIES = 12; // 4s * 12 = max 48s, pauses when tab hidden
+          let mediaPollTimer = null;
+
+          const pollMediaOnce = async () => {
+            mediaPollTimer = null;
+            if (mediaTries >= MAX_MEDIA_TRIES) {
+              if (initialVideoState === "processing") vidSlot.replaceChildren();
+              return;
+            }
+            if (!document.hidden) {
+              mediaTries += 1;
+              try {
+                const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
+                if (vr.ok) {
+                  const vd = await vr.json();
+                  const iSt = applyImageStatusUI(vd);
+                  const vSt = renderMediaAndVideoState(vd);
+                  const rCnt = renderRawPhotosSection(vd);
+                  const rawDone = !needsRawPoll || rCnt > 0 || mediaTries >= 6;
+                  if (vSt !== "processing" && iSt !== "processing" && rawDone) {
+                    return; // All ready!
+                  }
+                }
+              } catch (_) {}
+            }
+            if (mediaTries < MAX_MEDIA_TRIES) {
+              mediaPollTimer = setTimeout(pollMediaOnce, 4000);
+            } else if (initialVideoState === "processing") {
+              vidSlot.replaceChildren();
+            }
+          };
+          mediaPollTimer = setTimeout(pollMediaOnce, 4000);
+        }
 
         // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)
         if (data.can_request_print && data.session_token) {

@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -23,6 +24,7 @@ import httpx
 from authlib.integrations.starlette_client import OAuth
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
@@ -48,6 +50,7 @@ from services.compositor import (
     compose_photobooth_image,
     compose_strip_double_sheet,
     generate_qr_data_uri,
+    invalidate_frame_overlay_cache,
     render_lossless_300dpi_png_bytes,
     render_paired_strip_png_bytes,
     render_sheet_4x6_png_bytes,
@@ -454,6 +457,7 @@ def _run_heavy_startup_tasks() -> None:
     for label, fn in (
         ("ensure_default_frames", ensure_default_frames),
         ("generate_and_seed_test_frames", lambda: generate_and_seed_test_frames(force_regen=False, upload_to_cloudinary=False)),
+        ("invalidate_frames_cache", _invalidate_frames_cache),
         ("cleanup_stale_local_files", lambda: _cleanup_stale_local_files(48)),
         ("cleanup_expired_cloudinary", lambda: _cleanup_expired_cloudinary_assets(25)),
     ):
@@ -527,6 +531,8 @@ app.add_middleware(
     https_only=IS_HTTPS_ENV,
     max_age=60 * 60 * 24 * 7,
 )
+
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 app.add_middleware(
     CORSMiddleware,
@@ -2224,11 +2230,50 @@ async def api_preview_process_frame(
     }
 
 
+# ---------- Short RAM Cache for Frames List (Invalidated Immediately on Admin Mutate) ----------
+
+_FRAMES_CACHE_LOCK = threading.Lock()
+_FRAMES_CACHE_TTL_SEC = 60.0
+_frames_cache_items: Optional[List[Dict[str, Any]]] = None
+_frames_cache_ts: float = 0.0
+
+
+def _invalidate_frames_cache(frame_id: Optional[str] = None) -> None:
+    global _frames_cache_items, _frames_cache_ts
+    with _FRAMES_CACHE_LOCK:
+        _frames_cache_items = None
+        _frames_cache_ts = 0.0
+    try:
+        invalidate_frame_overlay_cache(frame_id)
+    except Exception:
+        pass
+
+
+def _get_cached_frames(category: Optional[str] = None) -> List[Dict[str, Any]]:
+    global _frames_cache_items, _frames_cache_ts
+    now_m = time.monotonic()
+    with _FRAMES_CACHE_LOCK:
+        if _frames_cache_items is not None and (now_m - _frames_cache_ts) < _FRAMES_CACHE_TTL_SEC:
+            all_frames = _frames_cache_items
+        else:
+            all_frames = None
+    if all_frames is None:
+        fresh = list_db_frames(category=None)
+        with _FRAMES_CACHE_LOCK:
+            _frames_cache_items = fresh
+            _frames_cache_ts = time.monotonic()
+            all_frames = fresh
+    cat_filter = (category or "").strip().lower()
+    if cat_filter and cat_filter != "all":
+        return [f for f in all_frames if (f.get("category") or "daily") == cat_filter]
+    return all_frames
+
+
 @app.get("/api/frames")
 def api_list_frames(category: Optional[str] = None):
     pricing_on = get_pricing_enabled()
     frames = []
-    for f in list_db_frames(category=category):
+    for f in _get_cached_frames(category=category):
         item = dict(f)
         orig_price = max(0, int(item.get("price") or 0))
         item["price"] = orig_price
@@ -2290,6 +2335,7 @@ async def api_create_frame(
         if isinstance(exc, HTTPException):
             raise
         raise HTTPException(status_code=500, detail=f"Không thể lưu khung vào cơ sở dữ liệu: {exc}")
+    _invalidate_frames_cache(record.get("id") if record else None)
     _broadcast_event("frames_updated")
     return {
         "ok": True,
@@ -2379,6 +2425,7 @@ async def _handle_update_frame(
             )
         except Exception:
             pass
+    _invalidate_frames_cache(frame_id)
     _broadcast_event("frames_updated")
     return {
         "ok": True,
@@ -2402,6 +2449,7 @@ async def api_quick_update_frame_category(
     updated = update_db_frame(frame_id=frame_id, category=payload.category)
     if not updated:
         raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
+    _invalidate_frames_cache(frame_id)
     _broadcast_event("frames_updated")
     return {"ok": True, "frame": updated}
 
@@ -2423,6 +2471,7 @@ async def api_quick_update_frame_price(
         raise HTTPException(status_code=404, detail="Không tìm thấy khung ảnh")
     pricing_on = get_pricing_enabled()
     updated["effective_price"] = max(0, int(updated.get("price") or 0)) if pricing_on else 0
+    _invalidate_frames_cache(frame_id)
     _broadcast_event("frames_updated")
     return {"ok": True, "frame": updated, "pricing_enabled": pricing_on}
 
@@ -2478,6 +2527,7 @@ async def api_delete_frame(
         filename=deleted.get("filename"),
         is_default=deleted.get("is_default", False),
     )
+    _invalidate_frames_cache(frame_id)
     _broadcast_event("frames_updated")
     return {"ok": True}
 
@@ -2550,7 +2600,7 @@ def api_list_packages(request: Request):
     raw = list_db_packages(include_inactive=False)
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
     slot_counts_map: Dict[int, int] = {}
-    for fr in list_db_frames():
+    for fr in _get_cached_frames():
         sc = len(fr.get("slots") or []) or int(fr.get("slot_count") or 0)
         if sc > 0:
             slot_counts_map[sc] = slot_counts_map.get(sc, 0) + 1
@@ -4537,6 +4587,28 @@ def _finalize_session_media_bg(
             except Exception:
                 pass
 
+    # Upload all raw session photos (JPEG 90%, max 2 concurrent workers, overwrite=False) in background so `/complete` returns QR instantly!
+    raw_uploaded_bg: List[Dict[str, Any]] = []
+    if is_cloudinary_configured() and photo_paths and not (bs_cur and bs_cur.get("raw_image_urls")):
+        try:
+            raw_uploaded_bg = upload_raw_photos_batch_to_cloudinary(
+                photo_paths,
+                sess_code_bg,
+                max_workers=2,
+                session_token=session_token,
+            )
+            if raw_uploaded_bg:
+                set_booth_session_cloudinary(
+                    session_token=session_token,
+                    raw_image_urls=raw_uploaded_bg,
+                )
+                update_db_export_media(
+                    export_id=export_id,
+                    raw_image_urls=raw_uploaded_bg,
+                )
+        except Exception as exc:
+            bg_log.warning("Background raw photos Cloudinary upload failed (%s): %s", session_token, exc)
+
     has_valid_mp4_or_webm = bool(cloud_mp4_url or (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0))
     has_valid_gif = bool(cloud_gif_url or (gif_path and gif_path.exists() and gif_path.stat().st_size > 0))
     final_mp4_url = cloud_mp4_url or (f"/api/exports/{session_token}/video" if (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0) else "")
@@ -4578,19 +4650,21 @@ def _finalize_session_media_bg(
     except Exception as exc:
         bg_log.warning("Background media DB update failed (%s): %s", session_token, exc)
 
-    # Skip re-uploading video to Drive if MediaRecorder video was already archived to Drive
-    video_bg_path = None
-    if not existing_drive_vid:
-        video_bg_path = mp4_path if has_valid_mp4_or_webm else (gif_path if has_valid_gif else None)
-    _archive_session_to_drive_bg(
-        session_token=session_token,
-        customer_class=customer_class,
-        customer_name=customer_name,
-        lossless_png_bytes=lossless_png_bytes,
-        paired_strip_png_bytes=paired_strip_png_bytes,
-        process_video_path=video_bg_path,
-        original_photo_paths=photo_paths,
-    )
+    # Detach Google Drive completely when Cloudinary already holds the composite image (keeps Render 512MB fast & avoids 'Đang lưu Drive'!)
+    if not cloud_img_url and is_google_drive_configured():
+        video_bg_path = None
+        if not existing_drive_vid:
+            video_bg_path = mp4_path if has_valid_mp4_or_webm else (gif_path if has_valid_gif else None)
+        _archive_session_to_drive_bg(
+            session_token=session_token,
+            customer_class=customer_class,
+            customer_name=customer_name,
+            lossless_png_bytes=lossless_png_bytes,
+            paired_strip_png_bytes=paired_strip_png_bytes,
+            process_video_path=video_bg_path,
+            original_photo_paths=photo_paths,
+        )
+    gc.collect()
 
 
 @app.post("/api/sessions/{token}/complete")
@@ -4786,11 +4860,11 @@ async def api_complete_booth_session(
     # Collect ALL raw photos of this session (e.g. all 5 captured shots even for a 2-slot frame)
     all_raw_paths = _collect_all_session_raw_paths(source_folder, photo_paths, payload.all_photos)
 
-    # PRIMARY STORE: Upload validated PNG + all raw photos (JPEG 90%, max 2 concurrent) to Cloudinary & commit to PostgreSQL BEFORE returning QR!
+    # PRIMARY STORE (HOT PATH): Upload ONLY the composite `_final.png` to Cloudinary (`photobooth/exports/{token}/final`, overwrite=False)
+    # & commit to PostgreSQL so `/complete` returns QR in < 10s! Raw photos upload in BackgroundTasks (non-blocking).
     sess_code_now = format_session_code(token)
     primary_cloud_img_url = ""
     primary_cloud_img_pid = ""
-    uploaded_raw_images: List[Dict[str, Any]] = []
     if is_cloudinary_configured():
         try:
             cl_up = await asyncio.wait_for(
@@ -4801,7 +4875,7 @@ async def api_complete_booth_session(
                     sess_code_now,
                     token,
                 ),
-                timeout=12.0,
+                timeout=25.0,
             )
             if cl_up and cl_up.get("secure_url"):
                 primary_cloud_img_url = cl_up["secure_url"]
@@ -4823,38 +4897,7 @@ async def api_complete_booth_session(
                 "Primary Cloudinary composite upload failed (%s), falling back to Google Drive: %s", token, exc
             )
 
-        # Upload all raw session photos as JPEG ~90% to `photobooth/exports/{token}/raw_{i}` (overwrite=False, max 2 concurrent)
-        if all_raw_paths:
-            try:
-                uploaded_raw_images = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        upload_raw_photos_batch_to_cloudinary,
-                        all_raw_paths,
-                        sess_code_now,
-                        2,
-                        token,
-                    ),
-                    timeout=20.0,
-                )
-                if uploaded_raw_images:
-                    updated_after_raw = set_booth_session_cloudinary(
-                        session_token=token,
-                        raw_image_urls=uploaded_raw_images,
-                    )
-                    if updated_after_raw:
-                        completed_bs = updated_after_raw
-                    update_db_export_media(
-                        export_id=export_id,
-                        raw_image_urls=uploaded_raw_images,
-                    )
-            except Exception as exc:
-                logging.getLogger("photobooth.cloudinary").warning(
-                    "Raw photos Cloudinary batch upload incomplete/timed out (%s) — composite & QR unaffected: %s",
-                    token,
-                    exc,
-                )
-
-    # FALLBACK STORE (when Cloudinary unconfigured or failed): immediately persist composite PNG to Google Drive!
+    # FALLBACK STORE (ONLY when Cloudinary is unconfigured or failed): persist composite PNG to Google Drive!
     if not primary_cloud_img_url and is_google_drive_configured():
         try:
             grp_now = f"{completed_bs.get('customer_class') or ''} {completed_bs.get('customer_name') or (actor.get('name') or '')}".strip() or "Khach"
@@ -4918,14 +4961,14 @@ async def api_complete_booth_session(
         paired_strip_png_bytes=paired_strip_bytes,
     )
 
-    # Auto-enqueue into Admin Print Queue immediately if customer pre-selected & paid for a Print Package upfront!
+    # Auto-enqueue into Admin Print Queue immediately if customer pre-selected & paid (or Free/Bypass Mode)
     auto_print_job = get_pending_print_job_for_session(token, ready_only=True)
     if has_upfront_print and not auto_print_job:
         upfront_pp = get_db_print_package(completed_bs["print_package_id"])
         copies_up = max(1, min(20, int((upfront_pp or {}).get("copies") or 1)))
         auto_print_job = create_print_job(
             session_token=token,
-            image_url=proxy_img_url,
+            image_url=primary_cloud_img_url or proxy_img_url,
             filename=lossless_png_path.name if lossless_png_path.exists() else output_path.name,
             format_type=fmt_type,
             copies=copies_up,
@@ -4982,9 +5025,10 @@ async def api_complete_booth_session(
         "cloudinary_image_url": primary_cloud_img_url,
         "cloudinary_video_url": completed_bs.get("cloudinary_video_url") or "",
         "raw_image_urls": _format_raw_image_urls_for_client(
-            uploaded_raw_images or completed_bs.get("raw_image_urls") or [],
+            completed_bs.get("raw_image_urls") or [],
             sess_code_now,
         ),
+        "raw_photos_processing": bool(all_raw_paths and is_cloudinary_configured() and not completed_bs.get("raw_image_urls")),
         "image_url": resp_img_url,
         "download_url": resp_dl_url,
         "download_filename": f"{sess_code_now}.png",
@@ -5019,46 +5063,74 @@ def _strip_cloudinary_transforms(url: str) -> str:
     return f"{prefix}/upload/{rest}"
 
 
+def _build_cloudinary_thumb_url(url: str, width: int = 360) -> str:
+    """Build lightweight Cloudinary CDN thumbnail (`w_360,f_auto,q_auto`) without touching Render RAM."""
+    u = (url or "").strip()
+    if not _is_cloudinary_cdn_url(u) or "/upload/" not in u:
+        return u
+    clean = _strip_cloudinary_transforms(u)
+    return clean.replace("/upload/", f"/upload/w_{int(width)},f_auto,q_auto/", 1)
+
+
 async def _fetch_print_job_image_bytes(job: Dict[str, Any]) -> bytes:
+    """
+    Fetch validated lossless image bytes for Batch Print Queue (single PNG & batch ZIP):
+    Priority: (1) Local PNG/JPG > 1024B -> (2) Cloudinary `secure_url` (PRIMARY) -> (3) Google Drive fallback.
+    Validates PNG/JPEG magic bytes so corrupt/HTML/0-byte payloads NEVER enter print PNG/ZIP!
+    """
     # 1. Prefer 100% lossless local PNG master if still on local disk
     fname = (job.get("filename") or "").strip()
     if fname:
         base_name = Path(fname).name
-        png_cand = (EXPORTS_DIR / Path(base_name).with_suffix(".png").name).resolve()
-        if png_cand.parent == EXPORTS_DIR.resolve() and png_cand.exists():
-            return png_cand.read_bytes()
-        p = (EXPORTS_DIR / base_name).resolve()
-        if p.parent == EXPORTS_DIR.resolve() and p.exists():
-            return p.read_bytes()
+        for cand_name in (Path(base_name).with_suffix(".png").name, base_name):
+            p = (EXPORTS_DIR / cand_name).resolve()
+            if p.parent == EXPORTS_DIR.resolve() and p.exists():
+                raw = p.read_bytes()
+                if detect_valid_image_magic(raw):
+                    return raw
+
     url = (job.get("image_url") or "").strip()
     if url.startswith("/exports/"):
         base_name = Path(url).name
-        png_cand = (EXPORTS_DIR / Path(base_name).with_suffix(".png").name).resolve()
-        if png_cand.parent == EXPORTS_DIR.resolve() and png_cand.exists():
-            return png_cand.read_bytes()
-        p = (EXPORTS_DIR / base_name).resolve()
-        if p.parent == EXPORTS_DIR.resolve() and p.exists():
-            return p.read_bytes()
+        for cand_name in (Path(base_name).with_suffix(".png").name, base_name):
+            p = (EXPORTS_DIR / cand_name).resolve()
+            if p.parent == EXPORTS_DIR.resolve() and p.exists():
+                raw = p.read_bytes()
+                if detect_valid_image_magic(raw):
+                    return raw
 
-    # 2. Prioritize Google Drive original lossless composite when local file is absent (e.g. after Render restart)
-    drive_fid = (job.get("drive_file_id") or "").strip()
-    if not drive_fid:
-        bs = get_booth_session(job.get("session_token") or "")
-        drive_fid = (bs.get("drive_composite_file_id") if bs else "") or ""
-    if drive_fid:
-        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
-        if dl and dl[0]:
-            return dl[0]
+    bs = get_booth_session(job.get("session_token") or "")
+    rec = get_db_export(bs["export_id"]) if (bs and bs.get("export_id")) else None
 
-    # 3. Fallback to Cloudinary original URL if configured
-    if url.startswith(("http://", "https://")):
-        clean_url = _strip_cloudinary_transforms(url)
+    # 2. PRIMARY: Direct Cloudinary CDN original lossless URL (zero Drive dependency!)
+    cloud_url = ""
+    for cand_url in (
+        (bs.get("cloudinary_image_url") if bs else ""),
+        url,
+        (rec.get("image_url") if rec else ""),
+        (bs.get("result_image_url") if bs else ""),
+    ):
+        if _is_cloudinary_cdn_url(cand_url):
+            cloud_url = cand_url.strip()
+            break
+    if cloud_url:
+        clean_url = _strip_cloudinary_transforms(cloud_url)
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
             resp = await client.get(clean_url)
             resp.raise_for_status()
-            return resp.content
+            if detect_valid_image_magic(resp.content):
+                return resp.content
 
-    raise FileNotFoundError(f"Không tìm thấy ảnh gốc cho đơn in {job.get('print_code')}")
+    # 3. FALLBACK: Google Drive Service Account (for legacy print jobs saved before Cloudinary)
+    drive_fid = (job.get("drive_file_id") or "").strip()
+    if not drive_fid and bs:
+        drive_fid = (bs.get("drive_composite_file_id") or bs.get("drive_file_id") or "").strip()
+    if drive_fid:
+        dl = await asyncio.to_thread(download_drive_file_bytes, drive_fid)
+        if dl and dl[0] and detect_valid_image_magic(dl[0]):
+            return dl[0]
+
+    raise FileNotFoundError(f"Ảnh cũ mất file hoặc đã hết hạn lưu trữ (đơn #{job.get('print_code')}).")
 
 
 def _enrich_print_job(
@@ -5080,17 +5152,49 @@ def _enrich_print_job(
     name_str = (bs.get("customer_name") if bs else "") or ""
     session_code = format_session_code(tok)
     customer_label = " - ".join([x for x in (cls_str, name_str) if x]) or f"Phiên {session_code}"
+
+    # Check Cloudinary primary URL first, then local file, then legacy Google Drive
+    cloud_url = ""
+    for cand_u in (
+        (bs.get("cloudinary_image_url") if bs else ""),
+        job.get("image_url") or "",
+        (bs.get("result_image_url") if bs else ""),
+    ):
+        if _is_cloudinary_cdn_url(cand_u):
+            cloud_url = cand_u.strip()
+            break
+    cloud_pid = (bs.get("cloudinary_image_public_id") if bs else "") or ""
+
+    fname = (job.get("filename") or (bs.get("result_filename") if bs else "") or "").strip()
+    has_local = bool(_is_valid_composite_local_file(fname))
     drive_fid = (job.get("drive_file_id") or "") or ((bs.get("drive_composite_file_id") if bs else "") or "")
     drive_fname = (job.get("drive_file_name") or "") or ((bs.get("drive_composite_filename") if bs else "") or f"{session_code}_final.png")
-    drive_status = (
-        (bs.get("drive_upload_status") if bs else "")
-        or job.get("drive_upload_status")
-        or ("uploaded" if drive_fid else "pending")
-    )
+
+    if cloud_url:
+        storage_mode = "cloudinary"
+        storage_status = "ready"
+        storage_label = "☁️ Cloudinary • Sẵn sàng"
+        file_available = True
+    elif has_local:
+        storage_mode = "local"
+        storage_status = "ready"
+        storage_label = "💾 Local • Sẵn sàng"
+        file_available = True
+    elif drive_fid:
+        storage_mode = "drive"
+        storage_status = "ready"
+        storage_label = "☁️ Google Drive"
+        file_available = True
+    else:
+        storage_mode = "missing"
+        storage_status = "missing"
+        storage_label = "⚠️ Ảnh cũ mất file"
+        file_available = False
+
     ord_code = (job.get("order_code") or "").strip().upper()
     source_kind = "print_later" if ord_code.startswith("PR") else "bundled"
-    # Always serve preview thumbnails & print files through backend Service Account proxy (never raw private Drive URLs!)
-    proxy_preview_url = f"/api/admin/print-queue/{job['id']}/preview"
+    # Direct Cloudinary lightweight thumb when available (zero Render RAM proxy load!), else safe backend proxy
+    thumb_url = _build_cloudinary_thumb_url(cloud_url, width=320) if cloud_url else f"/api/admin/print-queue/{job['id']}/preview"
     proxy_download_url = f"/api/admin/print-queue/{job['id']}/download"
     return {
         **job,
@@ -5098,12 +5202,19 @@ def _enrich_print_job(
         "customer_class": cls_str,
         "customer_name": name_str,
         "customer_label": customer_label,
+        "final_image_url": cloud_url,
+        "final_public_id": cloud_pid,
+        "cloudinary_image_url": cloud_url,
+        "storage_mode": storage_mode,
+        "storage_status": storage_status,
+        "storage_label": storage_label,
+        "file_available": file_available,
         "drive_folder_url": (bs.get("drive_folder_url") if bs else "") or "",
         "drive_file_id": drive_fid,
         "drive_file_name": drive_fname,
-        "drive_upload_status": drive_status,
-        "image_url": proxy_preview_url,
-        "thumb_url": proxy_preview_url,
+        "drive_upload_status": "cloudinary" if cloud_url else (storage_status if storage_mode != "drive" else "uploaded"),
+        "image_url": thumb_url,
+        "thumb_url": thumb_url,
         "direct_download_url": proxy_download_url,
         "source_kind": source_kind,
         "print_package_name": pp["name"] if pp else f"In {job.get('copies', 1)} bản",
@@ -5322,17 +5433,19 @@ async def api_admin_export_print_queue_zip(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     """
-    Package ready (paid/free_mode) print jobs into a lossless `ZIP_STORED` `.ZIP` archive:
-    - All PNGs strictly RGB/sRGB, 1200×1800px, metadata dpi=(300, 300).
-    - `strip_2x6` (600×1800) auto-paired side-by-side into 1200×1800 with faint dashed center cut line at x=600.
-    - Includes `README_DANH_SACH_IN.txt` listing all print jobs with Class, Name, Filename, Format, Copies & Payment status.
+    Memory-safe Batch Print Queue ZIP exporter (512MB Render Free friendly):
+    - Pulls one photo at a time directly from Cloudinary (or local/Drive fallback) and writes to a spooled disk temp file.
+    - Cleanly skips legacy/missing-file jobs (e.g. PB_33CF0C / PB_576EA7) without failing the whole batch.
+    - All PNGs strictly RGB/sRGB, 1200×1800px, 300 DPI (`strip_2x6` paired side-by-side).
     """
     jobs = get_print_jobs_by_ids(payload.job_ids)
     if not jobs:
-        raise HTTPException(status_code=400, detail="Không có đơn in đã thanh toán nào trong hàng chờ để xuất file ZIP.")
+        raise HTTPException(status_code=400, detail="Không có đơn in nào trong hàng chờ để xuất file ZIP.")
 
-    zip_buf = BytesIO()
+    # Spool ZIP to temp file on disk (> 2MB) so 512MB RAM NEVER spikes on multi-photo batches!
+    tmp_zip = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
     added = 0
+    skipped_codes: List[str] = []
     readme_lines = [
         "======================================================================================",
         "                     DANH SACH IN ANH PHOTOBOOTH STUDIO (300 DPI)                     ",
@@ -5343,51 +5456,81 @@ async def api_admin_export_print_queue_zip(
     ]
     pay_labels = {"paid": "Da thanh toan", "free_mode": "Free Mode", "awaiting_payment": "Cho thanh toan"}
 
-    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
-        for job in jobs:
-            try:
-                raw_bytes = await _fetch_print_job_image_bytes(job)
-            except Exception:
-                continue
-            enriched = _enrich_print_job(job)
-            code = enriched["print_code"]
-            copies = max(1, min(20, int(enriched.get("copies") or 1)))
-            if enriched.get("format_type") == "strip_2x6":
-                png_bytes = render_paired_strip_png_bytes(raw_bytes, dpi=300)
-                entry_name = f"{code}_strip_paired_x{copies}.png"
-                fmt_txt = "Strip ghep doi"
-            else:
-                png_bytes = render_sheet_4x6_png_bytes(raw_bytes, dpi=300)
-                entry_name = f"{code}_4x6_x{copies}.png"
-                fmt_txt = "4x6 (1200x1800)"
-            zf.writestr(entry_name, png_bytes)
-            del raw_bytes
-            del png_bytes
-            added += 1
+    try:
+        with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            for job in jobs:
+                enriched = _enrich_print_job(job)
+                code = enriched["print_code"]
+                try:
+                    raw_bytes = await _fetch_print_job_image_bytes(job)
+                except Exception:
+                    skipped_codes.append(f"#{code} ({enriched.get('session_code', '')})")
+                    continue
+                copies = max(1, min(20, int(enriched.get("copies") or 1)))
+                if enriched.get("format_type") == "strip_2x6":
+                    png_bytes = await asyncio.to_thread(render_paired_strip_png_bytes, raw_bytes, 300)
+                    entry_name = f"{code}_{enriched['session_code']}_strip_paired_x{copies}.png"
+                    fmt_txt = "Strip ghep doi"
+                else:
+                    png_bytes = await asyncio.to_thread(render_sheet_4x6_png_bytes, raw_bytes, 300)
+                    entry_name = f"{code}_{enriched['session_code']}_4x6_x{copies}.png"
+                    fmt_txt = "4x6 (1200x1800)"
+                zf.writestr(entry_name, png_bytes)
+                del raw_bytes
+                del png_bytes
+                gc.collect()
+                added += 1
 
-            cust = (enriched.get("customer_label") or "-")[:25]
-            pstat = pay_labels.get(enriched.get("payment_status", "paid"), "Da thanh toan")
-            ctime = (enriched.get("created_at") or "").replace("T", " ")[:19]
-            readme_lines.append(
-                f"#{code:<5} | {cust:<25} | {entry_name:<28} | {fmt_txt:<15} | x{copies:<5} | {pstat:<11} | {ctime}"
-            )
+                cust = (enriched.get("customer_label") or "-")[:25]
+                pstat = pay_labels.get(enriched.get("payment_status", "paid"), "Da thanh toan")
+                ctime = (enriched.get("created_at") or "").replace("T", " ")[:19]
+                readme_lines.append(
+                    f"#{code:<5} | {cust:<25} | {entry_name:<28} | {fmt_txt:<15} | x{copies:<5} | {pstat:<11} | {ctime}"
+                )
 
-        if added > 0:
-            readme_lines.append("--------------------------------------------------------------------------------------")
-            readme_lines.append(f"Tong so file in: {added} file PNG lossless 300 DPI (1200x1800px, he mau RGB/sRGB).")
-            zf.writestr("README_DANH_SACH_IN.txt", ("\n".join(readme_lines) + "\n").encode("utf-8"))
+            if added > 0:
+                readme_lines.append("--------------------------------------------------------------------------------------")
+                readme_lines.append(f"Tong so file in: {added} file PNG lossless 300 DPI (1200x1800px, he mau RGB/sRGB).")
+                if skipped_codes:
+                    readme_lines.append(f"Da bo qua {len(skipped_codes)} don cu mat file: {', '.join(skipped_codes)}")
+                zf.writestr("README_DANH_SACH_IN.txt", ("\n".join(readme_lines) + "\n").encode("utf-8"))
+    except Exception:
+        tmp_zip.close()
+        raise
 
     if added == 0:
-        raise HTTPException(status_code=500, detail="Không thể tải ảnh nguồn cho các đơn in đã chọn.")
+        tmp_zip.close()
+        raise HTTPException(
+            status_code=404,
+            detail="Các đơn in đã chọn đều bị mất file ảnh cũ (hoặc đã hết hạn lưu trữ), không có ảnh hợp lệ để nén ZIP.",
+        )
 
-    zip_buf.seek(0)
-    gc.collect()
+    tmp_zip.seek(0)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     zip_name = f"Photobooth_PrintBatch_300DPI_{stamp}.zip"
+
+    def _stream_zip_and_close():
+        try:
+            while True:
+                chunk = tmp_zip.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                tmp_zip.close()
+            except Exception:
+                pass
+
     return StreamingResponse(
-        zip_buf,
+        _stream_zip_and_close(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{zip_name}"',
+            "Cache-Control": "no-store, max-age=0",
+            "X-Print-Added": str(added),
+            "X-Print-Skipped": str(len(skipped_codes)),
+        },
     )
 
 

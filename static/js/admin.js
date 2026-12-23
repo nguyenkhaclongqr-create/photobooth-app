@@ -2974,13 +2974,14 @@
       subLine.style.marginTop = "4px";
       const createdFmt = (job.created_at || "").replace("T", " ").slice(0, 19);
       const fileLabel = job.drive_file_name || `${sessCode}_final.png`;
-      const drvTag =
-        job.drive_upload_status === "uploaded" || job.drive_file_id
-          ? " • ☁️ Đã lưu Drive"
-          : job.drive_upload_status === "failed"
-          ? " • ⚠️ Lỗi Drive"
-          : " • ⏳ Đang lưu Drive";
-      subLine.textContent = `📄 ${fileLabel}${drvTag}${job.print_package_name ? ` • ${job.print_package_name}` : ""} • 🕒 ${createdFmt}`;
+      const storageTag = job.storage_label
+        ? ` • ${job.storage_label}`
+        : job.storage_mode === "cloudinary" || job.final_image_url
+        ? " • ☁️ Cloudinary • Sẵn sàng"
+        : job.file_available === false
+        ? " • ⚠️ Ảnh cũ mất file"
+        : " • 💾 Sẵn sàng";
+      subLine.textContent = `📄 ${fileLabel}${storageTag}${job.print_package_name ? ` • ${job.print_package_name}` : ""} • 🕒 ${createdFmt}`;
 
       info.append(topLine, subLine);
       left.append(cb, thumb, info);
@@ -2988,22 +2989,21 @@
       const right = document.createElement("div");
       right.className = "btn-row";
 
-      const dlSingle = document.createElement("a");
+      // Verified fetch-based download button: checks response.ok + Content-Type (NEVER saves `download.json`!)
+      const dlSingle = document.createElement("button");
+      dlSingle.type = "button";
       dlSingle.className = "btn btn-primary btn-sm";
-      dlSingle.href = safeUrl(job.direct_download_url || `/api/admin/print-queue/${encodeURIComponent(job.id)}/download`);
-      dlSingle.setAttribute("download", "");
-      dlSingle.textContent = "⬇️ Tải ảnh in";
-      right.appendChild(dlSingle);
-
-      if (job.drive_folder_url) {
-        const driveBtn = document.createElement("a");
-        driveBtn.className = "btn btn-sm";
-        driveBtn.href = safeUrl(job.drive_folder_url);
-        driveBtn.target = "_blank";
-        driveBtn.rel = "noopener";
-        driveBtn.textContent = "📂 Drive";
-        right.appendChild(driveBtn);
+      if (job.file_available === false) {
+        dlSingle.disabled = true;
+        dlSingle.textContent = "⚠️ Ảnh cũ mất file";
+        dlSingle.title = "Ảnh cũ này không còn trên máy chủ/Cloudinary (bị bỏ qua khi nén ZIP)";
+      } else {
+        dlSingle.textContent = "⬇️ Tải ảnh in";
+        dlSingle.addEventListener("click", async () => {
+          await downloadSinglePrintJobFile(job, dlSingle);
+        });
       }
+      right.appendChild(dlSingle);
 
       if (job.status === "pending") {
         const markOneBtn = document.createElement("button");
@@ -3011,7 +3011,14 @@
         markOneBtn.className = "btn btn-success btn-sm";
         markOneBtn.textContent = "✅ Đã in";
         markOneBtn.addEventListener("click", async () => {
-          await markPrintJobsPrinted([job.id]);
+          markOneBtn.disabled = true;
+          setButtonSpinnerLabel(markOneBtn, true, "Đang lưu...");
+          try {
+            await markPrintJobsPrinted([job.id]);
+          } finally {
+            markOneBtn.disabled = false;
+            markOneBtn.textContent = "✅ Đã in";
+          }
         });
         right.appendChild(markOneBtn);
 
@@ -3021,14 +3028,23 @@
         cancelBtn.textContent = "✕ Hủy đơn";
         cancelBtn.addEventListener("click", async () => {
           if (!confirm(`Hủy đơn in #${job.print_code}?`)) return;
+          cancelBtn.disabled = true;
+          setButtonSpinnerLabel(cancelBtn, true, "Đang hủy...");
           try {
-            const res = await fetch(`/api/admin/print-queue/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+            const res = await adminFetchWithTimeout(
+              `/api/admin/print-queue/${encodeURIComponent(job.id)}/cancel`,
+              { method: "POST" },
+              15000
+            );
             if (handleAdminAuthError(res.status)) return;
             if (!res.ok) throw new Error("Không thể hủy đơn");
             showToast(`✕ Đã hủy đơn #${job.print_code}`);
             await fetchPrintQueue();
           } catch (err) {
             showToast("❌ " + err.message);
+          } finally {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "✕ Hủy đơn";
           }
         });
         right.appendChild(cancelBtn);
@@ -3037,6 +3053,47 @@
       row.append(left, right);
       printQueueList.appendChild(row);
     });
+  }
+
+  async function downloadSinglePrintJobFile(job, btnEl) {
+    if (!job || !job.id) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      setButtonSpinnerLabel(btnEl, true, "Đang tải...");
+    }
+    try {
+      const url = safeUrl(job.direct_download_url || `/api/admin/print-queue/${encodeURIComponent(job.id)}/download`);
+      const res = await adminFetchWithTimeout(url, { method: "GET" }, 60000);
+      if (handleAdminAuthError(res.status)) return;
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (!res.ok || ctype.includes("application/json") || ctype.includes("text/html")) {
+        const errData = ctype.includes("application/json") ? await res.json().catch(() => ({})) : {};
+        throw new Error(errData.detail || "Ảnh cũ mất file hoặc chưa sẵn sàng để tải in!");
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size < 1024) {
+        throw new Error("File ảnh tải về rỗng hoặc bị hỏng!");
+      }
+      const cd = res.headers.get("content-disposition") || "";
+      const matchFn = cd.match(/filename="?([^"]+)"?/i);
+      const fname = (matchFn && matchFn[1]) || `${job.session_code || job.print_code}_final.png`;
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 6000);
+      showToast(`⬇️ Đã tải ảnh in ${fname} (300 DPI)!`);
+    } catch (err) {
+      showToast("❌ " + ((err && err.message) || "Không thể tải ảnh in"));
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = "⬇️ Tải ảnh in";
+      }
+    }
   }
 
   async function markPrintJobsPrinted(ids) {
@@ -3091,30 +3148,41 @@
     btnExportPrintZip.addEventListener("click", async () => {
       const ids = [...state.selectedPrintJobIds];
       btnExportPrintZip.disabled = true;
-      btnExportPrintZip.textContent = "⏳ Đang đóng gói ZIP...";
+      setButtonSpinnerLabel(btnExportPrintZip, true, "Đang đóng gói ZIP (300 DPI)...");
       try {
-        const res = await fetch("/api/admin/print-queue/export-zip", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ job_ids: ids }),
-        });
+        const res = await adminFetchWithTimeout(
+          "/api/admin/print-queue/export-zip",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ job_ids: ids }),
+          },
+          90000
+        );
         if (handleAdminAuthError(res.status)) return;
-        if (!res.ok) {
-          const errD = await res.json().catch(() => ({}));
-          throw new Error(errD.detail || "Không thể xuất file ZIP");
+        const ctype = (res.headers.get("content-type") || "").toLowerCase();
+        if (!res.ok || ctype.includes("application/json") || ctype.includes("text/html")) {
+          const errD = ctype.includes("application/json") ? await res.json().catch(() => ({})) : {};
+          throw new Error(errD.detail || "Không thể xuất file ZIP (các đơn có thể bị mất ảnh cũ)");
         }
+        const skippedCnt = Number(res.headers.get("x-print-skipped") || 0);
+        const addedCnt = Number(res.headers.get("x-print-added") || 0);
         const blob = await res.blob();
+        if (!blob || blob.size < 100) {
+          throw new Error("File ZIP trả về rỗng!");
+        }
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `Photobooth_PrintBatch_${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}.zip`;
+        a.download = `Photobooth_PrintBatch_300DPI_${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}.zip`;
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        showToast("📦 Đã tải file ZIP in cả đợt (Strip đã tự ghép đôi 1200×1800)!");
+        setTimeout(() => URL.revokeObjectURL(url), 6000);
+        const skipNote = skippedCnt > 0 ? ` (đã bỏ qua ${skippedCnt} đơn cũ mất file)` : "";
+        showToast(`📦 Đã tải ZIP gồm ${addedCnt || "các"} ảnh in 300 DPI${skipNote}!`);
       } catch (err) {
-        showToast("❌ " + err.message);
+        showToast("❌ " + ((err && err.message) || "Không thể xuất file ZIP"));
       } finally {
         btnExportPrintZip.disabled = false;
         btnExportPrintZip.textContent = "📦 Tải file ZIP in cả đợt";
