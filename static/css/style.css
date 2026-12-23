@@ -2445,19 +2445,20 @@ code {
   flex-shrink: 0;
 }
 
-/* Screen 8 (Bước 7/7): QR Result & Print Status — never clips or overflows on small screens / Zalo */
+/* Screen 8 (Bước 7/7): QR Result & Print Status — fits 100dvh laptop screen cleanly without clipping */
 .kiosk-screen[data-screen="8"] {
   overflow-y: auto;
   overflow-x: hidden;
-  align-items: flex-start;
-  padding-top: 10px;
-  padding-bottom: 24px;
+  align-items: center;
+  padding-top: 8px;
+  padding-bottom: 16px;
 }
 
 .kiosk-screen[data-screen="8"] .kiosk-wide-card {
   margin: auto 0;
-  max-height: none;
-  overflow: visible;
+  padding: 16px 20px;
+  max-height: calc(100dvh - 82px);
+  overflow-y: auto;
 }
 
 .s8-result-grid {
@@ -2467,7 +2468,7 @@ code {
 }
 
 .s8-photo-box {
-  padding: 10px;
+  padding: 8px;
 }
 
 .s8-photo-box img {
@@ -2482,9 +2483,20 @@ code {
   gap: 8px;
 }
 
+.s8-qr-col h2 {
+  font-size: 20px !important;
+  line-height: 1.25;
+}
+
+.s8-qr-col .qr-box {
+  padding: 8px;
+}
+
 .s8-qr-col .qr-box img {
-  max-width: 180px;
-  max-height: 180px;
+  width: clamp(136px, 22dvh, 176px);
+  height: clamp(136px, 22dvh, 176px);
+  max-width: 176px;
+  max-height: 176px;
 }
 
 .s8-print-box {

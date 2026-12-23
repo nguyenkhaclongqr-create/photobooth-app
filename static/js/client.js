@@ -88,6 +88,7 @@
     pkgTimerRunning: false,
     pkgShotsTaken: 0,
     album: [],
+    capturedPhotos: [], // Authoritative in-memory captured/uploaded photos for the active boothToken
     selectedSessionId: null,
     cameraSessionId: null,
     selectedFrameId: null,
@@ -343,6 +344,115 @@
   const ctx = previewCanvas.getContext("2d");
 
   const BOOTH_STORAGE_KEY = "smc_active_booth_token";
+  const PHOTO_STORAGE_PREFIX = "pb_photos_";
+
+  function clearAllStoredSessionPhotos() {
+    try {
+      const toRemove = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(PHOTO_STORAGE_PREFIX)) toRemove.push(k);
+      }
+      toRemove.forEach((k) => sessionStorage.removeItem(k));
+    } catch (_) {}
+  }
+
+  function persistSessionPhotosToStorage(tok = state.boothToken) {
+    const cleanTok = String(tok || "").trim();
+    if (!cleanTok) return;
+    const key = `${PHOTO_STORAGE_PREFIX}${cleanTok}`;
+    const payloadFull = {
+      token: cleanTok,
+      sessionId: state.selectedSessionId || state.cameraSessionId || "",
+      photos: (state.capturedPhotos || []).map((p) => ({
+        filename: p.filename,
+        url: p.url || "",
+        thumb_url: p.thumb_url || p.url || "",
+        data_url: p.data_url || "",
+      })),
+      selectedPhotos: [...(state.selectedPhotos || [])],
+    };
+    try {
+      sessionStorage.setItem(key, JSON.stringify(payloadFull));
+    } catch (_) {
+      // QuotaExceededError fallback: strip heavy data_url and keep clean filenames + server URLs
+      try {
+        const light = {
+          ...payloadFull,
+          photos: payloadFull.photos.map((p) => ({
+            filename: p.filename,
+            url: p.url,
+            thumb_url: p.thumb_url,
+          })),
+        };
+        sessionStorage.setItem(key, JSON.stringify(light));
+      } catch (_) {}
+    }
+  }
+
+  function restoreSessionPhotosFromStorage(tok = state.boothToken) {
+    const cleanTok = String(tok || "").trim();
+    if (!cleanTok) return false;
+    try {
+      const raw = sessionStorage.getItem(`${PHOTO_STORAGE_PREFIX}${cleanTok}`);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.token !== cleanTok || !Array.isArray(parsed.photos)) return false;
+      if (parsed.photos.length > 0 && (!state.capturedPhotos || state.capturedPhotos.length === 0)) {
+        state.capturedPhotos = parsed.photos.filter((p) => p && p.filename);
+      }
+      if (parsed.sessionId && !state.selectedSessionId) {
+        state.selectedSessionId = parsed.sessionId;
+        state.cameraSessionId = parsed.sessionId;
+      }
+      if (Array.isArray(parsed.selectedPhotos) && parsed.selectedPhotos.length > 0 && state.selectedPhotos.length === 0) {
+        state.selectedPhotos = parsed.selectedPhotos.filter(Boolean);
+      }
+      return state.capturedPhotos.length > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function createLightweightJpegDataUrl(sourceCanvas, maxSide = 1200, quality = 0.75) {
+    try {
+      const sw = sourceCanvas.width || 1200;
+      const sh = sourceCanvas.height || 900;
+      const scale = Math.min(1, maxSide / Math.max(sw, sh));
+      const tw = Math.max(2, Math.round(sw * scale));
+      const th = Math.max(2, Math.round(sh * scale));
+      const tmp = document.createElement("canvas");
+      tmp.width = tw;
+      tmp.height = th;
+      const tctx = tmp.getContext("2d");
+      tctx.drawImage(sourceCanvas, 0, 0, tw, th);
+      return tmp.toDataURL("image/jpeg", quality);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function ensureSmartAutoFillSlots(neededCount = getRequiredSlotCount()) {
+    const session = getSelectedSession();
+    const available = session && Array.isArray(session.photos) ? session.photos : [];
+    const validSet = new Set(available.map((p) => p.filename));
+    // Preserve valid existing selection order first
+    const kept = (state.selectedPhotos || []).filter((fn) => validSet.has(fn));
+    const target = Math.max(1, Number(neededCount || 0));
+    if (kept.length > target) {
+      state.selectedPhotos = kept.slice(0, target);
+    } else if (kept.length < target && available.length > 0) {
+      const next = [...kept];
+      for (const p of available) {
+        if (next.length >= target) break;
+        if (!next.includes(p.filename)) next.push(p.filename);
+      }
+      state.selectedPhotos = next;
+    } else {
+      state.selectedPhotos = kept;
+    }
+    persistSessionPhotosToStorage();
+  }
 
   function saveActiveBoothToken(tok) {
     try {
@@ -503,7 +613,38 @@
   }
 
   function getSelectedSession() {
-    return state.sessions.find((s) => s.id === state.selectedSessionId) || null;
+    const serverSess = state.sessions.find((s) => s.id === state.selectedSessionId) || null;
+    const localPhotos = Array.isArray(state.capturedPhotos) ? state.capturedPhotos : [];
+    if (serverSess && Array.isArray(serverSess.photos) && serverSess.photos.length > 0) {
+      // Merge any local data_url fallback onto matching filenames
+      if (localPhotos.length > 0) {
+        const localByName = new Map(localPhotos.map((p) => [p.filename, p]));
+        serverSess.photos.forEach((sp) => {
+          const lp = localByName.get(sp.filename);
+          if (lp && lp.data_url && !sp.data_url) sp.data_url = lp.data_url;
+        });
+      }
+      return serverSess;
+    }
+    if (localPhotos.length > 0) {
+      const sid =
+        state.selectedSessionId ||
+        state.cameraSessionId ||
+        (state.boothSession && state.boothSession.photo_folder_id) ||
+        (state.boothToken ? `Booth_${state.boothToken}` : "local_session");
+      return {
+        id: sid,
+        name: sid,
+        photo_count: localPhotos.length,
+        photos: localPhotos.map((p) => ({
+          filename: p.filename,
+          url: p.url || p.data_url || "",
+          thumb_url: p.thumb_url || p.url || p.data_url || "",
+          data_url: p.data_url || "",
+        })),
+      };
+    }
+    return serverSess;
   }
 
   function getSelectedFrame() {
@@ -827,6 +968,17 @@
       updatePackageTimerUI();
       renderPhotos();
     } else if (target === 7) {
+      if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
+        restoreSessionPhotosFromStorage(state.boothToken);
+      }
+      const reqPkgSlots = getRequiredPackageSlots();
+      const curFr = getSelectedFrame();
+      const curSlots = curFr ? ((curFr.slots || []).length || Number(curFr.slot_count || 0)) : 0;
+      if (reqPkgSlots > 0 && (!curFr || curSlots !== reqPkgSlots)) {
+        const matchFr = state.frames.find((f) => ((f.slots || []).length || Number(f.slot_count || 0)) === reqPkgSlots);
+        if (matchFr) state.selectedFrameId = matchFr.id;
+      }
+      ensureSmartAutoFillSlots(getRequiredSlotCount());
       fetchModes();
       fetchFrames();
       renderPhotos();
@@ -891,12 +1043,14 @@
     closeBuyMorePrintModal();
     stopCamera();
 
+    state.capturedPhotos = [];
     state.selectedPhotos = [];
     state.selectedFrameId = null;
     state.cameraSessionId = null;
     state.selectedSessionId = null;
     state.boothToken = null;
     state.boothSession = null;
+    clearAllStoredSessionPhotos();
     state.stickers = [];
     state.selectedStickerId = null;
     state.slotCrops = [];
@@ -976,9 +1130,11 @@
       state.boothSession = data.session;
       state.boothToken = data.session.session_token;
       state.captureEnded = false;
+      state.capturedPhotos = [];
       state.selectedPhotos = [];
       state.selectedFrameId = null;
       state.s8CompletedData = null;
+      clearAllStoredSessionPhotos();
       saveActiveBoothToken(state.boothToken);
       state.cameraSessionId = data.session.photo_folder_id || null;
       state.selectedSessionId = data.session.photo_folder_id || null;
@@ -1149,6 +1305,7 @@
           if (data.session.photo_folder_id) {
             state.selectedSessionId = data.session.photo_folder_id;
           }
+          restoreSessionPhotosFromStorage(data.session.session_token);
           if (data.session.customer_name && customerNameInput && !customerNameInput.value.trim()) {
             customerNameInput.value = data.session.customer_name;
           }
@@ -1463,10 +1620,12 @@
 
     if (slotsChanged) {
       state.selectedFrameId = null;
+      state.capturedPhotos = [];
       state.selectedPhotos = [];
       state.swapSlotIndex = null;
       state.activeCropSlotIdx = -1;
       state.slotCrops = [];
+      clearAllStoredSessionPhotos();
     }
 
     // Sync per-shot countdown timer to package setting
@@ -2424,35 +2583,30 @@
   }
 
   function selectFrameNow(fid, opts = {}) {
+    const prevFrame = getSelectedFrame();
+    const prevSlots = prevFrame ? ((prevFrame.slots || []).length || Number(prevFrame.slot_count || 0)) : 0;
     state.selectedFrameId = fid;
     const needed = getRequiredSlotCount();
-    const session = getSelectedSession();
-    const totalCaptured = session && Array.isArray(session.photos) ? session.photos.length : 0;
+    const sameSlotCount = prevSlots > 0 && prevSlots === needed;
 
-    // If customer captured MORE photos than this frame's slots (e.g. 5 shots -> 2-slot frame),
-    // do NOT silently drop shots — clear selection & open the mandatory photo picker modal!
-    const shouldPromptPick = !opts.silent && totalCaptured > needed && state.currentScreen === 7;
-    if (shouldPromptPick) {
-      state.selectedPhotos = [];
-    } else if (state.selectedPhotos.length > needed) {
-      state.selectedPhotos = state.selectedPhotos.slice(0, needed);
-    } else if (totalCaptured > 0 && totalCaptured === needed) {
-      // Exact match (e.g. 5 captured shots -> 5-slot frame): auto-fill all slots cleanly!
-      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
-    } else if (state.selectedPhotos.length < needed && totalCaptured > 0 && totalCaptured <= needed) {
-      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
+    if (sameSlotCount) {
+      // Switching between frames with the SAME slot count (e.g. 3 ô -> 3 ô khác):
+      // PRESERVE customer's selected photos, exact slot order, and slot crops!
+      if (state.selectedPhotos.length < needed) {
+        ensureSmartAutoFillSlots(needed);
+      }
+    } else {
+      // Different slot count (or first frame selection): smartly preserve & auto-fill up to `needed` — NEVER wipe to 0/N!
+      ensureSmartAutoFillSlots(needed);
+      state.slotCrops = [];
     }
 
     state.swapSlotIndex = null;
     state.activeCropSlotIdx = -1;
-    state.slotCrops = [];
     updateSlotCropBarUI();
     renderFrames();
     renderPhotos();
     renderPreview();
-    if (shouldPromptPick) {
-      openPhotoPickerModal();
-    }
   }
 
   formLogin.addEventListener("submit", async (e) => {
@@ -2925,6 +3079,7 @@
         if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
       })();
 
+      const backupDataUrl = createLightweightJpegDataUrl(captureCanvas, 1200, 0.75);
       const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.90));
       const fd = new FormData();
       fd.append("file", blob, "capture.jpg");
@@ -2956,12 +3111,27 @@
         syncBoothStepperUI();
       }
 
+      // Immediately store captured photo in authoritative in-memory list + isolated sessionStorage `pb_photos_${token}`
+      if (data.photo && data.photo.filename) {
+        const existingIdx = state.capturedPhotos.findIndex((p) => p.filename === data.photo.filename);
+        const entry = {
+          filename: data.photo.filename,
+          url: data.photo.url || backupDataUrl || "",
+          thumb_url: data.photo.thumb_url || data.photo.url || backupDataUrl || "",
+          data_url: backupDataUrl || "",
+        };
+        if (existingIdx === -1) state.capturedPhotos.push(entry);
+        else state.capturedPhotos[existingIdx] = entry;
+      }
+
       await fetchSessions(false);
-      // Auto-select newly captured photo if under slot limit
-      const needed = getRequiredSlotCount();
+      // Auto-select newly captured photo up to package required slots (not stale frames[0] 2 slots!)
+      const reqPkgSlots = getRequiredPackageSlots();
+      const needed = reqPkgSlots || getRequiredSlotCount();
       if (data.photo && !state.selectedPhotos.includes(data.photo.filename) && state.selectedPhotos.length < needed) {
         state.selectedPhotos.push(data.photo.filename);
       }
+      persistSessionPhotosToStorage();
       state.pkgShotsTaken += 1;
       updatePackageTimerUI();
       renderPhotos();
@@ -3047,14 +3217,25 @@
         state.boothSession.status = "capturing";
         syncBoothStepperUI();
       }
+      (data.photos || []).forEach((p) => {
+        if (p && p.filename && !state.capturedPhotos.some((x) => x.filename === p.filename)) {
+          state.capturedPhotos.push({
+            filename: p.filename,
+            url: p.url || "",
+            thumb_url: p.thumb_url || p.url || "",
+          });
+        }
+      });
       await fetchSessions(false);
-      const needed = getRequiredSlotCount();
-      // Preserve existing camera shots & append uploaded files cleanly up to slot limit
+      const reqPkgSlotsUp = getRequiredPackageSlots();
+      const needed = reqPkgSlotsUp || getRequiredSlotCount();
+      // Preserve existing camera shots & append uploaded files cleanly up to package slot limit
       (data.files || []).forEach((fn) => {
         if (fn && !state.selectedPhotos.includes(fn) && state.selectedPhotos.length < needed) {
           state.selectedPhotos.push(fn);
         }
       });
+      persistSessionPhotosToStorage();
       state.swapSlotIndex = null;
       renderSessionsBar();
       renderPhotos();
@@ -3093,12 +3274,19 @@
       if (data.free_watermark_enabled !== undefined) {
         state.freeWatermarkEnabled = Boolean(data.free_watermark_enabled);
       }
-      if (!state.frames.some((f) => f.id === state.selectedFrameId)) {
-        state.selectedFrameId = state.frames.length ? state.frames[0].id : null;
+      const reqPkgSlotsFr = getRequiredPackageSlots();
+      const curFrValid = state.frames.find((f) => f.id === state.selectedFrameId);
+      const curFrMatchesPkg =
+        curFrValid &&
+        (!reqPkgSlotsFr || ((curFrValid.slots || []).length || Number(curFrValid.slot_count || 0)) === reqPkgSlotsFr);
+      if (!curFrMatchesPkg && state.frames.length) {
+        const matched = reqPkgSlotsFr
+          ? state.frames.find((f) => ((f.slots || []).length || Number(f.slot_count || 0)) === reqPkgSlotsFr)
+          : state.frames[0];
+        state.selectedFrameId = matched ? matched.id : null;
       }
-      const maxSlots = getRequiredSlotCount();
-      if (state.selectedPhotos.length > maxSlots) {
-        state.selectedPhotos = state.selectedPhotos.slice(0, maxSlots);
+      if (state.currentScreen === 7 && state.selectedFrameId) {
+        ensureSmartAutoFillSlots(getRequiredSlotCount());
       }
       renderFrames();
       renderPhotos();
@@ -3137,10 +3325,24 @@
       }
 
       const session = getSelectedSession();
-      if (session) {
+      if (session && Array.isArray(session.photos) && session.photos.length > 0) {
+        // Sync server photos into authoritative `state.capturedPhotos` without wiping local backup
+        const localDataUrls = new Map((state.capturedPhotos || []).map((p) => [p.filename, p.data_url || ""]));
+        state.capturedPhotos = session.photos.map((p) => ({
+          filename: p.filename,
+          url: p.url || "",
+          thumb_url: p.thumb_url || p.url || "",
+          data_url: localDataUrls.get(p.filename) || p.data_url || "",
+        }));
         const validSet = new Set(session.photos.map((p) => p.filename));
         state.selectedPhotos = state.selectedPhotos.filter((fn) => validSet.has(fn));
-      } else {
+        if (state.currentScreen === 7 && state.selectedPhotos.length === 0 && state.selectedFrameId) {
+          ensureSmartAutoFillSlots(getRequiredSlotCount());
+        } else {
+          persistSessionPhotosToStorage();
+        }
+      } else if (!state.capturedPhotos || state.capturedPhotos.length === 0) {
+        // Only clear selectedPhotos if we genuinely have 0 captured photos in BOTH server AND local memory!
         state.selectedPhotos = [];
       }
 
@@ -3309,7 +3511,9 @@
             const errBody = await res.json().catch(() => ({}));
             throw new Error(errBody.detail || "Không thể xóa ảnh");
           }
+          state.capturedPhotos = (state.capturedPhotos || []).filter((x) => x.filename !== p.filename);
           state.selectedPhotos = state.selectedPhotos.filter((x) => x !== p.filename);
+          persistSessionPhotosToStorage();
           await fetchSessions(false);
           showToast("🗑️ Đã xóa ảnh — bạn có thể chụp lại!");
         } catch (err) {
@@ -3368,6 +3572,7 @@
       state.selectedPhotos.push(filename);
     }
     state.swapSlotIndex = null;
+    persistSessionPhotosToStorage();
     renderPhotos();
     renderPreview();
   }
@@ -3378,6 +3583,7 @@
     const needed = getRequiredSlotCount();
     state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
     state.swapSlotIndex = null;
+    persistSessionPhotosToStorage();
     renderPhotos();
     renderPreview();
   });
@@ -3385,6 +3591,7 @@
   btnClearPick.addEventListener("click", () => {
     state.selectedPhotos = [];
     state.swapSlotIndex = null;
+    persistSessionPhotosToStorage();
     renderPhotos();
     renderPreview();
   });
@@ -3447,19 +3654,17 @@
         }
         const needed = state.selectedFrameId ? getRequiredSlotCount() : targetSlots;
         if (!state.selectedFrameId) {
-          state.selectedPhotos = [];
           goToScreen(7);
           showToast(`⚠️ Chưa có mẫu khung ${targetSlots} ô khả dụng — bạn có thể bấm "Đổi gói chụp".`);
-        } else if (capturedCount > needed) {
-          // Force explicit photo selection when captured photos exceed the frame's slots
-          state.selectedPhotos = [];
-          goToScreen(7);
-          openPhotoPickerModal();
-          showToast(`🖼️ Khung này có ${needed} ô — hãy chọn ${needed} tấm đẹp nhất trong ${capturedCount} ảnh đã chụp!`);
         } else {
-          state.selectedPhotos = curSession.photos.slice(0, needed).map((p) => p.filename);
+          // Smart auto-fill: NEVER wipe to 0/N when entering Screen 7! Preserve valid selection & auto-fill up to `needed`.
+          ensureSmartAutoFillSlots(needed);
           goToScreen(7);
-          showToast(`🔒 Đã khóa Camera! Đã mở các khung đúng ${needed} ô theo gói của bạn.`);
+          if (capturedCount > needed) {
+            showToast(`🔒 Đã tự xếp ${needed} ảnh vào khung — bạn có thể bấm "🖼️ Chọn ảnh vào khung" để đổi ảnh trong ${capturedCount} tấm đã chụp!`);
+          } else {
+            showToast(`🔒 Đã khóa Camera! Đã tự điền ${state.selectedPhotos.length}/${needed} ảnh vào khung.`);
+          }
         }
       } catch (err) {
         showToast("❌ " + ((err && err.message) || "Không thể chuyển sang bước chọn khung."));
@@ -4005,7 +4210,7 @@
 
     const photoMap = new Map();
     if (session) {
-      for (const p of session.photos) photoMap.set(p.filename, p.url);
+      for (const p of session.photos) photoMap.set(p.filename, p.url || p.data_url || "");
     }
 
     const photoPromises = frame.slots.map((_, idx) => {
@@ -4313,9 +4518,18 @@
       btnExport.textContent = `🔒 Thanh toán VietQR (${getEffectivePrice(frame).toLocaleString("vi-VN")}đ) để xuất`;
       return;
     }
-    if (count < needed) {
+    const reqPkgSlotsBtn = getRequiredPackageSlots();
+    if (reqPkgSlotsBtn > 0 && needed !== reqPkgSlotsBtn) {
       btnExport.disabled = true;
-      btnExport.textContent = `Chọn thêm ${needed - count} ảnh nữa (${count}/${needed})`;
+      btnExport.textContent = `Chọn khung đúng ${reqPkgSlotsBtn} ô theo gói`;
+      return;
+    }
+    if (count !== needed) {
+      btnExport.disabled = true;
+      btnExport.textContent =
+        count < needed
+          ? `Chọn thêm ${needed - count} ảnh nữa (${count}/${needed})`
+          : `Chỉ chọn đúng ${needed} ảnh (${count}/${needed})`;
       return;
     }
     btnExport.disabled = false;
@@ -4873,6 +5087,8 @@
         if (data.session) {
           state.boothSession = data.session;
         }
+        // Clean per-token sessionStorage backup right AFTER 200 OK so next customer never inherits old cache
+        clearAllStoredSessionPhotos();
         stopFrameSelectTimer();
         syncBoothStepperUI();
         showScreen8WithData(data);
