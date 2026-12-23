@@ -899,7 +899,38 @@ async def health_check():
 
 @app.get("/d/{export_id}", response_class=HTMLResponse)
 async def page_download(export_id: str):
-    return FileResponse(STATIC_DIR / "download.html")
+    """
+    Strictly look up `WHERE session_token = :token` (or exact `export_id = :token`) — NEVER fall back to latest!
+    Returns HTTP 404 with static `/static/img/smc-logo.png` when token does not exist, and always sends
+    `Cache-Control: no-store, max-age=0` so phones/Zalo never cache another person's QR page.
+    """
+    no_store_headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
+    bs, rec = _resolve_session_or_export(export_id, enforce_qr_expiry=False)
+    if not bs and not rec:
+        not_found_html = """<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Không tìm thấy mã QR — SMC Photobooth Studio</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#FAF9F6;color:#222;font-family:'Be Vietnam Pro',system-ui,sans-serif;padding:18px;}
+    .card{max-width:440px;width:100%;background:#fff;border:1px solid #EAE7E1;border-radius:20px;padding:28px 22px;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,0.06);}
+    .logo{width:72px;height:72px;object-fit:contain;border-radius:50%;margin:0 auto 12px;display:block;}
+    h1{margin:0 0 8px;font-size:20px;}
+    p{margin:0;color:#7A7670;font-size:14px;line-height:1.5;}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <img class="logo" src="/static/img/smc-logo.png" alt="SMC Logo" />
+    <h1>Không tìm thấy phiên chụp (404)</h1>
+    <p>Mã QR hoặc đường dẫn này không tồn tại hoặc đã bị xóa. Vui lòng kiểm tra lại mã QR đúng của bạn.</p>
+  </div>
+</body>
+</html>"""
+        return HTMLResponse(content=not_found_html, status_code=404, headers=no_store_headers)
+    return FileResponse(STATIC_DIR / "download.html", headers=no_store_headers)
 
 
 @app.get("/tether/{session_id}", response_class=HTMLResponse)
@@ -1947,7 +1978,9 @@ async def api_upload_photos(
         raise HTTPException(status_code=400, detail="Tối đa 20 ảnh mỗi lượt tải lên")
 
     bs = _assert_booth_session_capture_open(session_token=session_token, folder_id=session_id)
-    effective_sid = session_id or (bs["photo_folder_id"] if bs else None)
+    # STRICT TOKEN ISOLATION: When a BoothSession token is active, ALWAYS write into THAT token's isolated `Booth_{token}` folder
+    # (never let a stale frontend `session_id` from a previous customer hijack this session's folder!).
+    effective_sid = (bs["photo_folder_id"] if (bs and bs.get("photo_folder_id")) else None) or session_id
 
     if effective_sid and not _can_mutate_session(effective_sid, user):
         raise HTTPException(status_code=403, detail="Bạn không có quyền thêm ảnh vào phiên chụp này.")
@@ -2045,7 +2078,9 @@ async def api_camera_capture(
 ):
     """Save a single live webcam/selfie capture into the student's own active camera session."""
     bs = _assert_booth_session_capture_open(session_token=session_token, folder_id=session_id)
-    effective_sid = session_id or (bs["photo_folder_id"] if bs else None)
+    # STRICT TOKEN ISOLATION: When a BoothSession token is active, ALWAYS write into THAT token's isolated `Booth_{token}` folder
+    # (never let a stale frontend `session_id` from a previous customer hijack this session's folder!).
+    effective_sid = (bs["photo_folder_id"] if (bs and bs.get("photo_folder_id")) else None) or session_id
 
     if effective_sid and not _can_mutate_session(effective_sid, user):
         raise HTTPException(status_code=403, detail="Bạn không có quyền thêm ảnh vào phiên chụp này.")
@@ -2508,20 +2543,30 @@ def _decorate_packages(raw_packages: List[Dict[str, Any]], pricing_on: bool) -> 
 
 @app.get("/api/packages")
 def api_list_packages(request: Request):
-    """Public/customer endpoint: always returns fresh active (`is_active=True`) shoot packages from DB (no cache)."""
+    """Public/customer endpoint: always returns fresh active (`is_active=True`) shoot packages + matching frame counts (no cache)."""
     from fastapi.responses import JSONResponse
     pricing_on = get_pricing_enabled()
     user = _get_session_user(request)
     raw = list_db_packages(include_inactive=False)
     unlocked_pkgs = list_user_unlocked_package_ids(user["id"]) if user else []
+    slot_counts_map: Dict[int, int] = {}
+    for fr in list_db_frames():
+        sc = len(fr.get("slots") or []) or int(fr.get("slot_count") or 0)
+        if sc > 0:
+            slot_counts_map[sc] = slot_counts_map.get(sc, 0) + 1
+    decorated = _decorate_packages(raw, pricing_on)
+    for item in decorated:
+        req = int(item.get("shot_count") or item.get("shots") or 0)
+        item["required_slots"] = req
+        item["matching_frame_count"] = slot_counts_map.get(req, 0)
     return JSONResponse(
         content={
             "ok": True,
-            "packages": _decorate_packages(raw, pricing_on),
+            "packages": decorated,
             "pricing_enabled": pricing_on,
             "unlocked_package_ids": unlocked_pkgs,
         },
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
 
 
@@ -4239,10 +4284,15 @@ def _upload_session_video_to_drive_bg(
     if not raw_vid:
         return
 
-    # 1. Primary: Cloudinary video CDN (no eager transformations)
+    # 1. Primary: Cloudinary video CDN (isolated per token, overwrite=False, no eager transformations)
     if is_cloudinary_configured():
         try:
-            cv = upload_video_mp4_to_cloudinary(raw_vid, session_token, session_code=sess_code)
+            cv = upload_video_mp4_to_cloudinary(
+                raw_vid,
+                session_token,
+                session_code=sess_code,
+                session_token=session_token,
+            )
             if cv and cv.get("secure_url"):
                 set_booth_session_cloudinary(
                     session_token=session_token,
@@ -4440,9 +4490,13 @@ def _finalize_session_media_bg(
         if not cloud_img_url:
             try:
                 if lossless_png_bytes and len(lossless_png_bytes) > MIN_VALID_IMAGE_BYTES:
-                    ci = upload_export_image_to_cloudinary(lossless_png_bytes, export_id, session_code=sess_code_bg)
+                    ci = upload_export_image_to_cloudinary(
+                        lossless_png_bytes, export_id, session_code=sess_code_bg, session_token=session_token
+                    )
                 elif output_path and output_path.exists() and output_path.stat().st_size > MIN_VALID_IMAGE_BYTES:
-                    ci = upload_export_image_to_cloudinary(output_path.read_bytes(), export_id, session_code=sess_code_bg)
+                    ci = upload_export_image_to_cloudinary(
+                        output_path.read_bytes(), export_id, session_code=sess_code_bg, session_token=session_token
+                    )
                 else:
                     ci = None
                 if ci and ci.get("secure_url"):
@@ -4452,14 +4506,21 @@ def _finalize_session_media_bg(
                 pass
         try:
             if print_sheet_path and print_sheet_path.exists() and print_sheet_path.stat().st_size > MIN_VALID_IMAGE_BYTES:
-                cp = upload_export_image_to_cloudinary(print_sheet_path.read_bytes(), f"print2x_{export_id}", session_code=f"{sess_code_bg}_print2x")
+                cp = upload_export_image_to_cloudinary(
+                    print_sheet_path.read_bytes(),
+                    f"print2x_{export_id}",
+                    session_code=f"{sess_code_bg}_print2x",
+                    session_token=session_token,
+                )
                 if cp and cp.get("secure_url"):
                     cloud_ps_url = cp["secure_url"]
         except Exception:
             pass
         try:
             if gif_path and gif_path.exists() and gif_path.stat().st_size > 0:
-                cg = upload_export_gif_to_cloudinary(gif_path.read_bytes(), export_id, session_code=sess_code_bg)
+                cg = upload_export_gif_to_cloudinary(
+                    gif_path.read_bytes(), export_id, session_code=sess_code_bg, session_token=session_token
+                )
                 if cg and cg.get("secure_url"):
                     cloud_gif_url = cg["secure_url"]
         except Exception:
@@ -4467,7 +4528,9 @@ def _finalize_session_media_bg(
         if not cloud_mp4_url:
             try:
                 if mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0 and mp4_path.suffix.lower() in (".mp4", ".webm"):
-                    cm = upload_video_mp4_to_cloudinary(mp4_path.read_bytes(), f"exp_{export_id}", session_code=sess_code_bg)
+                    cm = upload_video_mp4_to_cloudinary(
+                        mp4_path.read_bytes(), f"exp_{export_id}", session_code=sess_code_bg, session_token=session_token
+                    )
                     if cm and cm.get("secure_url"):
                         cloud_mp4_url = cm["secure_url"]
                         cloud_mp4_pid = cm.get("public_id", "")
@@ -4558,7 +4621,14 @@ async def api_complete_booth_session(
     effective_frame_price = orig_frame_price if pricing_on else 0
     actor = user or admin
     actor_uid = str(actor["id"])
-    source_folder = (payload.session_id or bs["photo_folder_id"] or "").strip()
+    # STRICT TOKEN ISOLATION: Always prefer the folder bound to THIS session token (`bs["photo_folder_id"]`)
+    # so a stale client `session_id` from a previous customer can NEVER hijack this session's photos!
+    bound_folder = (bs.get("photo_folder_id") or "").strip()
+    cand_payload_folder = (payload.session_id or "").strip()
+    if bound_folder and (HOT_FOLDER_DIR / bound_folder).exists() and any((HOT_FOLDER_DIR / bound_folder).iterdir()):
+        source_folder = bound_folder
+    else:
+        source_folder = (cand_payload_folder or bound_folder).strip()
 
     if not _can_read_session(source_folder, user, admin):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ thư mục chụp này.")
@@ -4582,6 +4652,16 @@ async def api_complete_booth_session(
     add_watermark = bool(watermark_on and effective_frame_price == 0)
 
     needed = len(frame.get("slots", []))
+    # HARD PACKAGE <-> FRAME SLOT BINDING: Block mismatched slot counts (e.g. 3-shot package cannot use a 4-slot frame!)
+    if bs.get("package_id"):
+        pkg_meta = get_db_package(bs["package_id"])
+        req_slots = int((pkg_meta or {}).get("shot_count") or 0)
+        if req_slots > 0 and needed != req_slots:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Gói chụp của bạn yêu cầu đúng {req_slots} ảnh, không thể ghép vào khung {needed} ô! Vui lòng chọn đúng khung {req_slots} ô hoặc đổi gói chụp.",
+            )
+
     if len(payload.photos) < needed:
         raise HTTPException(
             status_code=400,
@@ -4719,6 +4799,7 @@ async def api_complete_booth_session(
                     lossless_png_bytes,
                     export_id,
                     sess_code_now,
+                    token,
                 ),
                 timeout=12.0,
             )
@@ -4742,7 +4823,7 @@ async def api_complete_booth_session(
                 "Primary Cloudinary composite upload failed (%s), falling back to Google Drive: %s", token, exc
             )
 
-        # Upload all raw session photos as JPEG ~90% (max 2 concurrent workers; per-photo try/except never breaks QR!)
+        # Upload all raw session photos as JPEG ~90% to `photobooth/exports/{token}/raw_{i}` (overwrite=False, max 2 concurrent)
         if all_raw_paths:
             try:
                 uploaded_raw_images = await asyncio.wait_for(
@@ -4751,6 +4832,7 @@ async def api_complete_booth_session(
                         all_raw_paths,
                         sess_code_now,
                         2,
+                        token,
                     ),
                     timeout=20.0,
                 )

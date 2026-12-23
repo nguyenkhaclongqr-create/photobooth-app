@@ -60,6 +60,7 @@
 
   // DOM: Visual Editor
   const editorModeTitle = document.getElementById("editorModeTitle");
+  const editorPackageSlotBadge = document.getElementById("editorPackageSlotBadge");
   const editorSizePill = document.getElementById("editorSizePill");
   const editorStage = document.getElementById("editorStage");
   const stageBgLayer = document.getElementById("stageBgLayer");
@@ -377,6 +378,10 @@
 
   function renderStage() {
     stageBgLayer.style.backgroundColor = state.showSamples ? state.bgColor : "transparent";
+    if (editorPackageSlotBadge) {
+      const holeCnt = Array.isArray(state.slots) ? state.slots.length : 0;
+      editorPackageSlotBadge.textContent = `📦 Áp dụng cho gói ${holeCnt} ảnh`;
+    }
 
     if (state.previewImageUrl) {
       stageFrameImg.src = state.previewImageUrl;
@@ -1137,8 +1142,9 @@
       const priceLabel = !state.pricingEnabled
         ? (origPrice > 0 ? `0đ (giá gốc ${origPrice.toLocaleString("vi-VN")}đ)` : "0đ (Free)")
         : (origPrice > 0 ? `${origPrice.toLocaleString("vi-VN")}đ` : "0đ (Free)");
+      const slotCnt = (fr.slots || []).length || Number(fr.slot_count || 0);
       const vidLabel = fr.includes_video ? " • +MP4" : "";
-      sub.textContent = `${(fr.slots || []).length} ô • ${priceLabel}${vidLabel} • ${badge}`;
+      sub.textContent = `Áp dụng cho gói ${slotCnt} ảnh • ${priceLabel}${vidLabel} • ${badge}`;
 
       const priceRow = document.createElement("div");
       priceRow.className = "frame-price-quick-row";

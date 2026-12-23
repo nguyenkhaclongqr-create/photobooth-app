@@ -855,7 +855,11 @@
     stopCamera();
 
     state.selectedPhotos = [];
+    state.selectedFrameId = null;
     state.cameraSessionId = null;
+    state.selectedSessionId = null;
+    state.boothToken = null;
+    state.boothSession = null;
     state.stickers = [];
     state.selectedStickerId = null;
     state.slotCrops = [];
@@ -935,11 +939,12 @@
       state.boothSession = data.session;
       state.boothToken = data.session.session_token;
       state.captureEnded = false;
+      state.selectedPhotos = [];
+      state.selectedFrameId = null;
+      state.s8CompletedData = null;
       saveActiveBoothToken(state.boothToken);
-      if (data.session.photo_folder_id) {
-        state.cameraSessionId = data.session.photo_folder_id;
-        state.selectedSessionId = data.session.photo_folder_id;
-      }
+      state.cameraSessionId = data.session.photo_folder_id || null;
+      state.selectedSessionId = data.session.photo_folder_id || null;
       syncBoothStepperUI();
       console.log("[Kiosk] ensureBoothSessionToken: ready", state.boothToken);
       return state.boothToken;
@@ -1383,12 +1388,53 @@
     }, 1000);
   }
 
-  function applySelectedPackage(pkg, notify = false) {
-    if (!pkg) return;
+  function getRequiredPackageSlots() {
+    const pkg = getSelectedPackage();
+    const n = Number((pkg && (pkg.required_slots || pkg.shot_count || pkg.shots)) || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function countMatchingFramesForSlots(slotCount) {
+    const req = Number(slotCount || 0);
+    if (!req) return state.frames.length;
+    if (Array.isArray(state.frames) && state.frames.length > 0) {
+      return state.frames.filter((f) => ((f.slots || []).length || Number(f.slot_count || 0)) === req).length;
+    }
+    const pkg = state.packages.find((p) => Number(p.shot_count || p.shots || 0) === req);
+    if (pkg && pkg.matching_frame_count !== undefined) return Number(pkg.matching_frame_count || 0);
+    return 0;
+  }
+
+  function applySelectedPackage(pkg, notify = false, forceReset = false) {
+    if (!pkg) return false;
+    const prevPkg = state.packages.find((p) => p.id === state.selectedPackageId) || null;
+    const prevSlots = Number((prevPkg && (prevPkg.shot_count || prevPkg.shots)) || 0);
+    const nextSlots = Number(pkg.shot_count || pkg.shots || 0);
+    const slotsChanged = Boolean(prevSlots && nextSlots && prevSlots !== nextSlots);
+
+    if (slotsChanged && !forceReset) {
+      const curSess = getSelectedSession();
+      const capturedCnt = curSess && Array.isArray(curSess.photos) ? curSess.photos.length : 0;
+      if (capturedCnt > 0) {
+        const ok = window.confirm(
+          `Đổi từ gói ${prevSlots} ảnh sang gói ${nextSlots} ảnh sẽ đặt lại ${capturedCnt} ảnh đã chụp và mẫu khung hiện tại. Bạn có chắc muốn đổi gói không?`
+        );
+        if (!ok) return false;
+      }
+    }
+
     state.selectedPackageId = pkg.id;
     stopPackageSessionTimer();
     state.pkgTimeLeftSec = pkg.shoot_duration_sec;
     state.pkgShotsTaken = 0;
+
+    if (slotsChanged) {
+      state.selectedFrameId = null;
+      state.selectedPhotos = [];
+      state.swapSlotIndex = null;
+      state.activeCropSlotIdx = -1;
+      state.slotCrops = [];
+    }
 
     // Sync per-shot countdown timer to package setting
     const perShot = Math.max(0, Number(pkg.countdown_per_shot_sec || 0));
@@ -1404,10 +1450,13 @@
 
     updatePackageTimerUI();
     renderPackages();
+    renderFrames();
+    renderPhotos();
     updatePackageCheckoutBar();
     if (notify) {
       showToast(`📦 Đã chọn ${pkg.name} — Tổng giờ ${formatMMSS(pkg.shoot_duration_sec)}, đếm ngược ${perShot}s/tấm!`);
     }
+    return true;
   }
 
   if (btnStartPkgTimer) {
@@ -1451,10 +1500,21 @@
         state.unlockedPackageIds = new Set(data.unlocked_package_ids);
       }
       const existing = state.packages.find((p) => p.id === state.selectedPackageId);
-      if (!existing && state.packages.length) {
-        // Default select Gói Chuẩn (4 ảnh) or first package
-        const defPkg = state.packages.find((p) => p.id === "pkg_standard") || state.packages[0];
-        applySelectedPackage(defPkg, false);
+      const isAvailable = (p) => {
+        if (!p) return false;
+        const cnt = p.matching_frame_count !== undefined
+          ? Number(p.matching_frame_count)
+          : countMatchingFramesForSlots(p.shot_count || p.shots);
+        return cnt > 0;
+      };
+      if ((!existing || !isAvailable(existing)) && state.packages.length) {
+        // Default select Gói Chuẩn (4 ảnh) or first package that has >= 1 matching frame
+        const availablePkgs = state.packages.filter(isAvailable);
+        const defPkg =
+          availablePkgs.find((p) => p.id === "pkg_standard") ||
+          availablePkgs[0] ||
+          state.packages[0];
+        applySelectedPackage(defPkg, false, true);
       } else if (existing) {
         // Sync updated countdown / duration if not currently ticking
         if (!state.pkgTimerRunning) {
@@ -1613,10 +1673,19 @@
       const isSelected = pkg.id === state.selectedPackageId;
       const locked = isPackageLocked(pkg);
       const effPrice = getPackageEffectivePrice(pkg);
+      const reqSlots = Number(pkg.shot_count || pkg.shots || 0);
+      const matchCount = pkg.matching_frame_count !== undefined
+        ? Number(pkg.matching_frame_count)
+        : countMatchingFramesForSlots(reqSlots);
+      const hasMatchingFrames = matchCount > 0;
 
       const card = document.createElement("button");
       card.type = "button";
-      card.className = "package-card" + (isSelected ? " active" : "");
+      card.disabled = !hasMatchingFrames;
+      card.className =
+        "package-card" +
+        (isSelected && hasMatchingFrames ? " active" : "") +
+        (!hasMatchingFrames ? " pkg-unavailable" : "");
 
       const topRow = document.createElement("div");
       topRow.className = "package-card-top";
@@ -1626,7 +1695,10 @@
       title.textContent = pkg.name;
 
       const badge = document.createElement("span");
-      if (!state.pricingEnabled || effPrice <= 0) {
+      if (!hasMatchingFrames) {
+        badge.className = "frame-price-badge paid";
+        badge.textContent = `⚠️ Chưa có khung ${reqSlots} ô`;
+      } else if (!state.pricingEnabled || effPrice <= 0) {
         badge.className = "frame-price-badge unlocked";
         badge.textContent = "✨ FREE";
       } else if (!locked) {
@@ -1650,15 +1722,24 @@
       const spCd = document.createElement("span");
       spCd.className = "pkg-spec-pill";
       spCd.textContent = `⏳ ${pkg.countdown_per_shot_sec}s/tấm`;
-      specs.append(spShots, spDur, spCd);
+      const spFrames = document.createElement("span");
+      spFrames.className = "pkg-spec-pill";
+      spFrames.textContent = hasMatchingFrames ? `🖼️ ${matchCount} khung` : "🖼️ 0 khung";
+      specs.append(spShots, spDur, spCd, spFrames);
 
       const desc = document.createElement("div");
       desc.className = "package-card-desc";
-      desc.textContent = pkg.description || "";
+      desc.textContent = hasMatchingFrames
+        ? (pkg.description || "")
+        : `Hiện chưa có mẫu khung ${reqSlots} ô khả dụng. Vui lòng chọn gói khác.`;
 
       card.append(topRow, specs, desc);
 
       card.addEventListener("click", () => {
+        if (!hasMatchingFrames) {
+          showToast(`⚠️ Chưa có mẫu khung ${reqSlots} ô — vui lòng chọn gói khác!`);
+          return;
+        }
         if (state.captureEnded) {
           showToast("🔒 Phiên chụp đã kết thúc, không thể đổi gói chụp.");
           return;
@@ -2977,15 +3058,23 @@
       const data = await res.json();
       state.sessions = data.sessions || [];
 
-      const newestId = state.sessions.length ? state.sessions[0].id : null;
-      const currentExists = state.sessions.some((s) => s.id === state.selectedSessionId);
-
-      if (!currentExists) {
-        state.selectedSessionId = newestId;
-        state.selectedPhotos = [];
-      } else if (autoSelectNewest && newestId && newestId !== prevNewest && !state.cameraSessionId) {
-        state.selectedSessionId = newestId;
-        state.selectedPhotos = [];
+      // STRICT SESSION ISOLATION: When a BoothSession token is active, NEVER fall back to
+      // `state.sessions[0]` (a previous customer's folder!). Bind strictly to this token's `photo_folder_id`.
+      const boundFolderId =
+        (state.boothSession && state.boothSession.photo_folder_id) || state.cameraSessionId || "";
+      if (state.boothToken && boundFolderId) {
+        state.selectedSessionId = boundFolderId;
+        state.cameraSessionId = boundFolderId;
+      } else {
+        const newestId = state.sessions.length ? state.sessions[0].id : null;
+        const currentExists = state.sessions.some((s) => s.id === state.selectedSessionId);
+        if (!currentExists) {
+          state.selectedSessionId = newestId;
+          state.selectedPhotos = [];
+        } else if (autoSelectNewest && newestId && newestId !== prevNewest && !state.cameraSessionId) {
+          state.selectedSessionId = newestId;
+          state.selectedPhotos = [];
+        }
       }
 
       const session = getSelectedSession();
@@ -3284,15 +3373,25 @@
         syncBoothStepperUI();
         startFrameSelectTimer();
 
-        // Auto-match a frame whose slot count equals the captured photo count (e.g. 5 shots -> 5-slot frame)
-        // so we NEVER trap a 5-photo session inside default 2-slot frame[0]!
+        // HARD PACKAGE <-> FRAME BINDING: Pick ONLY a frame matching `required_slots` (from chosen package)
         const capturedCount = curSession.photos.length;
-        const bestFr = findBestFrameForPhotoCount(capturedCount);
-        if (bestFr && bestFr.id) {
-          state.selectedFrameId = bestFr.id;
+        const reqPkgSlots = getRequiredPackageSlots();
+        const targetSlots = reqPkgSlots || capturedCount;
+        const exactMatchFrames = state.frames.filter(
+          (f) => ((f.slots || []).length || Number(f.slot_count || 0)) === targetSlots
+        );
+        const unlockedExact = exactMatchFrames.find((f) => !isFrameLocked(f)) || exactMatchFrames[0] || null;
+        if (unlockedExact && unlockedExact.id) {
+          state.selectedFrameId = unlockedExact.id;
+        } else {
+          state.selectedFrameId = null;
         }
-        const needed = getRequiredSlotCount();
-        if (capturedCount > needed) {
+        const needed = state.selectedFrameId ? getRequiredSlotCount() : targetSlots;
+        if (!state.selectedFrameId) {
+          state.selectedPhotos = [];
+          goToScreen(7);
+          showToast(`⚠️ Chưa có mẫu khung ${targetSlots} ô khả dụng — bạn có thể bấm "Đổi gói chụp".`);
+        } else if (capturedCount > needed) {
           // Force explicit photo selection when captured photos exceed the frame's slots
           state.selectedPhotos = [];
           goToScreen(7);
@@ -3301,7 +3400,7 @@
         } else {
           state.selectedPhotos = curSession.photos.slice(0, needed).map((p) => p.filename);
           goToScreen(7);
-          showToast(`🔒 Đã khóa Camera! Đã tự chọn khung ${needed} ô khớp ${capturedCount} ảnh của bạn.`);
+          showToast(`🔒 Đã khóa Camera! Đã mở các khung đúng ${needed} ô theo gói của bạn.`);
         }
       } catch (err) {
         showToast("❌ " + ((err && err.message) || "Không thể chuyển sang bước chọn khung."));
@@ -3325,8 +3424,16 @@
   });
 
   function renderFrames() {
-    const counts = { all: state.frames.length, daily: 0, christmas: 0, tet: 0, mid_autumn: 0 };
-    state.frames.forEach((f) => {
+    const reqSlots = getRequiredPackageSlots();
+    const isSlotMatch = (f) => {
+      if (!reqSlots) return true;
+      const sc = (f.slots || []).length || Number(f.slot_count || 0);
+      return sc === reqSlots;
+    };
+
+    const allMatching = state.frames.filter(isSlotMatch);
+    const counts = { all: allMatching.length, daily: 0, christmas: 0, tet: 0, mid_autumn: 0 };
+    allMatching.forEach((f) => {
       const c = f.category || "daily";
       if (counts[c] !== undefined) counts[c] += 1;
     });
@@ -3337,29 +3444,64 @@
       btn.textContent = `${label} (${counts[cat] || 0})`;
     });
 
-    const filteredFrames =
+    const catFrames =
       state.selectedCategory === "all"
         ? state.frames
         : state.frames.filter((f) => (f.category || "daily") === state.selectedCategory);
+    // Matching frames for the chosen package FIRST, mismatched frames dimmed & locked below
+    const matchingInCat = catFrames.filter(isSlotMatch);
+    const mismatchedInCat = reqSlots ? catFrames.filter((f) => !isSlotMatch(f)) : [];
+    const orderedFrames = [...matchingInCat, ...mismatchedInCat];
 
-    frameCountPill.textContent =
-      state.selectedCategory === "all"
-        ? `${state.frames.length} mẫu khung`
-        : `${filteredFrames.length} mẫu (${CATEGORY_LABELS[state.selectedCategory] || ""})`;
+    frameCountPill.textContent = reqSlots
+      ? `Gói ${reqSlots} ảnh • ${matchingInCat.length} khung khớp`
+      : state.selectedCategory === "all"
+      ? `${state.frames.length} mẫu khung`
+      : `${catFrames.length} mẫu (${CATEGORY_LABELS[state.selectedCategory] || ""})`;
 
     frameGrid.replaceChildren();
-    if (!filteredFrames.length) {
+    if (reqSlots > 0 && allMatching.length === 0) {
+      const box = document.createElement("div");
+      box.className = "frame-empty-switch-pkg";
+      const msg = document.createElement("div");
+      msg.style.fontWeight = "700";
+      msg.style.marginBottom = "8px";
+      msg.textContent = `⚠️ Hiện chưa có mẫu khung nào đúng ${reqSlots} ô cho gói bạn chọn.`;
+      const swBtn = document.createElement("button");
+      swBtn.type = "button";
+      swBtn.className = "btn btn-primary btn-sm";
+      swBtn.textContent = "🔄 Đổi gói chụp";
+      swBtn.addEventListener("click", () => {
+        state.captureEnded = false;
+        state.selectedFrameId = null;
+        goToScreen(3);
+      });
+      box.append(msg, swBtn);
+      frameGrid.appendChild(box);
+      return;
+    }
+
+    if (!orderedFrames.length) {
       frameGrid.appendChild(createEmptyState("Chưa có mẫu khung nào trong chủ đề này", ""));
       return;
     }
 
-    filteredFrames.forEach((fr) => {
-      const active = fr.id === state.selectedFrameId;
+    orderedFrames.forEach((fr) => {
+      const slotCnt = (fr.slots || []).length || Number(fr.slot_count || 0);
+      const slotMismatch = reqSlots > 0 && slotCnt !== reqSlots;
+      const active = !slotMismatch && fr.id === state.selectedFrameId;
       const locked = isFrameLocked(fr);
       const effPrice = getEffectivePrice(fr);
 
       const card = document.createElement("div");
-      card.className = "frame-card" + (active ? " active" : "");
+      card.className =
+        "frame-card" +
+        (active ? " active" : "") +
+        (slotMismatch ? " frame-slot-mismatch" : "");
+      if (slotMismatch) {
+        card.setAttribute("aria-disabled", "true");
+        card.title = `Khung ${slotCnt} ô chỉ áp dụng cho gói ${slotCnt} ảnh (gói hiện tại: ${reqSlots} ảnh)`;
+      }
 
       const wrap = document.createElement("div");
       wrap.className = "frame-thumb-wrap";
@@ -3379,15 +3521,14 @@
       const catName = CATEGORY_LABELS[fr.category || "daily"] || "Ngày thường";
       const isStrip = fr.format_type === "strip_2x6" || Number(fr.width || 1200) <= 700;
       const sizeTxt = isStrip ? "600×1800" : "1200×1800";
-      const slotCnt = (fr.slots || []).length;
       sub.textContent = `${slotCnt} ô ảnh • ${sizeTxt} • ${catName}`;
 
-      const curSessForBadge = getSelectedSession();
-      const capCntForBadge = curSessForBadge && Array.isArray(curSessForBadge.photos) ? curSessForBadge.photos.length : 0;
-
       const pBadge = document.createElement("div");
-      if (!state.pricingEnabled) {
-        // Paid Mode OFF: ALL frames display calm green FREE / Miễn phí badge and unlock immediately
+      if (slotMismatch) {
+        pBadge.className = "frame-price-badge paid";
+        pBadge.textContent = `🔒 Dành cho gói ${slotCnt} ảnh`;
+      } else if (!state.pricingEnabled) {
+        // Paid Mode OFF: ALL matching frames display calm green FREE / Miễn phí badge and unlock immediately
         pBadge.className = "frame-price-badge unlocked";
         pBadge.textContent = "FREE • Miễn phí";
       } else if (effPrice <= 0) {
@@ -3402,14 +3543,18 @@
       }
 
       card.append(wrap, title, sub, pBadge);
-      if (capCntForBadge > 0 && slotCnt === capCntForBadge) {
+      if (reqSlots > 0 && slotCnt === reqSlots) {
         const matchTag = document.createElement("div");
         matchTag.className = "frame-match-badge";
-        matchTag.textContent = `✨ Khớp ${capCntForBadge} ảnh bạn chụp`;
+        matchTag.textContent = `✨ Áp dụng cho gói ${reqSlots} ảnh`;
         card.appendChild(matchTag);
       }
 
       card.addEventListener("click", () => {
+        if (slotMismatch) {
+          showToast(`⚠️ Gói của bạn là ${reqSlots} ảnh — chỉ chọn được khung đúng ${reqSlots} ô!`);
+          return;
+        }
         if (locked) {
           openVietqrForFrame(fr);
           return;
@@ -4597,6 +4742,11 @@
         return;
       }
       const needed = getRequiredSlotCount();
+      const reqPkgSlots = getRequiredPackageSlots();
+      if (reqPkgSlots > 0 && frame && needed !== reqPkgSlots) {
+        showToast(`⚠️ Gói của bạn là ${reqPkgSlots} ảnh — không thể xuất khung ${needed} ô! Hãy chọn đúng khung ${reqPkgSlots} ô.`);
+        return;
+      }
       if (!frame || !session || state.selectedPhotos.length < needed) {
         showToast(`⚠️ Vui lòng chọn đủ ${needed} ảnh trước khi ghép khung!`);
         return;

@@ -2820,6 +2820,31 @@ code {
   transform: scale(0.98);
 }
 
+/* Hard Package <-> Frame Slot Binding Styles */
+.package-card.pkg-unavailable {
+  opacity: 0.48;
+  cursor: not-allowed;
+  filter: grayscale(0.35);
+}
+.frame-card.frame-slot-mismatch {
+  opacity: 0.42;
+  cursor: not-allowed;
+  filter: grayscale(0.45);
+}
+.frame-card.frame-slot-mismatch:hover {
+  transform: none;
+  border-color: var(--border);
+}
+.frame-empty-switch-pkg {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 20px 16px;
+  border-radius: 14px;
+  background: #FFFBEB;
+  border: 1px solid #FDE68A;
+  color: #92400E;
+}
+
 /* Print mode */
 @media print {
   body * {

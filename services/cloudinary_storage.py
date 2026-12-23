@@ -172,14 +172,21 @@ def destroy_cloudinary_asset(public_id: str, resource_type: str = "image") -> bo
         return False
 
 
+def _safe_token_slug(token_or_id: str, fallback: str = "export") -> str:
+    """Sanitize unique session token for use in isolated Cloudinary folder paths (`photobooth/exports/{token}/...`)."""
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", (token_or_id or "").strip())[:64]
+    return clean or f"{fallback}_{uuid.uuid4().hex[:12]}"
+
+
 def upload_export_image_to_cloudinary(
     raw_bytes: bytes,
     export_id: str,
     session_code: str = "",
+    session_token: str = "",
 ) -> Optional[Dict[str, str]]:
     """
-    Validate magic bytes (PNG/JPEG) + size > 1024B, then upload directly to `photobooth/exports`
-    with NO eager transformations (saves Free-tier credits).
+    Validate magic bytes (PNG/JPEG) + size > 1024B, then upload directly to
+    `photobooth/exports/{token}/final` with `overwrite=False` & NO eager transformations.
     Returns `{'secure_url': ..., 'public_id': ...}` or `None` on invalid bytes / config / network error.
     """
     if not is_cloudinary_configured():
@@ -190,15 +197,18 @@ def upload_export_image_to_cloudinary(
         return None
     try:
         _configure_cloudinary()
-        prefix = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or export_id).strip())[:32] or "export"
-        safe_slug = f"{prefix}_final_{uuid.uuid4().hex[:6]}"
+        tok_slug = _safe_token_slug(session_token or export_id, fallback="export")
+        folder = f"photobooth/exports/{tok_slug}"
+        # Unique per-token public_id (`final` or `print2x`) with overwrite=False so no session can ever overwrite another
+        pub_id = "print2x" if str(export_id).startswith("print2x_") else "final"
         result = cloudinary.uploader.upload(
             BytesIO(raw_bytes),
-            folder="photobooth/exports",
-            public_id=safe_slug,
+            folder=folder,
+            public_id=pub_id,
             resource_type="image",
             format=fmt,
-            overwrite=True,
+            overwrite=False,
+            unique_filename=False,
         )
         secure_url = result.get("secure_url")
         public_id = result.get("public_id")
@@ -210,21 +220,26 @@ def upload_export_image_to_cloudinary(
         return None
 
 
-def upload_export_gif_to_cloudinary(raw_bytes: bytes, export_id: str, session_code: str = "") -> Optional[Dict[str, str]]:
-    """Upload the composed Boomerang GIF (> 0 bytes) to `photobooth/exports` without eager transformations."""
+def upload_export_gif_to_cloudinary(
+    raw_bytes: bytes,
+    export_id: str,
+    session_code: str = "",
+    session_token: str = "",
+) -> Optional[Dict[str, str]]:
+    """Upload the composed Boomerang GIF (> 0 bytes) to `photobooth/exports/{token}/gif` with overwrite=False."""
     if not raw_bytes or len(raw_bytes) <= 0 or not is_cloudinary_configured():
         return None
     try:
         _configure_cloudinary()
-        prefix = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or export_id).strip())[:32] or "boomerang"
-        safe_slug = f"{prefix}_gif_{uuid.uuid4().hex[:6]}"
+        tok_slug = _safe_token_slug(session_token or export_id, fallback="gif")
         result = cloudinary.uploader.upload(
             BytesIO(raw_bytes),
-            folder="photobooth/exports",
-            public_id=safe_slug,
+            folder=f"photobooth/exports/{tok_slug}",
+            public_id="gif",
             resource_type="image",
             format="gif",
-            overwrite=True,
+            overwrite=False,
+            unique_filename=False,
         )
         secure_url = result.get("secure_url")
         public_id = result.get("public_id")
@@ -240,24 +255,25 @@ def upload_video_mp4_to_cloudinary(
     raw_bytes: bytes,
     session_id: str,
     session_code: str = "",
+    session_token: str = "",
 ) -> Optional[Dict[str, str]]:
     """
-    Upload a non-empty video (> 0 bytes, MP4/WebM) to Cloudinary (`photobooth/exports`, `resource_type='video'`)
-    with NO eager transformations to preserve Free credits.
+    Upload a non-empty video (> 0 bytes, MP4/WebM) to Cloudinary (`photobooth/exports/{token}/video`, `resource_type='video'`)
+    with `overwrite=False` and NO eager transformations to preserve Free credits.
     Returns `{'secure_url': ..., 'public_id': ...}` or `None` on empty/unconfigured/error.
     """
     if not raw_bytes or len(raw_bytes) <= 0 or not is_cloudinary_configured():
         return None
     try:
         _configure_cloudinary()
-        prefix = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or session_id).strip())[:32] or "video"
-        safe_slug = f"{prefix}_video_{uuid.uuid4().hex[:6]}"
+        tok_slug = _safe_token_slug(session_token or session_id, fallback="video")
         result = cloudinary.uploader.upload(
             BytesIO(raw_bytes),
-            folder="photobooth/exports",
-            public_id=safe_slug,
+            folder=f"photobooth/exports/{tok_slug}",
+            public_id="video",
             resource_type="video",
-            overwrite=True,
+            overwrite=False,
+            unique_filename=False,
         )
         secure_url = result.get("secure_url")
         public_id = result.get("public_id")
@@ -295,10 +311,11 @@ def upload_raw_photo_to_cloudinary(
     file_path: Path,
     session_code: str,
     index: int,
+    session_token: str = "",
 ) -> Optional[Dict[str, Any]]:
     """
-    Encode one raw photo to JPEG 90% and upload directly to `photobooth/exports/{session_code}/raw`
-    with NO eager transformations. Wrapped in try/except so a single failure never harms the session.
+    Encode one raw photo to JPEG 90% and upload directly to `photobooth/exports/{token}/raw_{i}`
+    with `overwrite=False` and NO eager transformations. Wrapped in try/except so a single failure never harms the session.
     """
     if not is_cloudinary_configured():
         return None
@@ -307,16 +324,18 @@ def upload_raw_photo_to_cloudinary(
         if not jpeg_bytes:
             return None
         _configure_cloudinary()
-        safe_code = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or "SESSION").strip())[:32] or "SESSION"
-        folder = f"photobooth/exports/{safe_code}/raw"
-        slug = f"raw_{index:02d}_{uuid.uuid4().hex[:6]}"
+        tok_slug = _safe_token_slug(session_token or session_code, fallback="session")
+        safe_code = re.sub(r"[^A-Za-z0-9_-]", "", (session_code or tok_slug[:6].upper()).strip())[:32] or "PB"
+        folder = f"photobooth/exports/{tok_slug}"
+        slug = f"raw_{index}"
         result = cloudinary.uploader.upload(
             BytesIO(jpeg_bytes),
             folder=folder,
             public_id=slug,
             resource_type="image",
             format="jpg",
-            overwrite=True,
+            overwrite=False,
+            unique_filename=False,
         )
         secure_url = result.get("secure_url")
         public_id = result.get("public_id")
@@ -329,7 +348,7 @@ def upload_raw_photo_to_cloudinary(
             "filename": f"{safe_code}_raw_{index:02d}.jpg",
         }
     except Exception as exc:
-        logger.warning("Cloudinary raw photo upload failed (code=%s, idx=%d): %s", session_code, index, exc)
+        logger.warning("Cloudinary raw photo upload failed (token=%s, idx=%d): %s", session_token or session_code, index, exc)
         return None
 
 
@@ -337,10 +356,11 @@ def upload_raw_photos_batch_to_cloudinary(
     photo_paths: List[Path],
     session_code: str,
     max_workers: int = 2,
+    session_token: str = "",
 ) -> List[Dict[str, Any]]:
     """
-    Upload all raw session photos to Cloudinary `photobooth/exports/{session_code}/raw`
-    with bounded concurrency (max 2-3 workers to protect 512MB RAM and avoid timeouts).
+    Upload all raw session photos to Cloudinary `photobooth/exports/{token}/raw_{i}`
+    with bounded concurrency (max 2-3 workers to protect 512MB RAM and avoid timeouts) and `overwrite=False`.
     Each photo is independently guarded by try/except so one failure never breaks the session or QR.
     """
     if not photo_paths or not is_cloudinary_configured():
@@ -361,7 +381,7 @@ def upload_raw_photos_batch_to_cloudinary(
     results_by_idx: Dict[int, Dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=capped_workers) as pool:
         future_map = {
-            pool.submit(upload_raw_photo_to_cloudinary, p, session_code, idx): idx
+            pool.submit(upload_raw_photo_to_cloudinary, p, session_code, idx, session_token): idx
             for idx, p in enumerate(dedup_paths, start=1)
         }
         for fut in as_completed(future_map):
@@ -371,7 +391,7 @@ def upload_raw_photos_batch_to_cloudinary(
                 if item and item.get("secure_url"):
                     results_by_idx[idx] = item
             except Exception as exc:
-                logger.warning("Raw photo worker failed (code=%s, idx=%d): %s", session_code, idx, exc)
+                logger.warning("Raw photo worker failed (token=%s, idx=%d): %s", session_token or session_code, idx, exc)
 
     gc.collect()
     return [results_by_idx[i] for i in sorted(results_by_idx.keys())]

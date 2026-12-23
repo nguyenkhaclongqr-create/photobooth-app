@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261223a" />
-  <link rel="stylesheet" href="/static/css/admin.css?v=20261223a" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261223b" />
+  <link rel="stylesheet" href="/static/css/admin.css?v=20261223b" />
 </head>
 <body>
   <!-- ADMIN LOGIN GATE (Hidden once authenticated as role == 'admin') -->
@@ -194,7 +194,10 @@
           <!-- Right: Controls & Slot Inspector -->
           <div>
             <div class="form-group">
-              <label class="form-label" for="frameNameInput">1. Tên mẫu khung</label>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+                <label class="form-label" for="frameNameInput" style="margin:0;">1. Tên mẫu khung</label>
+                <span class="pill ready" id="editorPackageSlotBadge" style="font-size:12px;">📦 Áp dụng cho gói 0 ảnh</span>
+              </div>
               <input class="form-input" id="frameNameInput" type="text" placeholder="Ví dụ: Khung Tiệc Sinh Nhật 4 Ô..." />
             </div>
 
@@ -724,6 +727,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/admin.js?v=20261223a"></script>
+  <script src="/static/js/admin.js?v=20261223b"></script>
 </body>
 </html>

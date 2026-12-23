@@ -397,6 +397,24 @@ def init_db() -> None:
     except Exception as exc:
         mig_log.warning("Database inspection/migration warning: %s", exc)
 
+    # Sync `frames.slot_count` with actual `len(slots_json)` for all existing frames (fixes stale DEFAULT 4)
+    try:
+        with SessionLocal() as db:
+            changed = 0
+            for fr in db.query(Frame).all():
+                try:
+                    parsed = json.loads(fr.slots_json) if fr.slots_json else []
+                except Exception:
+                    parsed = []
+                actual = len(parsed) if isinstance(parsed, list) and len(parsed) > 0 else int(fr.slot_count or 4)
+                if fr.slot_count != actual:
+                    fr.slot_count = actual
+                    changed += 1
+            if changed:
+                db.commit()
+    except Exception as exc:
+        mig_log.warning("Frame slot_count sync warning: %s", exc)
+
 
 # ---------- Password Hashing (bcrypt) ----------
 
@@ -726,7 +744,8 @@ def _frame_to_dict(fr: Frame) -> Dict[str, Any]:
         display_url = raw_url
 
     price_val = max(0, int(fr.price or 0))
-    slot_cnt = int(fr.slot_count or len(slots) or 4)
+    # Always trust actual parsed hole count over stale DB default `4`
+    slot_cnt = len(slots) if len(slots) > 0 else int(fr.slot_count or 4)
     cat_val = normalize_frame_category(getattr(fr, "category", "daily"))
     w_val = int(fr.width or 1200)
     h_val = int(fr.height or 1800)
@@ -2424,15 +2443,15 @@ def create_booth_session(user_id: Optional[str] = None) -> Dict[str, Any]:
     with SessionLocal() as db:
         token = ""
         for _ in range(20):
-            cand = _secrets.token_hex(6)  # 12 unpredictable hex chars
+            cand = _secrets.token_hex(12)  # 24 cryptographically unique hex chars (96-bit)
             if not db.query(BoothSession).filter(BoothSession.session_token == cand).first():
                 token = cand
                 break
         if not token:
-            token = uuid.uuid4().hex[:12]
+            token = uuid.uuid4().hex
         folder_id = f"Booth_{token}"
         row = BoothSession(
-            id=f"bs_{uuid.uuid4().hex[:12]}",
+            id=f"bs_{uuid.uuid4().hex[:16]}",
             session_token=token,
             status="created",
             user_id=(user_id or "").strip() or None,
