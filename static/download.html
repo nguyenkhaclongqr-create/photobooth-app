@@ -504,7 +504,7 @@
         // Prominent iOS / Zalo / FB In-App Browser save tip right below the photo
         const iosHint = document.createElement("div");
         iosHint.className = "ios-save-hint";
-        iosHint.textContent = '📱 Trên iPhone / Zalo / FB: nhấn giữ trực tiếp vào ảnh → chọn "Lưu vào Ảnh"';
+        iosHint.textContent = '📱 Trên iPhone / Zalo: nhấn giữ ảnh → Lưu vào Ảnh, hoặc chọn Mở bằng Safari / Chrome';
         content.appendChild(iosHint);
 
         const dlLink = document.createElement("a");
@@ -512,6 +512,11 @@
         dlLink.href = "#";
         dlLink.textContent = "⬇️ Tải ảnh gốc siêu nét";
         content.appendChild(dlLink);
+
+        const zaloDlTip = document.createElement("div");
+        zaloDlTip.style.cssText = "font-size:12px; color:#7A7670; margin:6px 0 12px; line-height:1.45;";
+        zaloDlTip.textContent = "Trên iPhone / Zalo: nhấn giữ ảnh → Lưu vào Ảnh, hoặc chọn Mở bằng Safari / Chrome";
+        content.appendChild(zaloDlTip);
 
         function applyImageStatusUI(d) {
           const st = String(d.image_status || (d.image_ready === false ? "expired" : "ready")).toLowerCase();
@@ -603,16 +608,31 @@
           });
         }
 
+        function renderVideoFailedNotice() {
+          vidSlot.replaceChildren();
+          tabsSlot.replaceChildren();
+          videoStageSlot.replaceChildren();
+          const note = document.createElement("div");
+          note.className = "ios-save-hint";
+          note.style.cssText = "margin:8px 0 12px; background:#F8FAFC; border-color:#E2E8F0; color:#475569;";
+          note.textContent = "ℹ️ Video chưa kịp tạo, bạn vẫn tải đủ ảnh gốc bên trên";
+          vidSlot.appendChild(note);
+        }
+
         function renderMediaAndVideoState(d) {
           vidSlot.replaceChildren();
           const vStatus = String(d.video_status || "").toLowerCase();
+          const vUploadStatus = String(
+            d.video_upload_status ||
+              (vStatus === "ready" ? "done" : (vStatus === "processing" ? "uploading" : "failed"))
+          ).toLowerCase();
           const vMime = String(d.video_mime_type || "").toLowerCase();
-          const vStream = safeUrl(d.video_stream_url || d.process_video_url || d.gif_url);
-          const vDl = safeUrl(d.video_download_url || d.process_video_download_url || d.mp4_download_url || d.gif_download_url);
+          const vStream = safeUrl(d.video_url || d.video_stream_url || d.process_video_url || d.gif_url);
+          const vDl = safeUrl(d.video_download_url || d.process_video_download_url || d.mp4_download_url || d.gif_download_url || vStream);
           const gDl = safeUrl(d.gif_download_url);
           const sessCode = d.session_code || exportId;
 
-          if (vStatus === "ready" && (vStream || vDl)) {
+          if ((vUploadStatus === "done" || vStatus === "ready") && (vStream || vDl)) {
             // Render media switcher tabs (Photo | Video)
             const key = `${vMime}|${vStream}|${vDl}`;
             if (renderedVideoKey !== key) {
@@ -675,22 +695,20 @@
               gifLink.textContent = "🎞️ Tải thêm video động (GIF)";
               vidSlot.appendChild(gifLink);
             }
-            return "ready";
+            return "done";
           }
 
-          if (vStatus === "no_video") {
-            // Cleanly hide video UI — never show an empty or broken link
-            tabsSlot.replaceChildren();
-            videoStageSlot.replaceChildren();
-            return "no_video";
+          if (vUploadStatus === "uploading" || vStatus === "processing") {
+            const proc = document.createElement("div");
+            proc.className = "processing-banner";
+            proc.textContent = "⏳ Video đang đồng bộ... (tự động cập nhật sau vài giây)";
+            vidSlot.appendChild(proc);
+            return "uploading";
           }
 
-          // Processing state: show friendly message while background upload/encoding completes
-          const proc = document.createElement("div");
-          proc.className = "processing-banner";
-          proc.textContent = "⏳ Ảnh/video đang hoàn tất, vui lòng đợi vài giây...";
-          vidSlot.appendChild(proc);
-          return "processing";
+          // Failed / unavailable: show friendly non-blocking notice instead of silently vanishing
+          renderVideoFailedNotice();
+          return "failed";
         }
 
         const initialVideoState = renderMediaAndVideoState(data);
@@ -740,7 +758,7 @@
 
           const rHint = document.createElement("div");
           rHint.className = "raw-section-hint";
-          rHint.textContent = '📱 Trên iPhone / Zalo: nhấn giữ ảnh → Lưu vào Ảnh';
+          rHint.textContent = '📱 Trên iPhone / Zalo: nhấn giữ ảnh → Lưu vào Ảnh, hoặc chọn Mở bằng Safari / Chrome';
 
           const grid = document.createElement("div");
           grid.className = "raw-grid";
@@ -793,73 +811,84 @@
         }
 
         const initialRawState = renderRawPhotosSection(data);
-        // Guard #1: Dedicated lightweight recursive retry (every 2.5s, max 5 tries) when `raw_upload_status === "uploading"`
-        if (initialRawState.uploading) {
-          let rawTries = 0;
-          const MAX_RAW_TRIES = 5;
-          const pollRawOnce = async () => {
-            if (rawTries >= MAX_RAW_TRIES) {
+        // Single unified recursive setTimeout poller (every 3s, max 10 tries, zero overlapping requests, safe against transient 502)
+        let lastImgState = curImgSt;
+        let lastVideoState = initialVideoState;
+        let lastRawUploading = Boolean(initialRawState.uploading);
+
+        const needsUnifiedSync =
+          lastImgState === "processing" || lastVideoState === "uploading" || lastRawUploading;
+
+        if (needsUnifiedSync) {
+          let syncTries = 0;
+          const MAX_SYNC_TRIES = 10; // 10 tries * 3s = 30s
+          let syncTimer = null;
+          let syncInFlight = false;
+
+          const scheduleNextSync = () => {
+            if (syncTimer) clearTimeout(syncTimer);
+            syncTimer = setTimeout(runUnifiedSyncOnce, 3000);
+          };
+
+          const finishSyncFallback = () => {
+            if (lastVideoState === "uploading") {
+              renderVideoFailedNotice();
+              lastVideoState = "failed";
+            }
+            if (lastRawUploading) {
               rawSectionSlot.replaceChildren();
+              lastRawUploading = false;
+            }
+          };
+
+          const runUnifiedSyncOnce = async () => {
+            syncTimer = null;
+            if (syncInFlight) return;
+            if (syncTries >= MAX_SYNC_TRIES) {
+              finishSyncFallback();
               return;
             }
-            if (!document.hidden) {
-              rawTries += 1;
-              try {
-                const rr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
-                if (rr.ok) {
-                  const rd = await rr.json();
-                  const st = renderRawPhotosSection(rd);
-                  if (st.count > 0 || !st.uploading) {
-                    return; // Populated live or finished!
-                  }
-                }
-              } catch (_) {}
+            if (document.hidden) {
+              scheduleNextSync();
+              return;
             }
-            if (rawTries < MAX_RAW_TRIES) {
-              setTimeout(pollRawOnce, 2500);
+            syncInFlight = true;
+            syncTries += 1;
+            const ctrl = new AbortController();
+            const tid = setTimeout(() => {
+              try { ctrl.abort(); } catch (_) {}
+            }, 12000);
+            try {
+              const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, {
+                cache: "no-store",
+                signal: ctrl.signal,
+              });
+              if (vr.ok) {
+                const vd = await vr.json();
+                lastImgState = applyImageStatusUI(vd);
+                lastVideoState = renderMediaAndVideoState(vd);
+                const rSt = renderRawPhotosSection(vd);
+                lastRawUploading = Boolean(rSt.uploading);
+              }
+              // Transient 502/503/5xx: ignore quietly and retry after 3s without breaking UI
+            } catch (_) {
+              // Network hiccup / abort: retry gently after 3s
+            } finally {
+              clearTimeout(tid);
+              syncInFlight = false;
+            }
+
+            const stillPending =
+              lastImgState === "processing" || lastVideoState === "uploading" || lastRawUploading;
+            if (!stillPending) return;
+            if (syncTries < MAX_SYNC_TRIES) {
+              scheduleNextSync();
             } else {
-              rawSectionSlot.replaceChildren();
+              finishSyncFallback();
             }
           };
-          setTimeout(pollRawOnce, 2500);
-        }
 
-        const needsMediaPoll = initialVideoState === "processing" || curImgSt === "processing";
-        if (needsMediaPoll) {
-          let mediaTries = 0;
-          const MAX_MEDIA_TRIES = 12; // 4s * 12 = max 48s, pauses when tab hidden
-          let mediaPollTimer = null;
-
-          const pollMediaOnce = async () => {
-            mediaPollTimer = null;
-            if (mediaTries >= MAX_MEDIA_TRIES) {
-              if (initialVideoState === "processing") vidSlot.replaceChildren();
-              return;
-            }
-            if (!document.hidden) {
-              mediaTries += 1;
-              try {
-                const vr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
-                if (vr.ok) {
-                  const vd = await vr.json();
-                  const iSt = applyImageStatusUI(vd);
-                  const vSt = renderMediaAndVideoState(vd);
-                  if (Array.isArray(vd.raw_image_urls) && vd.raw_image_urls.length > 0) {
-                    renderRawPhotosSection(vd);
-                  }
-                  if (vSt !== "processing" && iSt !== "processing") {
-                    return;
-                  }
-                }
-              } catch (_) {}
-            }
-            if (mediaTries < MAX_MEDIA_TRIES) {
-              mediaPollTimer = setTimeout(pollMediaOnce, 4000);
-            } else if (initialVideoState === "processing") {
-              vidSlot.replaceChildren();
-            }
-          };
-          mediaPollTimer = setTimeout(pollMediaOnce, 4000);
+          scheduleNextSync();
         }
 
         // Batch Print Queue & Pay-to-Print Box (uses live DB `/api/print-packages`)
@@ -888,9 +917,11 @@
           pCard.appendChild(pBody);
 
           let pollTimer = null;
+          let printPollStopped = false;
           function stopPrintPoll() {
+            printPollStopped = true;
             if (pollTimer) {
-              clearInterval(pollTimer);
+              clearTimeout(pollTimer);
               pollTimer = null;
             }
           }
@@ -987,10 +1018,16 @@
             document.body.appendChild(backdrop);
 
             stopPrintPoll();
+            printPollStopped = false;
             let dlPollInFlight = false;
             let dlPollFailCount = 0;
-            pollTimer = setInterval(async () => {
-              if (dlPollInFlight) return;
+            const pollPrintOnce = async () => {
+              pollTimer = null;
+              if (printPollStopped || dlPollInFlight) return;
+              if (document.hidden) {
+                pollTimer = setTimeout(pollPrintOnce, 3000);
+                return;
+              }
               dlPollInFlight = true;
               const ctrl = new AbortController();
               const tid = setTimeout(() => ctrl.abort(), 8000);
@@ -1009,6 +1046,7 @@
                     backdrop.remove();
                     renderPrintReadyStatus(sd.print_job);
                   }, 1000);
+                  return;
                 } else {
                   stPill.textContent = "⏳ Đang chờ thanh toán (tự kiểm tra mỗi 3 giây)...";
                 }
@@ -1017,6 +1055,7 @@
                 if (dlPollFailCount >= 10) {
                   stopPrintPoll();
                   stPill.textContent = "⚠️ Mất kết nối mạng — hãy tải lại trang hoặc báo nhân viên quầy.";
+                  return;
                 } else {
                   stPill.textContent = `⚠️ Mạng chậm, đang thử lại (${dlPollFailCount}/10)...`;
                 }
@@ -1024,7 +1063,11 @@
                 clearTimeout(tid);
                 dlPollInFlight = false;
               }
-            }, 3000);
+              if (!printPollStopped) {
+                pollTimer = setTimeout(pollPrintOnce, 3000);
+              }
+            };
+            pollTimer = setTimeout(pollPrintOnce, 3000);
           }
 
           const existingJob = data.print_job || null;

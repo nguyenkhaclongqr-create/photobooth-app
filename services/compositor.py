@@ -676,15 +676,15 @@ def compose_loop_mp4_if_ffmpeg(
     photo_paths: List[Path],
     export_id: str,
     photo_filter: str = "original",
-    seconds_per_photo: float = 0.4,
-    loops: int = 3,
+    seconds_per_photo: float = 0.45,
+    loops: int = 2,
 ) -> Optional[Path]:
     """
-    Generate a 3-loop silent H.264 yuv420p .mp4 (ideal for CapCut editing) if FFmpeg is installed on server.
-    Returns Path to .mp4 or None if FFmpeg binary is unavailable.
+    Generate a low-RAM vertical H.264 yuv420p .mp4 timelapse (720x960, 15fps, single-threaded ultrafast)
+    safe for Render Free 512MB RAM. Closes every PIL Image immediately & runs gc.collect().
     """
     ffmpeg_exe = shutil.which("ffmpeg")
-    valid_paths = [p for p in photo_paths if p and p.exists()]
+    valid_paths = [p for p in photo_paths if p and p.exists()][:10]
     if not ffmpeg_exe or not valid_paths:
         return None
 
@@ -695,13 +695,38 @@ def compose_loop_mp4_if_ffmpeg(
         tmp = Path(tmpdir)
         prepared: List[Path] = []
         for idx, p_path in enumerate(valid_paths):
-            with Image.open(p_path) as raw_img:
-                img = ImageOps.exif_transpose(raw_img).convert("RGB")
-                fitted = ImageOps.fit(img, (1080, 1440), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-                fitted = apply_photo_filter(fitted, photo_filter)
+            img = None
+            fitted = None
+            try:
+                with Image.open(p_path) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img).convert("RGB")
+                fitted = ImageOps.fit(img, (720, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+                img.close()
+                img = None
+                filtered = apply_photo_filter(fitted, photo_filter)
+                if filtered is not fitted:
+                    fitted.close()
+                    fitted = filtered
                 fp = tmp / f"f_{idx:02d}.jpg"
-                fitted.save(fp, "JPEG", quality=92)
+                fitted.save(fp, "JPEG", quality=86, optimize=True)
                 prepared.append(fp)
+            except Exception:
+                continue
+            finally:
+                if img is not None:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
+                if fitted is not None:
+                    try:
+                        fitted.close()
+                    except Exception:
+                        pass
+
+        gc.collect()
+        if not prepared:
+            return None
 
         seq = prepared * max(1, loops)
         concat_txt = tmp / "list.txt"
@@ -715,11 +740,19 @@ def compose_loop_mp4_if_ffmpeg(
 
         cmd = [
             ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-            "-vf", "fps=25", "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(out_mp4),
+            "-vf", "fps=15", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-t", "18", "-an", str(out_mp4),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0 or not out_mp4.exists():
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        except Exception:
+            out_mp4.unlink(missing_ok=True)
+            gc.collect()
+            return None
+        gc.collect()
+        if proc.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size <= 0:
+            out_mp4.unlink(missing_ok=True)
             return None
     return out_mp4
 
@@ -732,57 +765,87 @@ def compose_boomerang_gif(
     frame_name: str = "PHOTOBOOTH",
 ) -> Optional[Path]:
     """
-    Create a vertical Story/TikTok-ready animated Boomerang GIF looping back-and-forth
-    across the selected photos (e.g. 1 -> 2 -> 3 -> 4 -> 3 -> 2).
+    Create a low-RAM vertical animated Boomerang GIF fallback (420x560, 128 colors)
+    when FFmpeg is unavailable. Explicitly closes every intermediate PIL image & runs gc.collect().
     """
-    valid_paths = [p for p in photo_paths if p and p.exists()]
+    valid_paths = [p for p in photo_paths if p and p.exists()][:8]
     if not valid_paths:
         return None
 
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    card_w, card_h = 540, 720
-    photo_w, photo_h = 492, 600
-    pad_x, pad_top = 24, 24
+    card_w, card_h = 420, 560
+    photo_w, photo_h = 384, 468
+    pad_x, pad_top = 18, 18
 
-    font_title = _load_font(22, bold=True)
-    font_small = _load_font(16, bold=False)
+    font_title = _load_font(18, bold=True)
+    font_small = _load_font(13, bold=False)
 
     rendered_frames: List[Image.Image] = []
-    for idx, p_path in enumerate(valid_paths):
-        with Image.open(p_path) as raw_img:
-            img = ImageOps.exif_transpose(raw_img).convert("RGB")
-            cropped = ImageOps.fit(img, (photo_w, photo_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-            cropped = apply_photo_filter(cropped, photo_filter)
-
-        card = Image.new("RGB", (card_w, card_h), (252, 252, 254))
-        card.paste(cropped, (pad_x, pad_top))
-        d = ImageDraw.Draw(card)
-        d.rectangle([pad_x, pad_top, pad_x + photo_w, pad_top + photo_h], outline=(226, 232, 240), width=2)
-
-        caption = (footer_text or "").strip()[:36] or frame_name[:32] or "PHOTOBOOTH STUDIO"
-        d.text((card_w // 2, pad_top + photo_h + 38), caption, fill=(15, 23, 42), font=font_title, anchor="mm")
-        d.text((card_w // 2, pad_top + photo_h + 68), f"SHOT {idx + 1}/{len(valid_paths)}  •  BOOMERANG", fill=(100, 116, 139), font=font_small, anchor="mm")
-
-        rendered_frames.append(card.convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
-
-    # Build smooth boomerang bounce sequence
-    if len(rendered_frames) >= 3:
-        sequence = rendered_frames + rendered_frames[-2:0:-1]
-    elif len(rendered_frames) == 2:
-        sequence = [rendered_frames[0], rendered_frames[1]]
-    else:
-        sequence = rendered_frames
-
     gif_path = EXPORTS_DIR / f"boomerang_{export_id}.gif"
-    sequence[0].save(
-        gif_path,
-        save_all=True,
-        append_images=sequence[1:],
-        duration=340,
-        loop=0,
-        optimize=True,
-    )
-    return gif_path
+    try:
+        for idx, p_path in enumerate(valid_paths):
+            img = None
+            cropped = None
+            card = None
+            try:
+                with Image.open(p_path) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img).convert("RGB")
+                cropped = ImageOps.fit(img, (photo_w, photo_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+                img.close()
+                img = None
+                filtered = apply_photo_filter(cropped, photo_filter)
+                if filtered is not cropped:
+                    cropped.close()
+                    cropped = filtered
+
+                card = Image.new("RGB", (card_w, card_h), (252, 252, 254))
+                card.paste(cropped, (pad_x, pad_top))
+                cropped.close()
+                cropped = None
+
+                d = ImageDraw.Draw(card)
+                d.rectangle([pad_x, pad_top, pad_x + photo_w, pad_top + photo_h], outline=(226, 232, 240), width=2)
+
+                caption = (footer_text or "").strip()[:32] or frame_name[:28] or "PHOTOBOOTH STUDIO"
+                d.text((card_w // 2, pad_top + photo_h + 28), caption, fill=(15, 23, 42), font=font_title, anchor="mm")
+                d.text((card_w // 2, pad_top + photo_h + 52), f"SHOT {idx + 1}/{len(valid_paths)}  •  BOOMERANG", fill=(100, 116, 139), font=font_small, anchor="mm")
+
+                rendered_frames.append(card.convert("P", palette=Image.Palette.ADAPTIVE, colors=128))
+            finally:
+                for obj in (img, cropped, card):
+                    if obj is not None:
+                        try:
+                            obj.close()
+                        except Exception:
+                            pass
+
+        if not rendered_frames:
+            return None
+
+        if len(rendered_frames) >= 3:
+            sequence = rendered_frames + rendered_frames[-2:0:-1]
+        elif len(rendered_frames) == 2:
+            sequence = [rendered_frames[0], rendered_frames[1]]
+        else:
+            sequence = rendered_frames
+
+        sequence[0].save(
+            gif_path,
+            save_all=True,
+            append_images=sequence[1:],
+            duration=360,
+            loop=0,
+            optimize=True,
+        )
+        return gif_path if (gif_path.exists() and gif_path.stat().st_size > 0) else None
+    finally:
+        for rf in rendered_frames:
+            try:
+                rf.close()
+            except Exception:
+                pass
+        rendered_frames.clear()
+        gc.collect()
 
 
 def generate_qr_data_uri(url: str) -> str:

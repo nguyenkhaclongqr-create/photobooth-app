@@ -2692,7 +2692,7 @@ def set_booth_session_cloudinary(
             row.raw_image_urls = json.dumps(raw_image_urls, ensure_ascii=False)
         if raw_upload_status in ("uploading", "done"):
             row.raw_upload_status = raw_upload_status
-        if video_status in ("processing", "ready", "no_video"):
+        if video_status in ("processing", "uploading", "ready", "done", "failed", "no_video"):
             row.video_status = video_status
         row.updated_at = datetime.now(timezone.utc)
         db.commit()
@@ -2764,7 +2764,7 @@ def update_booth_session_media(
             row.process_video_url = process_video_url
         if process_video_filename:
             row.process_video_filename = process_video_filename
-        if video_status in ("processing", "ready", "no_video"):
+        if video_status in ("processing", "uploading", "ready", "done", "failed", "no_video"):
             row.video_status = video_status
         elif process_video_url or process_video_filename:
             row.video_status = "ready"
