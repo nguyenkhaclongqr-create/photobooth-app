@@ -670,15 +670,33 @@
     const serverSess = state.sessions.find((s) => s.id === state.selectedSessionId) || null;
     const localPhotos = Array.isArray(state.capturedPhotos) ? state.capturedPhotos : [];
     if (serverSess && Array.isArray(serverSess.photos) && serverSess.photos.length > 0) {
-      // Merge any local data_url fallback onto matching filenames
+      // Merge server photos + any local capturedPhotos (deduplicated by filename) so auto-fill NEVER misses recent captures
+      const merged = serverSess.photos.map((sp) => ({ ...sp }));
       if (localPhotos.length > 0) {
         const localByName = new Map(localPhotos.map((p) => [p.filename, p]));
-        serverSess.photos.forEach((sp) => {
+        const seen = new Set();
+        merged.forEach((sp) => {
+          seen.add(sp.filename);
           const lp = localByName.get(sp.filename);
           if (lp && lp.data_url && !sp.data_url) sp.data_url = lp.data_url;
         });
+        localPhotos.forEach((lp) => {
+          if (lp && lp.filename && !seen.has(lp.filename)) {
+            seen.add(lp.filename);
+            merged.push({
+              filename: lp.filename,
+              url: lp.url || lp.data_url || "",
+              thumb_url: lp.thumb_url || lp.url || lp.data_url || "",
+              data_url: lp.data_url || "",
+            });
+          }
+        });
       }
-      return serverSess;
+      return {
+        ...serverSess,
+        photo_count: merged.length,
+        photos: merged,
+      };
     }
     if (localPhotos.length > 0) {
       const sid =
@@ -858,6 +876,7 @@
 
   let frameSelectTimerHandle = null;
   let frameSelectTimeoutHandled = false;
+  let isFrameSelectionLocked = false;
   let isCompleting = false;
   let screen5PollTimer = null;
   let s8ResetTimer = null;
@@ -875,6 +894,7 @@
 
   function setFrameStudioEditingLocked(locked) {
     const isLocked = Boolean(locked);
+    isFrameSelectionLocked = isLocked;
     state.frameSelectLocked = isLocked;
     if (stepStudio) {
       stepStudio.classList.toggle("is-time-locked", isLocked);
@@ -895,12 +915,12 @@
     }
   }
 
-  function renderFrameSelectTimerPill(remainingSec) {
+  function renderFrameSelectTimerPill(remainingSec, customExpiredText = "") {
     if (!frameSelectTimerPill) return;
     const sec = Math.max(0, Math.ceil(Number(remainingSec) || 0));
     state.frameSelectTimeLeftSec = sec;
     if (sec <= 0) {
-      frameSelectTimerPill.textContent = "🔒 Hết giờ chọn khung: 00:00";
+      frameSelectTimerPill.textContent = customExpiredText || "🔒 Hết giờ chọn khung: 00:00";
       frameSelectTimerPill.classList.add("low", "expired");
     } else {
       frameSelectTimerPill.textContent = `⏱️ Thời gian chọn khung: ${formatMMSS(sec)}`;
@@ -910,11 +930,12 @@
   }
 
   async function handleFrameSelectTimeout() {
+    // 1. Lock UI immediately (`isFrameSelectionLocked = true`) and clamp clock to 00:00
     stopFrameSelectTimer();
     renderFrameSelectTimerPill(0);
     setFrameStudioEditingLocked(true);
 
-    // Guard #2: Never re-trigger if timeout already handled, already left Screen 7, or /complete is already in flight!
+    // Guard #2: Never re-trigger if timeout already handled, already off Screen 7, or /complete is already running!
     if (frameSelectTimeoutHandled) return;
     frameSelectTimeoutHandled = true;
     if (isCompleting || state.exporting || state.currentScreen !== 7) {
@@ -922,74 +943,85 @@
       return;
     }
 
-    // Guard #4: NEVER wipe capturedPhotos; restore backup if needed
-    if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
-      restoreSessionPhotosFromStorage(state.boothToken);
-    }
-
-    // If F5 reloaded after deadline already passed, ensure frames & session photos are loaded before deciding
-    if (!state.frames || !state.frames.length) {
-      await fetchFrames();
-    }
-    const existingSession = getSelectedSession();
-    if ((!existingSession || !existingSession.photos || !existingSession.photos.length) && state.boothToken) {
-      await fetchSessions(false);
-    }
-
-    // Re-check Guard #2 after awaits
-    if (isCompleting || state.exporting || state.currentScreen !== 7) return;
-
-    // Ensure a valid matching frame is selected before auto-filling empty slots
-    const reqPkgSlots = getRequiredPackageSlots();
-    let frame = getSelectedFrame();
-    const curSlots = frame ? ((frame.slots || []).length || Number(frame.slot_count || 0)) : 0;
-    if (!frame || (reqPkgSlots > 0 && curSlots !== reqPkgSlots)) {
-      const candidates = reqPkgSlots
-        ? state.frames.filter((f) => ((f.slots || []).length || Number(f.slot_count || 0)) === reqPkgSlots)
-        : state.frames;
-      const picked = candidates.find((f) => !isFrameLocked(f)) || candidates[0] || null;
-      if (picked) {
-        state.selectedFrameId = picked.id;
-        frame = picked;
+    try {
+      // Guard #4: NEVER wipe capturedPhotos; restore per-token backup if needed
+      if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
+        restoreSessionPhotosFromStorage(state.boothToken);
       }
-    }
 
-    const needed = getRequiredSlotCount();
-    // Guard #3: Auto-fill any empty slots from capturedPhotos before auto-finalizing
-    if (frame && state.selectedPhotos.length < needed) {
-      ensureSmartAutoFillSlots(needed);
-      renderFrames();
-      renderPhotos();
-      await renderPreview();
-    } else {
+      // If F5 reloaded right after deadline expired, make sure frames & session photos are loaded (non-fatal catch)
+      if (!state.frames || !state.frames.length) {
+        try {
+          await fetchFrames();
+        } catch (_) {}
+      }
+      const existingSession = getSelectedSession();
+      if ((!existingSession || !existingSession.photos || !existingSession.photos.length) && state.boothToken) {
+        try {
+          await fetchSessions(false);
+        } catch (_) {}
+      }
+
+      // Re-check Guard #2 after awaits
+      if (isCompleting || state.exporting || state.currentScreen !== 7) return;
+
+      // Ensure a valid frame matching the chosen package is selected before auto-filling
+      const reqPkgSlots = getRequiredPackageSlots();
+      let frame = getSelectedFrame();
+      const curSlots = frame ? ((frame.slots || []).length || Number(frame.slot_count || 0)) : 0;
+      if (!frame || (reqPkgSlots > 0 && curSlots !== reqPkgSlots)) {
+        const candidates = reqPkgSlots
+          ? state.frames.filter((f) => ((f.slots || []).length || Number(f.slot_count || 0)) === reqPkgSlots)
+          : state.frames;
+        const picked = candidates.find((f) => !isFrameLocked(f)) || candidates[0] || null;
+        if (picked) {
+          state.selectedFrameId = picked.id;
+          frame = picked;
+        }
+      }
+
+      const needed = getRequiredSlotCount();
+      // 2. If any slot is empty, auto-fill from capturedPhotos right away (non-blocking preview redraw)
+      if (frame && state.selectedPhotos.length < needed) {
+        ensureSmartAutoFillSlots(needed);
+        renderFrames();
+        renderPhotos();
+        renderPreview().catch(() => {});
+      } else {
+        updateExportButton();
+      }
+
+      // Re-check Guard #2 right before invoking /complete
+      if (isCompleting || state.exporting || state.currentScreen !== 7) return;
+
+      const session = getSelectedSession();
+      const finalFrame = getSelectedFrame();
+      const finalNeeded = getRequiredSlotCount();
+      const slotMatchOk = !reqPkgSlots || finalNeeded === reqPkgSlots;
+
+      // Guard #3: Never submit /complete if frame still lacks required photos
+      if (!finalFrame || !session || !slotMatchOk || state.selectedPhotos.length !== finalNeeded) {
+        updateExportButton();
+        showToast(
+          `⏰ Hết giờ chọn khung (00:00) — chưa đủ ${finalNeeded} ảnh (${state.selectedPhotos.length}/${finalNeeded}), ảnh đã chụp vẫn được giữ nguyên!`
+        );
+        return;
+      }
+
+      if (isFrameLocked(finalFrame)) {
+        updateExportButton();
+        showToast("⏰ Hết giờ chọn khung (00:00) — vui lòng hoàn tất thanh toán khung để nhận mã QR!");
+        return;
+      }
+
+      // 3. Auto-call /complete when isCompleting === false and transition directly to Step 7/7 (Screen 8 QR)
+      renderFrameSelectTimerPill(0, "⏳ 00:00 • Đang tự động chốt & chuyển sang mã QR...");
+      showToast("⏰ Hết 1p30 chọn khung — đang tự động ghép ảnh & chuyển sang Bước 7/7 (Nhận mã QR)...");
+      await submitCompleteExport({ autoTriggered: true });
+    } catch (err) {
+      console.error("[Kiosk] handleFrameSelectTimeout error:", err);
       updateExportButton();
     }
-
-    // Re-check Guard #2 again before calling /complete
-    if (isCompleting || state.exporting || state.currentScreen !== 7) return;
-
-    const session = getSelectedSession();
-    const finalFrame = getSelectedFrame();
-    const finalNeeded = getRequiredSlotCount();
-    const slotMatchOk = !reqPkgSlots || finalNeeded === reqPkgSlots;
-
-    // Guard #3: STRICTLY refuse to call /complete if slots are still short of required count!
-    if (!finalFrame || !session || !slotMatchOk || state.selectedPhotos.length !== finalNeeded) {
-      updateExportButton();
-      showToast(
-        `⏰ Hết giờ chọn khung (00:00) — chưa đủ ${finalNeeded} ảnh (${state.selectedPhotos.length}/${finalNeeded}), ảnh đã chụp vẫn được giữ nguyên!`
-      );
-      return;
-    }
-
-    if (isFrameLocked(finalFrame)) {
-      updateExportButton();
-      showToast("⏰ Hết giờ chọn khung (00:00) — vui lòng hoàn tất thanh toán khung để nhận mã QR!");
-      return;
-    }
-
-    showToast("⏰ Hết 1p30 chọn khung — hệ thống đang tự động chốt ảnh & tạo mã QR...");
-    await submitCompleteExport({ autoTriggered: true });
   }
 
   function syncFrameSelectCountdownTick() {
@@ -5256,7 +5288,7 @@
     exportResultImg.classList.add("hidden");
   });
 
-  async function submitCompleteExport({ autoTriggered = false } = {}) {
+  async function submitCompleteExport({ autoTriggered = false, retryCount = 0 } = {}) {
     // Guard #2: Strict single-flight lock preventing duplicate /complete calls at 00:00 or double-click
     if (isCompleting || state.exporting) return false;
 
@@ -5284,8 +5316,15 @@
 
     isCompleting = true;
     state.exporting = true;
-    setButtonBusy(btnExport, true, "Đang ghép ảnh & tạo mã QR, vui lòng đợi...");
+    setButtonBusy(
+      btnExport,
+      true,
+      autoTriggered
+        ? "Hết giờ — Đang tự động ghép ảnh & chuyển sang mã QR..."
+        : "Đang ghép ảnh & tạo mã QR, vui lòng đợi..."
+    );
 
+    let shouldAutoRetry = false;
     try {
       const cropsPayload = [];
       for (let i = 0; i < needed; i++) {
@@ -5328,7 +5367,11 @@
         return false;
       }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || `Không thể xuất ảnh (HTTP ${res.status})`);
+      if (!res.ok) {
+        const err = new Error(data.detail || `Không thể xuất ảnh (HTTP ${res.status})`);
+        err.httpStatus = res.status;
+        throw err;
+      }
 
       if (data.session) {
         state.boothSession = data.session;
@@ -5344,17 +5387,31 @@
       fetchAlbum();
       return true;
     } catch (err) {
-      const msg =
-        err && err.name === "AbortError"
-          ? "Ghép ảnh quá thời gian (90 giây) — máy chủ đang bận, ảnh của bạn vẫn giữ nguyên, hãy bấm thử lại!"
-          : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
-      showToast("❌ " + msg);
+      const status = Number((err && err.httpStatus) || 0);
+      const isTransient = !status || status >= 500 || (err && err.name === "AbortError");
+      if (autoTriggered && retryCount < 1 && isTransient && state.currentScreen === 7) {
+        shouldAutoRetry = true;
+        showToast("⏳ Kết nối hơi chậm — đang tự động thử chốt ảnh sang mã QR thêm 1 lần...");
+      } else {
+        const msg =
+          err && err.name === "AbortError"
+            ? "Ghép ảnh quá thời gian (90 giây) — máy chủ đang bận, ảnh của bạn vẫn giữ nguyên, hãy bấm thử lại!"
+            : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
+        showToast("❌ " + msg);
+      }
       return false;
     } finally {
       isCompleting = false;
       state.exporting = false;
       setButtonBusy(btnExport, false);
       updateExportButton();
+      if (shouldAutoRetry && state.currentScreen === 7) {
+        setTimeout(() => {
+          if (!isCompleting && !state.exporting && state.currentScreen === 7) {
+            submitCompleteExport({ autoTriggered: true, retryCount: retryCount + 1 });
+          }
+        }, 1800);
+      }
     }
   }
 
