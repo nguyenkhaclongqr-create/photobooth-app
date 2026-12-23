@@ -116,6 +116,8 @@
     captureEnded: false,
     autoShooting: false,
     frameSelectTimeLeftSec: 90,
+    frameSelectDeadline: null,
+    frameSelectLocked: false,
     s8ResetLeftSec: 60,
     s8CompletedData: null,
     buyMoreSelectedPrintId: "",
@@ -345,6 +347,8 @@
 
   const BOOTH_STORAGE_KEY = "smc_active_booth_token";
   const PHOTO_STORAGE_PREFIX = "pb_photos_";
+  const FRAME_DEADLINE_PREFIX = "pb_frame_deadline_";
+  const FRAME_SELECT_DURATION_MS = 90000;
 
   function clearAllStoredSessionPhotos() {
     try {
@@ -355,6 +359,56 @@
       }
       toRemove.forEach((k) => sessionStorage.removeItem(k));
     } catch (_) {}
+  }
+
+  function getFrameSelectDeadlineKey(tok = state.boothToken) {
+    const cleanTok = String(
+      tok ||
+        (state.boothSession && (state.boothSession.session_token || state.boothSession.session_code)) ||
+        state.selectedSessionId ||
+        ""
+    ).trim();
+    if (!cleanTok) return "";
+    return `${FRAME_DEADLINE_PREFIX}${cleanTok}`;
+  }
+
+  function clearAllFrameSelectDeadlines() {
+    state.frameSelectDeadline = null;
+    try {
+      const toRemove = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(FRAME_DEADLINE_PREFIX)) toRemove.push(k);
+      }
+      toRemove.forEach((k) => sessionStorage.removeItem(k));
+    } catch (_) {}
+  }
+
+  function getOrCreateFrameSelectDeadline(tok = state.boothToken) {
+    const key = getFrameSelectDeadlineKey(tok);
+    if (key) {
+      try {
+        const raw = sessionStorage.getItem(key);
+        if (raw) {
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            state.frameSelectDeadline = parsed;
+            return parsed;
+          }
+        }
+      } catch (_) {}
+    }
+    if (Number.isFinite(state.frameSelectDeadline) && state.frameSelectDeadline > 0) {
+      return state.frameSelectDeadline;
+    }
+    const freshDeadline = Date.now() + FRAME_SELECT_DURATION_MS;
+    state.frameSelectDeadline = freshDeadline;
+    if (key) {
+      try {
+        sessionStorage.setItem(key, String(freshDeadline));
+      } catch (_) {}
+    }
+    return freshDeadline;
   }
 
   function persistSessionPhotosToStorage(tok = state.boothToken) {
@@ -802,7 +856,9 @@
     8: "Nhận mã QR",
   };
 
-  let frameSelectTimerInterval = null;
+  let frameSelectTimerHandle = null;
+  let frameSelectTimeoutHandled = false;
+  let isCompleting = false;
   let screen5PollTimer = null;
   let s8ResetTimer = null;
   let s8VideoPollTimer = null;
@@ -811,11 +867,174 @@
   let buyMorePollTimer = null;
 
   function stopFrameSelectTimer() {
-    if (frameSelectTimerInterval) {
-      clearInterval(frameSelectTimerInterval);
-      frameSelectTimerInterval = null;
+    if (frameSelectTimerHandle) {
+      clearTimeout(frameSelectTimerHandle);
+      frameSelectTimerHandle = null;
     }
   }
+
+  function setFrameStudioEditingLocked(locked) {
+    const isLocked = Boolean(locked);
+    state.frameSelectLocked = isLocked;
+    if (stepStudio) {
+      stepStudio.classList.toggle("is-time-locked", isLocked);
+    }
+    if (footerCaptionInput) {
+      footerCaptionInput.disabled = isLocked;
+    }
+    if (slotZoomRange) {
+      slotZoomRange.disabled = isLocked;
+    }
+    if (stickerSizeRange && isLocked) {
+      stickerSizeRange.disabled = true;
+    }
+    if (isLocked) {
+      closePhotoPickerModal();
+      state.panMode = false;
+      state.swapSlotIndex = null;
+    }
+  }
+
+  function renderFrameSelectTimerPill(remainingSec) {
+    if (!frameSelectTimerPill) return;
+    const sec = Math.max(0, Math.ceil(Number(remainingSec) || 0));
+    state.frameSelectTimeLeftSec = sec;
+    if (sec <= 0) {
+      frameSelectTimerPill.textContent = "🔒 Hết giờ chọn khung: 00:00";
+      frameSelectTimerPill.classList.add("low", "expired");
+    } else {
+      frameSelectTimerPill.textContent = `⏱️ Thời gian chọn khung: ${formatMMSS(sec)}`;
+      frameSelectTimerPill.classList.toggle("low", sec <= 20);
+      frameSelectTimerPill.classList.remove("expired");
+    }
+  }
+
+  async function handleFrameSelectTimeout() {
+    stopFrameSelectTimer();
+    renderFrameSelectTimerPill(0);
+    setFrameStudioEditingLocked(true);
+
+    // Guard #2: Never re-trigger if timeout already handled, already left Screen 7, or /complete is already in flight!
+    if (frameSelectTimeoutHandled) return;
+    frameSelectTimeoutHandled = true;
+    if (isCompleting || state.exporting || state.currentScreen !== 7) {
+      console.log("[Kiosk] Frame timer hit 00:00 while already completing or off Screen 7 — UI locked only.");
+      return;
+    }
+
+    // Guard #4: NEVER wipe capturedPhotos; restore backup if needed
+    if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
+      restoreSessionPhotosFromStorage(state.boothToken);
+    }
+
+    // If F5 reloaded after deadline already passed, ensure frames & session photos are loaded before deciding
+    if (!state.frames || !state.frames.length) {
+      await fetchFrames();
+    }
+    const existingSession = getSelectedSession();
+    if ((!existingSession || !existingSession.photos || !existingSession.photos.length) && state.boothToken) {
+      await fetchSessions(false);
+    }
+
+    // Re-check Guard #2 after awaits
+    if (isCompleting || state.exporting || state.currentScreen !== 7) return;
+
+    // Ensure a valid matching frame is selected before auto-filling empty slots
+    const reqPkgSlots = getRequiredPackageSlots();
+    let frame = getSelectedFrame();
+    const curSlots = frame ? ((frame.slots || []).length || Number(frame.slot_count || 0)) : 0;
+    if (!frame || (reqPkgSlots > 0 && curSlots !== reqPkgSlots)) {
+      const candidates = reqPkgSlots
+        ? state.frames.filter((f) => ((f.slots || []).length || Number(f.slot_count || 0)) === reqPkgSlots)
+        : state.frames;
+      const picked = candidates.find((f) => !isFrameLocked(f)) || candidates[0] || null;
+      if (picked) {
+        state.selectedFrameId = picked.id;
+        frame = picked;
+      }
+    }
+
+    const needed = getRequiredSlotCount();
+    // Guard #3: Auto-fill any empty slots from capturedPhotos before auto-finalizing
+    if (frame && state.selectedPhotos.length < needed) {
+      ensureSmartAutoFillSlots(needed);
+      renderFrames();
+      renderPhotos();
+      await renderPreview();
+    } else {
+      updateExportButton();
+    }
+
+    // Re-check Guard #2 again before calling /complete
+    if (isCompleting || state.exporting || state.currentScreen !== 7) return;
+
+    const session = getSelectedSession();
+    const finalFrame = getSelectedFrame();
+    const finalNeeded = getRequiredSlotCount();
+    const slotMatchOk = !reqPkgSlots || finalNeeded === reqPkgSlots;
+
+    // Guard #3: STRICTLY refuse to call /complete if slots are still short of required count!
+    if (!finalFrame || !session || !slotMatchOk || state.selectedPhotos.length !== finalNeeded) {
+      updateExportButton();
+      showToast(
+        `⏰ Hết giờ chọn khung (00:00) — chưa đủ ${finalNeeded} ảnh (${state.selectedPhotos.length}/${finalNeeded}), ảnh đã chụp vẫn được giữ nguyên!`
+      );
+      return;
+    }
+
+    if (isFrameLocked(finalFrame)) {
+      updateExportButton();
+      showToast("⏰ Hết giờ chọn khung (00:00) — vui lòng hoàn tất thanh toán khung để nhận mã QR!");
+      return;
+    }
+
+    showToast("⏰ Hết 1p30 chọn khung — hệ thống đang tự động chốt ảnh & tạo mã QR...");
+    await submitCompleteExport({ autoTriggered: true });
+  }
+
+  function syncFrameSelectCountdownTick() {
+    if (state.currentScreen !== 7) {
+      stopFrameSelectTimer();
+      return;
+    }
+    const deadline = getOrCreateFrameSelectDeadline();
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      handleFrameSelectTimeout();
+      return;
+    }
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    renderFrameSelectTimerPill(remainingSec);
+    stopFrameSelectTimer();
+    // Recursive setTimeout anchored to exact deadline so drift never accumulates
+    const nextDelayMs = Math.max(200, Math.min(1000, remainingMs - (remainingSec - 1) * 1000 + 30));
+    frameSelectTimerHandle = setTimeout(() => {
+      frameSelectTimerHandle = null;
+      syncFrameSelectCountdownTick();
+    }, nextDelayMs);
+  }
+
+  function startFrameSelectTimer() {
+    stopFrameSelectTimer();
+    const deadline = getOrCreateFrameSelectDeadline();
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      renderFrameSelectTimerPill(0);
+      setFrameStudioEditingLocked(true);
+      handleFrameSelectTimeout();
+      return;
+    }
+    frameSelectTimeoutHandled = false;
+    setFrameStudioEditingLocked(false);
+    syncFrameSelectCountdownTick();
+  }
+
+  // Guard #1: Recompute from exact frameSelectDeadline whenever user returns to the tab
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.currentScreen === 7) {
+      syncFrameSelectCountdownTick();
+    }
+  });
 
   function buildCloudinaryThumbUrl(url, width = 400) {
     const clean = safeUrl(url);
@@ -985,33 +1204,13 @@
       renderPreview();
       updateExportButton();
     } else if (target === 8) {
+      stopFrameSelectTimer();
+      setFrameStudioEditingLocked(false);
       stopS8AutoResetTimer();
       if (s8AutoResetNote) {
         s8AutoResetNote.textContent = 'Màn hình giữ nguyên cho đến khi bạn bấm "Quay về trang chủ"';
       }
     }
-  }
-
-  function startFrameSelectTimer() {
-    stopFrameSelectTimer();
-    state.frameSelectTimeLeftSec = 90;
-    const renderTick = () => {
-      if (!frameSelectTimerPill) return;
-      frameSelectTimerPill.textContent = `⏱️ Nhắc chọn khung: ${formatMMSS(state.frameSelectTimeLeftSec)}`;
-      frameSelectTimerPill.classList.toggle("low", state.frameSelectTimeLeftSec <= 20);
-    };
-    renderTick();
-    frameSelectTimerInterval = setInterval(() => {
-      if (state.frameSelectTimeLeftSec <= 1) {
-        state.frameSelectTimeLeftSec = 0;
-        renderTick();
-        stopFrameSelectTimer();
-        showToast("⏰ Hết 90 giây nhắc chọn khung — bạn hãy bấm Hoàn tất & Nhận QR nhé!");
-        return;
-      }
-      state.frameSelectTimeLeftSec -= 1;
-      renderTick();
-    }, 1000);
   }
 
   function syncBoothStepperUI() {
@@ -1038,6 +1237,11 @@
   async function resetKioskToWelcome() {
     stopScreen5Polling();
     stopFrameSelectTimer();
+    frameSelectTimeoutHandled = false;
+    isCompleting = false;
+    state.exporting = false;
+    setFrameStudioEditingLocked(false);
+    clearAllFrameSelectDeadlines();
     stopPackageSessionTimer();
     stopS8AutoResetTimer();
     closeBuyMorePrintModal();
@@ -1134,7 +1338,12 @@
       state.selectedPhotos = [];
       state.selectedFrameId = null;
       state.s8CompletedData = null;
+      frameSelectTimeoutHandled = false;
+      isCompleting = false;
+      state.exporting = false;
+      setFrameStudioEditingLocked(false);
       clearAllStoredSessionPhotos();
+      clearAllFrameSelectDeadlines();
       saveActiveBoothToken(state.boothToken);
       state.cameraSessionId = data.session.photo_folder_id || null;
       state.selectedSessionId = data.session.photo_folder_id || null;
@@ -1362,9 +1571,12 @@
           } else if (st === "capture_ended") {
             state.captureEnded = true;
             stopCamera();
+            if (!state.frames || !state.frames.length) {
+              await fetchFrames();
+            }
             syncBoothStepperUI();
-            startFrameSelectTimer();
             goToScreen(7);
+            startFrameSelectTimer();
           } else if (st === "paid" || st === "capturing") {
             syncBoothStepperUI();
             goToScreen(6);
@@ -2552,7 +2764,12 @@
     if (photoPickerModal) photoPickerModal.classList.add("hidden");
   }
 
-  if (btnOpenPhotoPicker) btnOpenPhotoPicker.addEventListener("click", openPhotoPickerModal);
+  if (btnOpenPhotoPicker) {
+    btnOpenPhotoPicker.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
+      openPhotoPickerModal();
+    });
+  }
   if (btnClosePhotoPicker) btnClosePhotoPicker.addEventListener("click", closePhotoPickerModal);
   if (btnConfirmPhotoPicker) btnConfirmPhotoPicker.addEventListener("click", closePhotoPickerModal);
   if (photoPickerModal) {
@@ -3560,6 +3777,7 @@
   }
 
   function togglePhotoSelection(filename) {
+    if (state.currentScreen === 7 && state.frameSelectLocked) return;
     const needed = getRequiredSlotCount();
     const idx = state.selectedPhotos.indexOf(filename);
     if (idx !== -1) {
@@ -3578,6 +3796,7 @@
   }
 
   btnAutoPick.addEventListener("click", () => {
+    if (state.frameSelectLocked) return;
     const session = getSelectedSession();
     if (!session || !session.photos.length) return;
     const needed = getRequiredSlotCount();
@@ -3589,6 +3808,7 @@
   });
 
   btnClearPick.addEventListener("click", () => {
+    if (state.frameSelectLocked) return;
     state.selectedPhotos = [];
     state.swapSlotIndex = null;
     persistSessionPhotosToStorage();
@@ -3637,7 +3857,6 @@
 
         state.captureEnded = true;
         syncBoothStepperUI();
-        startFrameSelectTimer();
 
         // HARD PACKAGE <-> FRAME BINDING: Pick ONLY a frame matching `required_slots` (from chosen package)
         const capturedCount = curSession.photos.length;
@@ -3655,11 +3874,13 @@
         const needed = state.selectedFrameId ? getRequiredSlotCount() : targetSlots;
         if (!state.selectedFrameId) {
           goToScreen(7);
+          startFrameSelectTimer();
           showToast(`⚠️ Chưa có mẫu khung ${targetSlots} ô khả dụng — bạn có thể bấm "Đổi gói chụp".`);
         } else {
           // Smart auto-fill: NEVER wipe to 0/N when entering Screen 7! Preserve valid selection & auto-fill up to `needed`.
           ensureSmartAutoFillSlots(needed);
           goToScreen(7);
+          startFrameSelectTimer();
           if (capturedCount > needed) {
             showToast(`🔒 Đã tự xếp ${needed} ảnh vào khung — bạn có thể bấm "🖼️ Chọn ảnh vào khung" để đổi ảnh trong ${capturedCount} tấm đã chụp!`);
           } else {
@@ -3680,6 +3901,7 @@
   // ---------- Frame Category Filter & Render Frames ----------
   frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
       state.selectedCategory = btn.getAttribute("data-cat") || "all";
       frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
@@ -3816,6 +4038,7 @@
       }
 
       card.addEventListener("click", () => {
+        if (state.frameSelectLocked) return;
         if (slotMismatch) {
           showToast(`⚠️ Gói của bạn là ${reqSlots} ảnh — chỉ chọn được khung đúng ${reqSlots} ô!`);
           return;
@@ -3839,6 +4062,7 @@
   // ---------- Preview Filters, Footer Caption & Stickers ----------
   previewFilterRow.querySelectorAll(".filter-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
       state.previewFilter = btn.getAttribute("data-filter") || "original";
       previewFilterRow.querySelectorAll(".filter-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
@@ -3847,12 +4071,14 @@
   });
 
   footerCaptionInput.addEventListener("input", () => {
+    if (state.frameSelectLocked) return;
     state.footerText = footerCaptionInput.value;
     renderPreview();
   });
 
   footerColorRow.querySelectorAll(".chip-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
       state.footerColor = btn.getAttribute("data-fcolor") || "auto";
       footerColorRow.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
@@ -3879,6 +4105,7 @@
 
   stickerPalette.querySelectorAll(".sticker-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
       const type = btn.getAttribute("data-sticker");
       const offset = (state.stickers.length % 5) * 0.05;
       const newSt = {
@@ -3896,6 +4123,7 @@
   });
 
   stickerSizeRange.addEventListener("input", () => {
+    if (state.frameSelectLocked) return;
     const sel = state.stickers.find((s) => s.id === state.selectedStickerId);
     if (!sel) return;
     sel.size = Number(stickerSizeRange.value) / 100;
@@ -3903,6 +4131,7 @@
   });
 
   btnRemoveSelectedSticker.addEventListener("click", () => {
+    if (state.frameSelectLocked) return;
     if (!state.selectedStickerId) return;
     state.stickers = state.stickers.filter((s) => s.id !== state.selectedStickerId);
     state.selectedStickerId = state.stickers.length ? state.stickers[state.stickers.length - 1].id : null;
@@ -3911,6 +4140,7 @@
   });
 
   btnClearAllStickers.addEventListener("click", () => {
+    if (state.frameSelectLocked) return;
     state.stickers = [];
     state.selectedStickerId = null;
     updateStickerControlsUI();
@@ -4109,6 +4339,7 @@
   }
 
   slotZoomRange.addEventListener("input", () => {
+    if (state.frameSelectLocked) return;
     if (state.activeCropSlotIdx < 0) return;
     const c = getSlotCrop(state.activeCropSlotIdx);
     c.zoom = Number(slotZoomRange.value) / 100;
@@ -4117,12 +4348,14 @@
   });
 
   btnTogglePanMode.addEventListener("click", () => {
+    if (state.frameSelectLocked) return;
     state.panMode = !state.panMode;
     updateSlotCropBarUI();
     showToast(state.panMode ? "✋ Bật chế độ kéo căn ảnh trực tiếp trong ô!" : "Đã tắt kéo ảnh (bấm 2 ô để đổi vị trí).");
   });
 
   btnResetSlotCrop.addEventListener("click", () => {
+    if (state.frameSelectLocked) return;
     if (state.activeCropSlotIdx < 0) return;
     state.slotCrops[state.activeCropSlotIdx] = { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
     updateSlotCropBarUI();
@@ -4131,6 +4364,7 @@
 
   slotCropBar.querySelectorAll("button[data-nudge]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
       if (state.activeCropSlotIdx < 0) return;
       const c = getSlotCrop(state.activeCropSlotIdx);
       const dir = btn.getAttribute("data-nudge");
@@ -4374,6 +4608,7 @@
   }
 
   previewCanvas.addEventListener("pointerdown", (e) => {
+    if (state.frameSelectLocked) return;
     const { nx, ny } = getCanvasNormCoords(e);
     pointerMoved = false;
     const hit = hitTestSticker(nx, ny);
@@ -4453,6 +4688,7 @@
   previewCanvas.addEventListener("pointercancel", endStickerDrag);
 
   previewCanvas.addEventListener("click", (e) => {
+    if (state.frameSelectLocked) return;
     if (pointerMoved) return;
     const { nx, ny } = getCanvasNormCoords(e);
     if (hitTestSticker(nx, ny)) return;
@@ -5020,95 +5256,112 @@
     exportResultImg.classList.add("hidden");
   });
 
+  async function submitCompleteExport({ autoTriggered = false } = {}) {
+    // Guard #2: Strict single-flight lock preventing duplicate /complete calls at 00:00 or double-click
+    if (isCompleting || state.exporting) return false;
+
+    const frame = getSelectedFrame();
+    const session = getSelectedSession();
+    if (frame && isFrameLocked(frame)) {
+      if (!autoTriggered) openVietqrForFrame(frame);
+      return false;
+    }
+    const needed = getRequiredSlotCount();
+    const reqPkgSlots = getRequiredPackageSlots();
+    if (reqPkgSlots > 0 && frame && needed !== reqPkgSlots) {
+      if (!autoTriggered) {
+        showToast(`⚠️ Gói của bạn là ${reqPkgSlots} ảnh — không thể xuất khung ${needed} ô! Hãy chọn đúng khung ${reqPkgSlots} ô.`);
+      }
+      return false;
+    }
+    // Guard #3: Never submit /complete when selected photos !== required slot count
+    if (!frame || !session || state.selectedPhotos.length !== needed) {
+      if (!autoTriggered) {
+        showToast(`⚠️ Vui lòng chọn đủ ${needed} ảnh trước khi ghép khung!`);
+      }
+      return false;
+    }
+
+    isCompleting = true;
+    state.exporting = true;
+    setButtonBusy(btnExport, true, "Đang ghép ảnh & tạo mã QR, vui lòng đợi...");
+
+    try {
+      const cropsPayload = [];
+      for (let i = 0; i < needed; i++) {
+        const c = state.slotCrops[i] || { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
+        cropsPayload.push({ zoom: c.zoom, offset_x: c.offset_x, offset_y: c.offset_y });
+      }
+
+      const endpoint = state.boothToken
+        ? `/api/sessions/${encodeURIComponent(state.boothToken)}/complete`
+        : "/api/export";
+      // 90s ceiling for cold-start safety on Render Free; NEVER resets capturedPhotos before 200 OK!
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: session.id,
+            frame_id: frame.id,
+            photos: state.selectedPhotos.slice(0, needed),
+            all_photos: (session.photos || []).map((p) => p.filename),
+            filter: state.previewFilter,
+            footer_text: state.footerText.trim(),
+            footer_color: state.footerColor,
+            stickers: state.stickers.map((s) => ({
+              type: s.type,
+              x: s.x,
+              y: s.y,
+              size: s.size,
+            })),
+            slot_crops: cropsPayload,
+            order_code: state.activeOrderCodeByFrame[frame.id] || null,
+          }),
+        },
+        90000
+      );
+      if (handleAuthFailure(res.status)) return false;
+      if (res.status === 402) {
+        openVietqrForFrame(frame);
+        return false;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Không thể xuất ảnh (HTTP ${res.status})`);
+
+      if (data.session) {
+        state.boothSession = data.session;
+      }
+      // Clean per-token sessionStorage caches right AFTER 200 OK so next customer never inherits old data
+      clearAllStoredSessionPhotos();
+      clearAllFrameSelectDeadlines();
+      stopFrameSelectTimer();
+      setFrameStudioEditingLocked(false);
+      syncBoothStepperUI();
+      showScreen8WithData(data);
+      goToScreen(8);
+      fetchAlbum();
+      return true;
+    } catch (err) {
+      const msg =
+        err && err.name === "AbortError"
+          ? "Ghép ảnh quá thời gian (90 giây) — máy chủ đang bận, ảnh của bạn vẫn giữ nguyên, hãy bấm thử lại!"
+          : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
+      showToast("❌ " + msg);
+      return false;
+    } finally {
+      isCompleting = false;
+      state.exporting = false;
+      setButtonBusy(btnExport, false);
+      updateExportButton();
+    }
+  }
+
   if (btnExport) {
     btnExport.addEventListener("click", async (e) => {
       e.preventDefault();
-      if (state.exporting) return;
-      const frame = getSelectedFrame();
-      const session = getSelectedSession();
-      if (frame && isFrameLocked(frame)) {
-        openVietqrForFrame(frame);
-        return;
-      }
-      const needed = getRequiredSlotCount();
-      const reqPkgSlots = getRequiredPackageSlots();
-      if (reqPkgSlots > 0 && frame && needed !== reqPkgSlots) {
-        showToast(`⚠️ Gói của bạn là ${reqPkgSlots} ảnh — không thể xuất khung ${needed} ô! Hãy chọn đúng khung ${reqPkgSlots} ô.`);
-        return;
-      }
-      if (!frame || !session || state.selectedPhotos.length < needed) {
-        showToast(`⚠️ Vui lòng chọn đủ ${needed} ảnh trước khi ghép khung!`);
-        return;
-      }
-
-      state.exporting = true;
-      setButtonBusy(btnExport, true, "Đang ghép ảnh & tạo mã QR, vui lòng đợi...");
-
-      try {
-        const cropsPayload = [];
-        for (let i = 0; i < needed; i++) {
-          const c = state.slotCrops[i] || { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
-          cropsPayload.push({ zoom: c.zoom, offset_x: c.offset_x, offset_y: c.offset_y });
-        }
-
-        const endpoint = state.boothToken
-          ? `/api/sessions/${encodeURIComponent(state.boothToken)}/complete`
-          : "/api/export";
-        // 90s ceiling for cold-start safety on Render Free; NEVER resets photos before 200 OK!
-        const res = await fetchWithTimeout(
-          endpoint,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              session_id: session.id,
-              frame_id: frame.id,
-              photos: state.selectedPhotos.slice(0, needed),
-              all_photos: (session.photos || []).map((p) => p.filename),
-              filter: state.previewFilter,
-              footer_text: state.footerText.trim(),
-              footer_color: state.footerColor,
-              stickers: state.stickers.map((s) => ({
-                type: s.type,
-                x: s.x,
-                y: s.y,
-                size: s.size,
-              })),
-              slot_crops: cropsPayload,
-              order_code: state.activeOrderCodeByFrame[frame.id] || null,
-            }),
-          },
-          90000
-        );
-        if (handleAuthFailure(res.status)) return;
-        if (res.status === 402) {
-          openVietqrForFrame(frame);
-          return;
-        }
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.detail || `Không thể xuất ảnh (HTTP ${res.status})`);
-
-        if (data.session) {
-          state.boothSession = data.session;
-        }
-        // Clean per-token sessionStorage backup right AFTER 200 OK so next customer never inherits old cache
-        clearAllStoredSessionPhotos();
-        stopFrameSelectTimer();
-        syncBoothStepperUI();
-        showScreen8WithData(data);
-        goToScreen(8);
-        fetchAlbum();
-      } catch (err) {
-        const msg =
-          err && err.name === "AbortError"
-            ? "Ghép ảnh quá thời gian (90 giây) — máy chủ đang bận, ảnh của bạn vẫn giữ nguyên, hãy bấm thử lại!"
-            : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
-        showToast("❌ " + msg);
-      } finally {
-        state.exporting = false;
-        setButtonBusy(btnExport, false);
-        updateExportButton();
-      }
+      await submitCompleteExport({ autoTriggered: false });
     });
   }
 

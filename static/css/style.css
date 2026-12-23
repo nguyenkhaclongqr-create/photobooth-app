@@ -1793,6 +1793,21 @@ code {
   color: #B91C1C;
 }
 
+.frame-timer-pill.expired {
+  background: #991B1B;
+  border-color: #7F1D1D;
+  color: #FFFFFF;
+}
+
+.kiosk-studio-shell.is-time-locked .kiosk-studio-right-scroll,
+.kiosk-studio-shell.is-time-locked .s7-photo-picker-bar,
+.kiosk-studio-shell.is-time-locked #previewCanvas,
+.kiosk-studio-shell.is-time-locked #slotCropBar {
+  opacity: 0.62;
+  pointer-events: none;
+  user-select: none;
+}
+
 .expiry-pill {
   background: var(--warning-bg);
   border-color: var(--warning-border);
