@@ -215,6 +215,9 @@
   const paneUpload = document.getElementById("paneUpload");
   const cameraVideo = document.getElementById("cameraVideo");
   const cameraPlaceholder = document.getElementById("cameraPlaceholder");
+  const captureZeroTimeoutOverlay = document.getElementById("captureZeroTimeoutOverlay");
+  const btnCaptureTimeoutRestart = document.getElementById("btnCaptureTimeoutRestart");
+  const btnCaptureTimeoutHome = document.getElementById("btnCaptureTimeoutHome");
   const cameraFlash = document.getElementById("cameraFlash");
   const cameraCountdown = document.getElementById("cameraCountdown");
   const shotReviewOverlay = document.getElementById("shotReviewOverlay");
@@ -352,6 +355,7 @@
   const BOOTH_STORAGE_KEY = "smc_active_booth_token";
   const PHOTO_STORAGE_PREFIX = "pb_photos_";
   const FRAME_DEADLINE_PREFIX = "pb_frame_deadline_";
+  const CAPTURE_DEADLINE_PREFIX = "pb_capture_deadline_";
   const FRAME_SELECT_DURATION_MS = 90000;
 
   function clearAllStoredSessionPhotos() {
@@ -374,6 +378,68 @@
     ).trim();
     if (!cleanTok) return "";
     return `${FRAME_DEADLINE_PREFIX}${cleanTok}`;
+  }
+
+  function getCaptureDeadlineKey(tok = state.boothToken) {
+    const cleanTok = String(
+      tok ||
+        (state.boothSession && (state.boothSession.session_token || state.boothSession.session_code)) ||
+        state.selectedSessionId ||
+        ""
+    ).trim();
+    if (!cleanTok) return "";
+    return `${CAPTURE_DEADLINE_PREFIX}${cleanTok}`;
+  }
+
+  function getPackageCaptureDurationSec(pkg = getSelectedPackage()) {
+    const raw = Number((pkg && (pkg.capture_seconds || pkg.shoot_duration_sec)) || 90);
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 90;
+  }
+
+  function getStoredCaptureDeadline(tok = state.boothToken) {
+    const key = getCaptureDeadlineKey(tok);
+    if (!key) return null;
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearAllCaptureDeadlines() {
+    state.captureDeadline = null;
+    try {
+      const toRemove = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(CAPTURE_DEADLINE_PREFIX)) toRemove.push(k);
+      }
+      toRemove.forEach((k) => sessionStorage.removeItem(k));
+    } catch (_) {}
+  }
+
+  function getOrCreateCaptureDeadline(pkg = getSelectedPackage(), tok = state.boothToken) {
+    const stored = getStoredCaptureDeadline(tok);
+    if (stored) {
+      state.captureDeadline = stored;
+      return stored;
+    }
+    if (Number.isFinite(state.captureDeadline) && state.captureDeadline > 0) {
+      return state.captureDeadline;
+    }
+    const durationSec = getPackageCaptureDurationSec(pkg);
+    const freshDeadline = Date.now() + durationSec * 1000;
+    state.captureDeadline = freshDeadline;
+    const key = getCaptureDeadlineKey(tok);
+    if (key) {
+      try {
+        sessionStorage.setItem(key, String(freshDeadline));
+      } catch (_) {}
+    }
+    return freshDeadline;
   }
 
   function clearAllFrameSelectDeadlines() {
@@ -1347,10 +1413,13 @@
     syncFrameSelectCountdownTick();
   }
 
-  // Guard #1: Recompute from exact frameSelectDeadline whenever user returns to the tab
+  // Guard #1: Recompute from exact deadline whenever user returns to the tab (both Screen 6 Capture & Screen 7 Frame Select)
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.currentScreen === 7) {
+    if (document.hidden) return;
+    if (state.currentScreen === 7) {
       syncFrameSelectCountdownTick();
+    } else if (state.currentScreen === 6 && (state.pkgTimerRunning || getStoredCaptureDeadline())) {
+      syncCaptureCountdownTick();
     }
   });
 
@@ -1502,8 +1571,28 @@
       fetchModes();
       fetchPrintPackages();
     } else if (target === 6) {
-      updatePackageTimerUI();
-      renderPhotos();
+      if (captureZeroTimeoutOverlay && !captureTimeExpired) {
+        captureZeroTimeoutOverlay.classList.add("hidden");
+      }
+      const existingCaptureDeadline = getStoredCaptureDeadline();
+      if (existingCaptureDeadline) {
+        const remMs = existingCaptureDeadline - Date.now();
+        state.pkgTimeLeftSec = Math.max(0, Math.ceil(remMs / 1000));
+        updatePackageTimerUI();
+        renderPhotos();
+        if (remMs <= 0) {
+          handleCaptureSessionTimeout();
+        } else {
+          startPackageSessionTimer();
+        }
+      } else {
+        const pkg6 = getSelectedPackage();
+        if (pkg6 && !state.pkgTimerRunning && !captureTimeExpired) {
+          state.pkgTimeLeftSec = getPackageCaptureDurationSec(pkg6);
+        }
+        updatePackageTimerUI();
+        renderPhotos();
+      }
     } else if (target === 7) {
       if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
         restoreSessionPhotosFromStorage(state.boothToken);
@@ -1561,6 +1650,12 @@
     setFrameStudioEditingLocked(false);
     clearAllFrameSelectDeadlines();
     stopPackageSessionTimer();
+    cancelActiveCaptureTasks({ lockOnly: false });
+    captureTimeoutHandled = false;
+    captureTimeExpired = false;
+    clearAllCaptureDeadlines();
+    if (captureZeroTimeoutOverlay) captureZeroTimeoutOverlay.classList.add("hidden");
+    if (btnStartPkgTimer) btnStartPkgTimer.disabled = false;
     stopS8AutoResetTimer();
     closeBuyMorePrintModal();
     stopCamera();
@@ -1654,11 +1749,18 @@
       state.selectedFrameId = null;
       state.s8CompletedData = null;
       frameSelectTimeoutHandled = false;
+      captureTimeoutHandled = false;
+      captureTimeExpired = false;
       isCompleting = false;
+      isCapturing = false;
       state.exporting = false;
+      state.capturing = false;
       setFrameStudioEditingLocked(false);
       clearAllStoredSessionPhotos();
       clearAllFrameSelectDeadlines();
+      clearAllCaptureDeadlines();
+      if (captureZeroTimeoutOverlay) captureZeroTimeoutOverlay.classList.add("hidden");
+      if (btnStartPkgTimer) btnStartPkgTimer.disabled = false;
       saveActiveBoothToken(state.boothToken);
       state.cameraSessionId = data.session.photo_folder_id || null;
       state.selectedSessionId = data.session.photo_folder_id || null;
@@ -1972,8 +2074,12 @@
     } catch (_) {}
   }
 
-  // ---------- 6 Shoot Packages & Synced Countdown Timers ----------
-  let pkgTimerInterval = null;
+  // ---------- 6 Shoot Packages & Synced Dynamic Capture Countdown Timers ----------
+  let pkgTimerHandle = null;
+  let perShotCountdownCancel = null;
+  let captureTimeoutHandled = false;
+  let captureTimeExpired = false;
+  let isCapturing = false;
 
   function formatMMSS(sec) {
     const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -2056,18 +2162,54 @@
     return !state.unlockedPackageIds.has(pkg.id);
   }
 
+  function cancelPerShotCountdown() {
+    if (typeof perShotCountdownCancel === "function") {
+      const fn = perShotCountdownCancel;
+      perShotCountdownCancel = null;
+      try {
+        fn();
+      } catch (_) {}
+    }
+    if (cameraCountdown) cameraCountdown.classList.add("hidden");
+  }
+
   function stopPackageSessionTimer() {
-    if (pkgTimerInterval) {
-      clearInterval(pkgTimerInterval);
-      pkgTimerInterval = null;
+    if (pkgTimerHandle) {
+      clearTimeout(pkgTimerHandle);
+      pkgTimerHandle = null;
     }
     state.pkgTimerRunning = false;
-    if (btnStartPkgTimer) btnStartPkgTimer.textContent = "▶ Bắt đầu";
+    if (btnStartPkgTimer && !captureTimeExpired) {
+      btnStartPkgTimer.textContent = "▶ Bắt đầu";
+    }
+  }
+
+  function cancelActiveCaptureTasks({ lockOnly = true } = {}) {
+    stopPackageSessionTimer();
+    cancelPerShotCountdown();
+    state.autoShooting = false;
+    isCapturing = false;
+    state.capturing = false;
+    if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
+    if (lockOnly) {
+      captureTimeExpired = true;
+      state.captureEnded = true;
+      if (btnStartPkgTimer) {
+        btnStartPkgTimer.disabled = true;
+        btnStartPkgTimer.textContent = "🔒 Hết giờ";
+      }
+      if (btnCapture) btnCapture.disabled = true;
+      if (btnAutoShoot) {
+        btnAutoShoot.disabled = true;
+        btnAutoShoot.textContent = "🎬 Chụp tự động đủ gói";
+      }
+    }
   }
 
   function updatePackageTimerUI() {
     const pkg = getSelectedPackage();
     if (!pkg) return;
+    const durSec = getPackageCaptureDurationSec(pkg);
     if (pkgTimerName) pkgTimerName.textContent = pkg.name;
     if (pkgShotsProgress) pkgShotsProgress.textContent = `Đã chụp: ${state.pkgShotsTaken} / ${pkg.shot_count} tấm`;
     if (pkgPerShotPill) pkgPerShotPill.textContent = `⏳ ${pkg.countdown_per_shot_sec}s / tấm`;
@@ -2077,32 +2219,92 @@
       pkgDurationClock.classList.toggle("done", state.pkgTimeLeftSec <= 0);
     }
     if (activePackagePill) {
-      activePackagePill.textContent = `${pkg.name} • ${formatMMSS(pkg.shoot_duration_sec)} • ${pkg.countdown_per_shot_sec}s/tấm`;
+      activePackagePill.textContent = `${pkg.name} • ${formatMMSS(durSec)} • ${pkg.countdown_per_shot_sec}s/tấm`;
     }
+  }
+
+  async function handleCaptureSessionTimeout() {
+    // 1. Immediately cancel total timer, per-shot countdown (Xs/tấm), camera loop & lock start/shutter buttons (ZERO ghost shots!)
+    state.pkgTimeLeftSec = 0;
+    cancelActiveCaptureTasks({ lockOnly: true });
+    updatePackageTimerUI();
+
+    if (captureTimeoutHandled || state.currentScreen !== 6) return;
+    captureTimeoutHandled = true;
+
+    playCountdownBeep(true);
+    const pkg = getSelectedPackage();
+
+    // 2. Check real captured photos count (restore per-token sessionStorage backup if needed; NEVER wipe capturedPhotos!)
+    if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
+      restoreSessionPhotosFromStorage(state.boothToken);
+    }
+    const curSession = getSelectedSession();
+    const totalCaptured = Math.max(
+      (state.capturedPhotos || []).length,
+      curSession && Array.isArray(curSession.photos) ? curSession.photos.length : 0
+    );
+
+    // 3a. If >= 1 photo captured (full, extra, or partial) -> automatically advance straight to Step 6/7 (Chọn Khung & Filter)
+    if (totalCaptured > 0) {
+      showToast(
+        `⏰ Đã hết thời gian chụp (${formatMMSS(getPackageCaptureDurationSec(pkg))}) — tự động chuyển sang Bước 6/7 với ${totalCaptured} ảnh đã chụp!`
+      );
+      await proceedFromCameraToFrameStudio({ autoTriggered: true });
+      return;
+    }
+
+    // 3b. If 0 photos captured -> NEVER jump to empty Step 6/7; stop camera & show clear restart / home prompt
+    stopCamera();
+    if (captureZeroTimeoutOverlay) {
+      captureZeroTimeoutOverlay.classList.remove("hidden");
+    }
+    showToast("⏰ Đã hết thời gian chụp và chưa có ảnh nào — bấm Bắt đầu lại hoặc Về trang chủ.");
+  }
+
+  function syncCaptureCountdownTick() {
+    if (state.currentScreen !== 6) {
+      stopPackageSessionTimer();
+      return;
+    }
+    const pkg = getSelectedPackage();
+    const deadline = getOrCreateCaptureDeadline(pkg);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      handleCaptureSessionTimeout();
+      return;
+    }
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    state.pkgTimeLeftSec = remainingSec;
+    updatePackageTimerUI();
+    if (pkgTimerHandle) {
+      clearTimeout(pkgTimerHandle);
+      pkgTimerHandle = null;
+    }
+    const nextDelayMs = Math.max(200, Math.min(1000, remainingMs - (remainingSec - 1) * 1000 + 30));
+    pkgTimerHandle = setTimeout(() => {
+      pkgTimerHandle = null;
+      syncCaptureCountdownTick();
+    }, nextDelayMs);
   }
 
   function startPackageSessionTimer() {
     const pkg = getSelectedPackage();
-    if (!pkg) return;
-    if (state.pkgTimeLeftSec <= 0) {
-      state.pkgTimeLeftSec = pkg.shoot_duration_sec;
+    if (!pkg || captureTimeExpired || state.captureEnded) return;
+    if (pkgTimerHandle) return;
+    const deadline = getOrCreateCaptureDeadline(pkg);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      handleCaptureSessionTimeout();
+      return;
     }
-    if (pkgTimerInterval) return;
+    captureTimeoutHandled = false;
     state.pkgTimerRunning = true;
-    if (btnStartPkgTimer) btnStartPkgTimer.textContent = "⏸ Tạm dừng";
-    updatePackageTimerUI();
-    pkgTimerInterval = setInterval(() => {
-      if (state.pkgTimeLeftSec <= 1) {
-        state.pkgTimeLeftSec = 0;
-        stopPackageSessionTimer();
-        updatePackageTimerUI();
-        playCountdownBeep(true);
-        showToast(`⏰ Đã hết thời gian chụp (${formatMMSS(pkg.shoot_duration_sec)}) của ${pkg.name}!`);
-        return;
-      }
-      state.pkgTimeLeftSec -= 1;
-      updatePackageTimerUI();
-    }, 1000);
+    if (btnStartPkgTimer) {
+      btnStartPkgTimer.disabled = false;
+      btnStartPkgTimer.textContent = "⏸ Đang đếm";
+    }
+    syncCaptureCountdownTick();
   }
 
   function getRequiredPackageSlots() {
@@ -2142,7 +2344,8 @@
 
     state.selectedPackageId = pkg.id;
     stopPackageSessionTimer();
-    state.pkgTimeLeftSec = pkg.shoot_duration_sec;
+    const pkgDurSec = getPackageCaptureDurationSec(pkg);
+    state.pkgTimeLeftSec = pkgDurSec;
     state.pkgShotsTaken = 0;
 
     if (slotsChanged) {
@@ -2150,6 +2353,10 @@
       state.capturedPhotos = [];
       resetAllSlots(0);
       clearAllStoredSessionPhotos();
+      clearAllCaptureDeadlines();
+      captureTimeoutHandled = false;
+      captureTimeExpired = false;
+      if (btnStartPkgTimer) btnStartPkgTimer.disabled = false;
     }
 
     // Sync per-shot countdown timer to package setting
@@ -2178,6 +2385,7 @@
   if (btnStartPkgTimer) {
     btnStartPkgTimer.addEventListener("click", (e) => {
       e.preventDefault();
+      if (captureTimeExpired || state.captureEnded) return;
       if (state.pkgTimerRunning) {
         stopPackageSessionTimer();
       } else {
@@ -2189,13 +2397,47 @@
   if (btnResetPkgTimer) {
     btnResetPkgTimer.addEventListener("click", (e) => {
       e.preventDefault();
+      if (captureTimeExpired || state.captureEnded) return;
       const pkg = getSelectedPackage();
       if (!pkg) return;
       stopPackageSessionTimer();
-      state.pkgTimeLeftSec = pkg.shoot_duration_sec;
+      clearAllCaptureDeadlines();
+      const durSec = getPackageCaptureDurationSec(pkg);
+      state.pkgTimeLeftSec = durSec;
       state.pkgShotsTaken = 0;
       updatePackageTimerUI();
-      showToast(`↺ Đã đặt lại đồng hồ về ${formatMMSS(pkg.shoot_duration_sec)}`);
+      showToast(`↺ Đã đặt lại đồng hồ về ${formatMMSS(durSec)}`);
+    });
+  }
+
+  if (btnCaptureTimeoutRestart) {
+    btnCaptureTimeoutRestart.addEventListener("click", async (e) => {
+      e.preventDefault();
+      const pkg = getSelectedPackage();
+      clearAllCaptureDeadlines();
+      captureTimeoutHandled = false;
+      captureTimeExpired = false;
+      state.captureEnded = false;
+      isCapturing = false;
+      state.capturing = false;
+      state.pkgShotsTaken = 0;
+      state.pkgTimeLeftSec = getPackageCaptureDurationSec(pkg);
+      if (captureZeroTimeoutOverlay) captureZeroTimeoutOverlay.classList.add("hidden");
+      if (btnStartPkgTimer) {
+        btnStartPkgTimer.disabled = false;
+        btnStartPkgTimer.textContent = "▶ Bắt đầu";
+      }
+      updatePackageTimerUI();
+      syncBoothStepperUI();
+      await startCamera();
+    });
+  }
+
+  if (btnCaptureTimeoutHome) {
+    btnCaptureTimeoutHome.addEventListener("click", async (e) => {
+      e.preventDefault();
+      if (captureZeroTimeoutOverlay) captureZeroTimeoutOverlay.classList.add("hidden");
+      await resetKioskToWelcome();
     });
   }
 
@@ -3590,25 +3832,46 @@
   });
 
   async function runCountdown(sec) {
-    if (sec <= 0) return;
+    cancelPerShotCountdown();
+    if (captureTimeExpired || state.captureEnded || !state.mediaStream) return false;
+    if (!sec || sec <= 0) return true;
     cameraCountdown.classList.remove("hidden");
     for (let i = sec; i >= 1; i--) {
-      if (state.captureEnded || !state.mediaStream) {
+      if (captureTimeExpired || state.captureEnded || !state.mediaStream || state.currentScreen !== 6) {
         cameraCountdown.classList.add("hidden");
-        return;
+        return false;
       }
       cameraCountdown.textContent = String(i);
       // Mall booth standard: crisp countdown beep on final 3 seconds
       if (i <= 3) {
         playCountdownBeep(i === 1);
       }
-      await new Promise((r) => setTimeout(r, 950));
+      const aborted = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (wasAborted) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(tid);
+          if (perShotCountdownCancel === cancelThis) perShotCountdownCancel = null;
+          resolve(wasAborted);
+        };
+        const cancelThis = () => finish(true);
+        perShotCountdownCancel = cancelThis;
+        const tid = setTimeout(() => finish(false), 950);
+      });
+      if (aborted || captureTimeExpired || state.captureEnded || !state.mediaStream || state.currentScreen !== 6) {
+        cameraCountdown.classList.add("hidden");
+        return false;
+      }
     }
     cameraCountdown.classList.add("hidden");
+    return true;
   }
 
   async function captureCameraFrame() {
-    if (!state.mediaStream || state.capturing || state.captureEnded) return false;
+    if (captureTimeExpired || state.captureEnded || !state.mediaStream || isCapturing || state.capturing || state.currentScreen !== 6) {
+      return false;
+    }
     const activePkg = getSelectedPackage();
     if (state.pricingEnabled && state.boothSession && !["paid", "capturing"].includes(state.boothSession.status)) {
       if (activePkg && isPackageLocked(activePkg)) {
@@ -3620,12 +3883,17 @@
     if (!state.pkgTimerRunning && activePkg) {
       startPackageSessionTimer();
     }
+    if (captureTimeExpired || state.captureEnded) return false;
+
+    isCapturing = true;
     state.capturing = true;
     btnCapture.disabled = true;
 
     try {
-      await runCountdown(state.timerSeconds);
-      if (state.captureEnded || !state.mediaStream) return false;
+      const countdownOk = await runCountdown(state.timerSeconds);
+      if (countdownOk === false || captureTimeExpired || state.captureEnded || !state.mediaStream || state.currentScreen !== 6) {
+        return false;
+      }
 
       const vw = cameraVideo.videoWidth || 1280;
       const vh = cameraVideo.videoHeight || 960;
@@ -3664,12 +3932,16 @@
         cctx.restore();
       }
 
+      if (captureTimeExpired || state.captureEnded || state.currentScreen !== 6) {
+        return false;
+      }
+
       playShutterSound();
       triggerFlashEffect();
 
       // Instant 1.5-second shot review overlay while uploading in parallel
       const reviewPromise = (async () => {
-        if (shotReviewOverlay && shotReviewImg) {
+        if (shotReviewOverlay && shotReviewImg && !captureTimeExpired && !state.captureEnded) {
           shotReviewImg.src = captureCanvas.toDataURL("image/jpeg", 0.86);
           if (shotReviewBadge) {
             const targetShots = activePkg ? activePkg.shot_count : 4;
@@ -3683,6 +3955,9 @@
 
       const backupDataUrl = createLightweightJpegDataUrl(captureCanvas, 1200, 0.75);
       const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.90));
+      if (captureTimeExpired || state.captureEnded || state.currentScreen !== 6 || !blob) {
+        return false;
+      }
       const fd = new FormData();
       fd.append("file", blob, "capture.jpg");
       if (state.cameraSessionId) {
@@ -3697,6 +3972,9 @@
         reviewPromise,
       ]);
       if (handleAuthFailure(res.status)) return false;
+      if (captureTimeExpired || state.captureEnded || state.currentScreen !== 6) {
+        return false;
+      }
       const data = await res.json();
       if (res.status === 409) {
         state.captureEnded = true;
@@ -3743,11 +4021,14 @@
       return true;
     } catch (err) {
       if (shotReviewOverlay) shotReviewOverlay.classList.add("hidden");
-      showToast("❌ Lỗi chụp ảnh: " + err.message);
+      if (!captureTimeExpired && !state.captureEnded) {
+        showToast("❌ Lỗi chụp ảnh: " + err.message);
+      }
       return false;
     } finally {
+      isCapturing = false;
       state.capturing = false;
-      btnCapture.disabled = !state.mediaStream || state.captureEnded;
+      btnCapture.disabled = !state.mediaStream || state.captureEnded || captureTimeExpired;
     }
   }
 
@@ -3767,10 +4048,17 @@
       state.autoShooting = true;
       btnAutoShoot.textContent = "⏹ Dừng chụp tự động";
       try {
-        while (state.autoShooting && state.mediaStream && !state.captureEnded && state.pkgShotsTaken < targetShots) {
-          if (state.pkgTimeLeftSec <= 0) break;
+        while (
+          state.autoShooting &&
+          state.mediaStream &&
+          !state.captureEnded &&
+          !captureTimeExpired &&
+          state.currentScreen === 6 &&
+          state.pkgShotsTaken < targetShots
+        ) {
+          if (state.pkgTimeLeftSec <= 0 || captureTimeExpired) break;
           const ok = await captureCameraFrame();
-          if (!ok) break;
+          if (!ok || captureTimeExpired || state.captureEnded) break;
         }
         if (state.pkgShotsTaken >= targetShots && !state.captureEnded) {
           showToast(`🎉 Đã chụp xong đủ ${targetShots} tấm! Hãy bấm "Chọn khung (Kết thúc chụp)"!`);
@@ -4294,85 +4582,119 @@
     renderPreview();
   });
 
+  async function proceedFromCameraToFrameStudio({ autoTriggered = false } = {}) {
+    if (finishingCapture) return false;
+    const curSession = getSelectedSession();
+    const totalAvail = Math.max(
+      (state.capturedPhotos || []).length,
+      curSession && Array.isArray(curSession.photos) ? curSession.photos.length : 0
+    );
+    if (totalAvail <= 0) {
+      if (!autoTriggered) {
+        showToast("⚠️ Bạn chưa chụp hoặc tải tấm ảnh nào! Hãy chụp ảnh trước khi chọn khung.");
+      }
+      return false;
+    }
+
+    finishingCapture = true;
+    setButtonBusy(
+      btnGoToFrame,
+      true,
+      autoTriggered ? "Hết giờ — Đang chuyển sang Chọn khung..." : "Đang khóa Camera..."
+    );
+    try {
+      // Screen 6 -> Screen 7: Cancel all timers/countdowns cleanly, collect recorded video, then lock Camera
+      cancelActiveCaptureTasks({ lockOnly: true });
+      clearAllCaptureDeadlines();
+      if (captureZeroTimeoutOverlay) captureZeroTimeoutOverlay.classList.add("hidden");
+      const collectedVideo = await stopAndCollectRecordedVideo();
+      stopCamera();
+      if (state.boothToken && collectedVideo && collectedVideo.blob && collectedVideo.blob.size > 0) {
+        uploadRecordedVideoInBackground(state.boothToken, collectedVideo);
+      }
+      recordedVideoBlob = null;
+
+      if (state.boothToken) {
+        try {
+          const res = await fetchWithTimeout(
+            `/api/sessions/${encodeURIComponent(state.boothToken)}/finish-capture`,
+            { method: "POST" },
+            10000
+          );
+          if (res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (data.session) state.boothSession = data.session;
+          }
+        } catch (_) {
+          // Proceed to frame selection even if network hiccupped; /complete enforces server state cleanly
+        }
+      }
+
+      state.captureEnded = true;
+      syncBoothStepperUI();
+
+      // Ensure frames are loaded before picking matching frame
+      if (!state.frames || !state.frames.length) {
+        try {
+          await fetchFrames();
+        } catch (_) {}
+      }
+
+      // HARD PACKAGE <-> FRAME BINDING: Pick ONLY a frame matching `required_slots` (from chosen package)
+      const latestSession = getSelectedSession();
+      const capturedCount = Math.max(
+        (state.capturedPhotos || []).length,
+        latestSession && Array.isArray(latestSession.photos) ? latestSession.photos.length : 0
+      );
+      const reqPkgSlots = getRequiredPackageSlots();
+      const targetSlots = reqPkgSlots || capturedCount;
+      const exactMatchFrames = state.frames.filter(
+        (f) => ((f.slots || []).length || Number(f.slot_count || 0)) === targetSlots
+      );
+      const unlockedExact = exactMatchFrames.find((f) => !isFrameLocked(f)) || exactMatchFrames[0] || null;
+      if (unlockedExact && unlockedExact.id) {
+        state.selectedFrameId = unlockedExact.id;
+      } else {
+        state.selectedFrameId = null;
+      }
+      const needed = state.selectedFrameId ? getRequiredSlotCount() : targetSlots;
+      if (!state.selectedFrameId) {
+        goToScreen(7);
+        startFrameSelectTimer();
+        showToast(`⚠️ Chưa có khung nào cho gói ${targetSlots} ảnh — bạn có thể bấm "Đổi gói chụp".`);
+      } else {
+        // Smart auto-fill: NEVER wipe capturedPhotos when entering Screen 7! Preserve valid selection & auto-fill up to `needed`.
+        ensureSmartAutoFillSlots(needed);
+        goToScreen(7);
+        startFrameSelectTimer();
+        if (autoTriggered) {
+          showToast(
+            `⏰ Hết giờ chụp! Đã chuyển sang Chọn Khung & Filter với toàn bộ ${capturedCount} ảnh đã chụp.`
+          );
+        } else if (capturedCount > needed) {
+          showToast(
+            `🔒 Đã tự xếp ${needed} ảnh vào khung — bạn có thể chọn ô trên khung để đổi ảnh trong ${capturedCount} tấm đã chụp!`
+          );
+        } else {
+          showToast(`🔒 Đã khóa Camera! Đã tự điền ${getFilledSlotCount(needed)}/${needed} ảnh vào khung.`);
+        }
+      }
+      return true;
+    } catch (err) {
+      showToast("❌ " + ((err && err.message) || "Không thể chuyển sang bước chọn khung."));
+      return false;
+    } finally {
+      finishingCapture = false;
+      setButtonBusy(btnGoToFrame, false);
+      const curS = getSelectedSession();
+      updateGoToFrameButtonState(curS && Array.isArray(curS.photos) ? curS.photos.length : 0);
+    }
+  }
+
   if (btnGoToFrame) {
     btnGoToFrame.addEventListener("click", async (e) => {
       e.preventDefault();
-      if (finishingCapture) return;
-      const curSession = getSelectedSession();
-      if (!curSession || !curSession.photos || !curSession.photos.length) {
-        showToast("⚠️ Bạn chưa chụp hoặc tải tấm ảnh nào! Hãy chụp ảnh trước khi chọn khung.");
-        return;
-      }
-
-      finishingCapture = true;
-      setButtonBusy(btnGoToFrame, true, "Đang khóa Camera...");
-      try {
-        // Screen 6 -> Screen 7: Wait cleanly for MediaRecorder onstop (verify blob.size > 0), then lock Camera
-        state.autoShooting = false;
-        stopPackageSessionTimer();
-        const collectedVideo = await stopAndCollectRecordedVideo();
-        stopCamera();
-        if (state.boothToken && collectedVideo && collectedVideo.blob && collectedVideo.blob.size > 0) {
-          uploadRecordedVideoInBackground(state.boothToken, collectedVideo);
-        }
-        recordedVideoBlob = null;
-
-        if (state.boothToken) {
-          try {
-            const res = await fetchWithTimeout(
-              `/api/sessions/${encodeURIComponent(state.boothToken)}/finish-capture`,
-              { method: "POST" },
-              10000
-            );
-            if (res.ok) {
-              const data = await res.json().catch(() => ({}));
-              if (data.session) state.boothSession = data.session;
-            }
-          } catch (_) {
-            // Proceed to frame selection even if network hiccupped; /complete enforces server state cleanly
-          }
-        }
-
-        state.captureEnded = true;
-        syncBoothStepperUI();
-
-        // HARD PACKAGE <-> FRAME BINDING: Pick ONLY a frame matching `required_slots` (from chosen package)
-        const capturedCount = curSession.photos.length;
-        const reqPkgSlots = getRequiredPackageSlots();
-        const targetSlots = reqPkgSlots || capturedCount;
-        const exactMatchFrames = state.frames.filter(
-          (f) => ((f.slots || []).length || Number(f.slot_count || 0)) === targetSlots
-        );
-        const unlockedExact = exactMatchFrames.find((f) => !isFrameLocked(f)) || exactMatchFrames[0] || null;
-        if (unlockedExact && unlockedExact.id) {
-          state.selectedFrameId = unlockedExact.id;
-        } else {
-          state.selectedFrameId = null;
-        }
-        const needed = state.selectedFrameId ? getRequiredSlotCount() : targetSlots;
-        if (!state.selectedFrameId) {
-          goToScreen(7);
-          startFrameSelectTimer();
-          showToast(`⚠️ Chưa có mẫu khung ${targetSlots} ô khả dụng — bạn có thể bấm "Đổi gói chụp".`);
-        } else {
-          // Smart auto-fill: NEVER wipe to 0/N when entering Screen 7! Preserve valid selection & auto-fill up to `needed`.
-          ensureSmartAutoFillSlots(needed);
-          goToScreen(7);
-          startFrameSelectTimer();
-          if (capturedCount > needed) {
-            showToast(`🔒 Đã tự xếp ${needed} ảnh vào khung — bạn có thể bấm "🖼️ Chọn ảnh vào khung" để đổi ảnh trong ${capturedCount} tấm đã chụp!`);
-          } else {
-            showToast(`🔒 Đã khóa Camera! Đã tự điền ${getFilledSlotCount(needed)}/${needed} ảnh vào khung.`);
-          }
-        }
-      } catch (err) {
-        showToast("❌ " + ((err && err.message) || "Không thể chuyển sang bước chọn khung."));
-      } finally {
-        finishingCapture = false;
-        setButtonBusy(btnGoToFrame, false);
-        const curS = getSelectedSession();
-        updateGoToFrameButtonState(curS && Array.isArray(curS.photos) ? curS.photos.length : 0);
-      }
+      await proceedFromCameraToFrameStudio({ autoTriggered: false });
     });
   }
 

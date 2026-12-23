@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261223j" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261223k" />
 </head>
 <body class="kiosk-body">
 
@@ -315,6 +315,17 @@
                   Bấm nút bên dưới để bật Camera và bắt đầu tạo dáng ngay!
                 </span>
                 <button class="btn btn-primary" id="btnStartCamera" type="button">📷 Bật Camera ngay</button>
+              </div>
+              <div class="capture-timeout-overlay hidden" id="captureZeroTimeoutOverlay" role="alert">
+                <div style="font-size:44px;">⏰</div>
+                <strong style="font-size:17px; color:#1A1A1A;">Đã hết thời gian chụp và chưa có ảnh nào</strong>
+                <span style="font-size:13.5px; color:var(--text-muted); max-width:340px; line-height:1.5;">
+                  Đồng hồ chụp đã về 00:00 nhưng chưa ghi nhận tấm ảnh nào. Bạn có thể bắt đầu chụp lại ngay hoặc quay về trang chủ.
+                </span>
+                <div style="display:flex; gap:10px; flex-wrap:wrap; justify-content:center; margin-top:4px;">
+                  <button class="btn btn-primary" id="btnCaptureTimeoutRestart" type="button">🔄 Bắt đầu lại</button>
+                  <button class="btn btn-ghost" id="btnCaptureTimeoutHome" type="button">🏠 Về trang chủ</button>
+                </div>
               </div>
             </div>
 
@@ -725,6 +736,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261223j"></script>
+  <script src="/static/js/client.js?v=20261223k"></script>
 </body>
 </html>
