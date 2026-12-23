@@ -239,6 +239,7 @@ class BoothSession(Base):
     cloudinary_video_url = Column(String(1000), nullable=True)
     cloudinary_video_public_id = Column(String(255), nullable=True)
     raw_image_urls = Column(Text, nullable=True)
+    raw_upload_status = Column(String(24), default="done", nullable=False)  # uploading / done
     cloudinary_cleaned_at = Column(DateTime, nullable=True)
     process_video_url = Column(String(1000), nullable=True)
     process_video_filename = Column(String(255), nullable=True)
@@ -247,7 +248,6 @@ class BoothSession(Base):
     result_width = Column(Integer, default=1200, nullable=False)
     result_height = Column(Integer, default=1800, nullable=False)
     footer_text = Column(String(200), nullable=True)
-    raw_image_urls = Column(Text, nullable=True)
     hidden_in_album = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
@@ -357,6 +357,7 @@ def init_db() -> None:
         ("sessions", "cloudinary_video_url", "ALTER TABLE sessions ADD COLUMN cloudinary_video_url VARCHAR(1000)"),
         ("sessions", "cloudinary_video_public_id", "ALTER TABLE sessions ADD COLUMN cloudinary_video_public_id VARCHAR(255)"),
         ("sessions", "raw_image_urls", "ALTER TABLE sessions ADD COLUMN raw_image_urls TEXT"),
+        ("sessions", "raw_upload_status", "ALTER TABLE sessions ADD COLUMN raw_upload_status VARCHAR(24) NOT NULL DEFAULT 'done'"),
         ("sessions", "cloudinary_cleaned_at", "ALTER TABLE sessions ADD COLUMN cloudinary_cleaned_at TIMESTAMP"),
         ("print_jobs", "print_package_id", "ALTER TABLE print_jobs ADD COLUMN print_package_id VARCHAR(64)"),
         ("print_jobs", "price", "ALTER TABLE print_jobs ADD COLUMN price INTEGER NOT NULL DEFAULT 0"),
@@ -2451,6 +2452,7 @@ def _booth_session_to_dict(s: BoothSession) -> Dict[str, Any]:
         "cloudinary_video_url": getattr(s, "cloudinary_video_url", None) or "",
         "cloudinary_video_public_id": getattr(s, "cloudinary_video_public_id", None) or "",
         "raw_image_urls": _parse_raw_image_urls(getattr(s, "raw_image_urls", None)),
+        "raw_upload_status": (getattr(s, "raw_upload_status", None) or "done").strip().lower(),
         "cloudinary_cleaned_at": _iso_utc(getattr(s, "cloudinary_cleaned_at", None)),
         "process_video_url": s.process_video_url or "",
         "process_video_filename": s.process_video_filename or "",
@@ -2667,9 +2669,10 @@ def set_booth_session_cloudinary(
     cloudinary_video_url: Optional[str] = None,
     cloudinary_video_public_id: Optional[str] = None,
     raw_image_urls: Optional[List[Dict[str, Any]]] = None,
+    raw_upload_status: Optional[str] = None,
     video_status: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Persist Cloudinary secure URLs, public_ids & raw_image_urls directly to PostgreSQL with immediate commit."""
+    """Persist Cloudinary secure URLs, public_ids, raw_image_urls & raw_upload_status directly to PostgreSQL."""
     with SessionLocal() as db:
         row = db.query(BoothSession).filter(BoothSession.session_token == session_token).first()
         if not row:
@@ -2687,6 +2690,8 @@ def set_booth_session_cloudinary(
             row.cloudinary_video_public_id = cloudinary_video_public_id.strip()
         if raw_image_urls is not None:
             row.raw_image_urls = json.dumps(raw_image_urls, ensure_ascii=False)
+        if raw_upload_status in ("uploading", "done"):
+            row.raw_upload_status = raw_upload_status
         if video_status in ("processing", "ready", "no_video"):
             row.video_status = video_status
         row.updated_at = datetime.now(timezone.utc)

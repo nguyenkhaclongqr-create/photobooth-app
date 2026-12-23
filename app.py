@@ -376,13 +376,13 @@ def _format_raw_image_urls_for_client(
         if not _is_cloudinary_cdn_url(url):
             continue
         idx = int(item.get("index") or pos)
-        fname = str(item.get("filename") or f"{safe_code}_raw_{idx:02d}.jpg").strip()
+        fname = str(item.get("filename") or f"{safe_code}_raw_{idx}.jpg").strip()
         out.append({
             "index": idx,
             "secure_url": url,
             "public_id": str(item.get("public_id") or "").strip(),
             "filename": fname,
-            "download_url": build_cloudinary_attachment_url(url, f"{safe_code}_raw_{idx:02d}"),
+            "download_url": build_cloudinary_attachment_url(url, f"{safe_code}_raw_{idx}"),
         })
     return out
 
@@ -4588,6 +4588,7 @@ def _finalize_session_media_bg(
                 pass
 
     # Upload all raw session photos (JPEG 90%, max 2 concurrent workers, overwrite=False) in background so `/complete` returns QR instantly!
+    # Always transition `raw_upload_status` -> `"done"` in `finally` so `/d/{token}` never hangs on `"uploading"`.
     raw_uploaded_bg: List[Dict[str, Any]] = []
     if is_cloudinary_configured() and photo_paths and not (bs_cur and bs_cur.get("raw_image_urls")):
         try:
@@ -4601,13 +4602,25 @@ def _finalize_session_media_bg(
                 set_booth_session_cloudinary(
                     session_token=session_token,
                     raw_image_urls=raw_uploaded_bg,
+                    raw_upload_status="done",
                 )
                 update_db_export_media(
                     export_id=export_id,
                     raw_image_urls=raw_uploaded_bg,
                 )
+            else:
+                set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
         except Exception as exc:
             bg_log.warning("Background raw photos Cloudinary upload failed (%s): %s", session_token, exc)
+            try:
+                set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
+            except Exception:
+                pass
+    else:
+        try:
+            set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
+        except Exception:
+            pass
 
     has_valid_mp4_or_webm = bool(cloud_mp4_url or (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0))
     has_valid_gif = bool(cloud_gif_url or (gif_path and gif_path.exists() and gif_path.stat().st_size > 0))
@@ -4880,10 +4893,12 @@ async def api_complete_booth_session(
             if cl_up and cl_up.get("secure_url"):
                 primary_cloud_img_url = cl_up["secure_url"]
                 primary_cloud_img_pid = cl_up.get("public_id") or ""
+                init_raw_status = "uploading" if all_raw_paths else "done"
                 updated_after_cl = set_booth_session_cloudinary(
                     session_token=token,
                     cloudinary_image_url=primary_cloud_img_url,
                     cloudinary_image_public_id=primary_cloud_img_pid or None,
+                    raw_upload_status=init_raw_status,
                 )
                 if updated_after_cl:
                     completed_bs = updated_after_cl
@@ -5028,7 +5043,8 @@ async def api_complete_booth_session(
             completed_bs.get("raw_image_urls") or [],
             sess_code_now,
         ),
-        "raw_photos_processing": bool(all_raw_paths and is_cloudinary_configured() and not completed_bs.get("raw_image_urls")),
+        "raw_upload_status": completed_bs.get("raw_upload_status") or ("uploading" if (all_raw_paths and is_cloudinary_configured()) else "done"),
+        "raw_photos_processing": (completed_bs.get("raw_upload_status") == "uploading"),
         "image_url": resp_img_url,
         "download_url": resp_dl_url,
         "download_filename": f"{sess_code_now}.png",
@@ -6130,6 +6146,17 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
         pricing_on = get_pricing_enabled()
         prepaid_pp = get_db_print_package(bs["print_package_id"]) if bs.get("print_package_id") else None
         latest_pj = get_latest_print_job_for_session(tok)
+        formatted_raw_items = _format_raw_image_urls_for_client(
+            bs.get("raw_image_urls") or (rec.get("raw_image_urls") if rec else []) or [],
+            sess_code,
+        )
+        stored_raw_status = (bs.get("raw_upload_status") or "done").strip().lower()
+        # Only report "uploading" while background task is genuinely active (< 90s since completion and 0 raw items saved)
+        effective_raw_status = (
+            "uploading"
+            if (stored_raw_status == "uploading" and not formatted_raw_items and _is_session_recently_processing(bs))
+            else "done"
+        )
         return JSONResponse(
             {
                 "ok": True,
@@ -6141,10 +6168,8 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
                 "print_paid": bool(bs.get("print_paid")),
                 "cloudinary_image_url": raw_cloud_img if has_cloud_img else "",
                 "cloudinary_video_url": cloud_vid if has_cloud_vid else "",
-                "raw_image_urls": _format_raw_image_urls_for_client(
-                    bs.get("raw_image_urls") or (rec.get("raw_image_urls") if rec else []) or [],
-                    sess_code,
-                ),
+                "raw_image_urls": formatted_raw_items,
+                "raw_upload_status": effective_raw_status,
                 "image_storage": image_storage,
                 "drive_upload_status": bs.get("drive_upload_status") or "pending",
                 "drive_file_id": drive_comp_id,
@@ -6219,6 +6244,7 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
                 rec.get("raw_image_urls") or [],
                 f"PB_{rec['id'][:6].upper()}",
             ),
+            "raw_upload_status": "done",
             "image_url": f"/api/exports/{rec['id']}/image",
             "download_url": f"/api/exports/{rec['id']}/download",
             "download_filename": f"PB_{rec['id'][:6].upper()}.png",

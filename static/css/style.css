@@ -2381,7 +2381,7 @@ code {
 }
 
 .kiosk-canvas-stage #previewCanvas {
-  max-height: calc(100dvh - 285px);
+  max-height: min(60dvh, calc(100dvh - 285px));
   width: auto !important;
   max-width: 100%;
 }
@@ -2445,19 +2445,51 @@ code {
   flex-shrink: 0;
 }
 
-/* Screen 8: QR Result & Print Status */
+/* Screen 8 (Bước 7/7): QR Result & Print Status — never clips or overflows on small screens / Zalo */
+.kiosk-screen[data-screen="8"] {
+  overflow-y: auto;
+  overflow-x: hidden;
+  align-items: flex-start;
+  padding-top: 10px;
+  padding-bottom: 24px;
+}
+
+.kiosk-screen[data-screen="8"] .kiosk-wide-card {
+  margin: auto 0;
+  max-height: none;
+  overflow: visible;
+}
+
 .s8-result-grid {
-  height: 100%;
+  height: auto;
   align-items: center;
+  gap: 18px;
+}
+
+.s8-photo-box {
+  padding: 10px;
 }
 
 .s8-photo-box img {
-  max-height: calc(100dvh - 220px);
+  max-height: 60dvh;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.s8-qr-col {
+  gap: 8px;
+}
+
+.s8-qr-col .qr-box img {
+  max-width: 180px;
+  max-height: 180px;
 }
 
 .s8-print-box {
   width: 100%;
-  margin: 4px 0;
+  margin: 2px 0;
 }
 
 .s8-prepaid-badge {
@@ -2570,10 +2602,10 @@ code {
     grid-template-columns: 1fr;
   }
   .kiosk-canvas-stage #previewCanvas {
-    max-height: 440px;
+    max-height: 60dvh;
   }
   .s8-photo-box img {
-    max-height: 360px;
+    max-height: 60dvh;
   }
 }
 

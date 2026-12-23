@@ -373,11 +373,7 @@
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 10px;
-    }
-    @media (min-width: 520px) {
-      .raw-grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-      }
+      width: 100%;
     }
     .raw-card {
       background: var(--bg);
@@ -388,6 +384,8 @@
       flex-direction: column;
       gap: 7px;
       position: relative;
+      min-width: 0;
+      overflow: hidden;
     }
     .raw-img-wrap {
       position: relative;
@@ -699,12 +697,37 @@
         const rawSectionSlot = document.createElement("div");
         content.appendChild(rawSectionSlot);
 
+        function buildCloudinaryAttachClient(u, stem) {
+          const clean = safeUrl(u);
+          if (!clean || !clean.includes("res.cloudinary.com") || !clean.includes("/upload/")) return clean;
+          if (clean.includes("/upload/fl_attachment")) return clean;
+          const safeStem = String(stem || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+          const flag = safeStem ? `fl_attachment:${safeStem}` : "fl_attachment";
+          return clean.replace("/upload/", `/upload/${flag}/`);
+        }
+
         function renderRawPhotosSection(d) {
           rawSectionSlot.replaceChildren();
-          const rawList = Array.isArray(d.raw_image_urls) ? d.raw_image_urls.filter((it) => it && safeUrl(it.secure_url)) : [];
+          const rawUploadStatus = String(d.raw_upload_status || "done").toLowerCase();
+          // Guard #4: Strictly filter out any item missing a valid `secure_url`
+          const rawList = Array.isArray(d.raw_image_urls)
+            ? d.raw_image_urls.filter((it) => it && typeof it.secure_url === "string" && safeUrl(it.secure_url))
+            : [];
+
           if (!rawList.length) {
-            return 0; // Legacy sessions without raw_image_urls: hide cleanly with zero error
+            if (rawUploadStatus === "uploading") {
+              // Guard #1: Show live syncing banner when customer scans QR before background raw upload completes
+              const syncBanner = document.createElement("div");
+              syncBanner.className = "processing-banner";
+              syncBanner.style.marginTop = "16px";
+              syncBanner.textContent = "⏳ Đang đồng bộ ảnh lẻ... (tự động cập nhật sau vài giây)";
+              rawSectionSlot.appendChild(syncBanner);
+              return { count: 0, uploading: true };
+            }
+            // Legacy sessions or empty raw_image_urls: hide section completely with zero error
+            return { count: 0, uploading: false };
           }
+
           const sec = document.createElement("div");
           sec.className = "raw-section";
 
@@ -721,11 +744,14 @@
 
           const grid = document.createElement("div");
           grid.className = "raw-grid";
+          const sessCodeSafe = String(d.session_code || data.session_code || exportId).replace(/[^A-Za-z0-9_-]/g, "");
+
           rawList.forEach((item, i) => {
             const idxNum = item.index || (i + 1);
             const imgSrc = safeUrl(item.secure_url);
-            const dlHref = safeUrl(item.download_url) || imgSrc;
-            const dlFile = item.filename || `${data.session_code || exportId}_raw_${String(idxNum).padStart(2, "0")}.jpg`;
+            // Guard #3: Always attach `fl_attachment:{session_code}_raw_{i}` on each Cloudinary download button
+            const dlHref = safeUrl(item.download_url) || buildCloudinaryAttachClient(imgSrc, `${sessCodeSafe}_raw_${idxNum}`);
+            const dlFile = item.filename || `${sessCodeSafe}_raw_${idxNum}.jpg`;
 
             const card = document.createElement("div");
             card.className = "raw-card";
@@ -736,6 +762,16 @@
             imgEl.src = imgSrc;
             imgEl.alt = `Ảnh lẻ #${idxNum}`;
             imgEl.loading = "lazy";
+            // Guard #4: Remove broken card if an image ever fails to load (never leave a broken '?' tile)
+            imgEl.addEventListener("error", () => {
+              card.remove();
+              const remaining = grid.children.length;
+              if (remaining === 0) {
+                rawSectionSlot.replaceChildren();
+              } else {
+                hTitle.textContent = `📸 Ảnh lẻ đã chụp (${remaining} ảnh)`;
+              }
+            });
             const badge = document.createElement("span");
             badge.className = "raw-badge";
             badge.textContent = `#${idxNum}`;
@@ -753,13 +789,42 @@
 
           sec.append(head, rHint, grid);
           rawSectionSlot.appendChild(sec);
-          return rawList.length;
+          return { count: rawList.length, uploading: false };
         }
-        const initialRawCount = renderRawPhotosSection(data);
-        const createdMs = data.created_at ? Date.parse(data.created_at) : 0;
-        const recentlyCompleted = Boolean(createdMs && (Date.now() - createdMs) < 90000);
-        const needsRawPoll = initialRawCount === 0 && curImgSt === "ready" && recentlyCompleted;
-        const needsMediaPoll = initialVideoState === "processing" || curImgSt === "processing" || needsRawPoll;
+
+        const initialRawState = renderRawPhotosSection(data);
+        // Guard #1: Dedicated lightweight recursive retry (every 2.5s, max 5 tries) when `raw_upload_status === "uploading"`
+        if (initialRawState.uploading) {
+          let rawTries = 0;
+          const MAX_RAW_TRIES = 5;
+          const pollRawOnce = async () => {
+            if (rawTries >= MAX_RAW_TRIES) {
+              rawSectionSlot.replaceChildren();
+              return;
+            }
+            if (!document.hidden) {
+              rawTries += 1;
+              try {
+                const rr = await fetch(`/api/exports/${encodeURIComponent(exportId)}?_t=${Date.now()}`, { cache: "no-store" });
+                if (rr.ok) {
+                  const rd = await rr.json();
+                  const st = renderRawPhotosSection(rd);
+                  if (st.count > 0 || !st.uploading) {
+                    return; // Populated live or finished!
+                  }
+                }
+              } catch (_) {}
+            }
+            if (rawTries < MAX_RAW_TRIES) {
+              setTimeout(pollRawOnce, 2500);
+            } else {
+              rawSectionSlot.replaceChildren();
+            }
+          };
+          setTimeout(pollRawOnce, 2500);
+        }
+
+        const needsMediaPoll = initialVideoState === "processing" || curImgSt === "processing";
         if (needsMediaPoll) {
           let mediaTries = 0;
           const MAX_MEDIA_TRIES = 12; // 4s * 12 = max 48s, pauses when tab hidden
@@ -779,10 +844,11 @@
                   const vd = await vr.json();
                   const iSt = applyImageStatusUI(vd);
                   const vSt = renderMediaAndVideoState(vd);
-                  const rCnt = renderRawPhotosSection(vd);
-                  const rawDone = !needsRawPoll || rCnt > 0 || mediaTries >= 6;
-                  if (vSt !== "processing" && iSt !== "processing" && rawDone) {
-                    return; // All ready!
+                  if (Array.isArray(vd.raw_image_urls) && vd.raw_image_urls.length > 0) {
+                    renderRawPhotosSection(vd);
+                  }
+                  if (vSt !== "processing" && iSt !== "processing") {
+                    return;
                   }
                 }
               } catch (_) {}
