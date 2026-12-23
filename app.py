@@ -18,7 +18,8 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+import urllib.request
+from urllib.parse import quote, urlparse
 
 import httpx
 from authlib.integrations.starlette_client import OAuth
@@ -391,10 +392,14 @@ def _collect_all_session_raw_paths(
     source_folder: str,
     selected_paths: List[Path],
     all_photo_names: Optional[List[str]] = None,
+    photo_data_urls: Optional[Dict[str, str]] = None,
+    photo_urls: Optional[Dict[str, str]] = None,
 ) -> List[Path]:
     """
-    Collect ALL raw photos captured/uploaded in the session (e.g. all 5 shots even if the user
-    chose a 2-slot frame), deduplicated and preserving original capture order.
+    Collect ALL raw photos captured/uploaded in the session (e.g. all 10 shots even if the user
+    chose an 8-slot frame), deduplicated and preserving original capture order.
+    If local ephemeral files were wiped (e.g. Render restart), also materializes from
+    `photo_data_urls` / Cloudinary `photo_urls` when available.
     """
     ordered: List[Path] = []
     seen: set = set()
@@ -409,7 +414,13 @@ def _collect_all_session_raw_paths(
 
     # 1. Explicit full photo list sent by frontend (exact capture order)
     for fname in (all_photo_names or [])[:30]:
-        _add(resolve_photo_path(source_folder, fname))
+        resolved = _resolve_or_materialize_photo_path(
+            source_folder=source_folder,
+            fname=fname,
+            photo_data_urls=photo_data_urls,
+            photo_urls=photo_urls,
+        )
+        _add(resolved)
 
     # 2. ALWAYS also scan the session folder on disk (chronological) so ALL N captured photos
     # (e.g. all 10 photos even for an 8-slot frame) are guaranteed to appear on `/d/{token}`
@@ -429,6 +440,121 @@ def _collect_all_session_raw_paths(
         _add(p)
 
     return ordered
+
+
+def _is_safe_cloudinary_image_url(raw_url: str) -> bool:
+    """Strict SSRF allow-list: only HTTPS URLs hosted on res.cloudinary.com."""
+    try:
+        parsed = urlparse((raw_url or "").strip())
+        return parsed.scheme == "https" and (parsed.hostname or "").lower() == "res.cloudinary.com"
+    except Exception:
+        return False
+
+
+def _materialize_validated_image_bytes(source_folder: str, fname: str, img_bytes: bytes) -> Optional[Path]:
+    """
+    Validate raw image bytes (magic bytes + Pillow Image.open + MAX_IMAGE_PIXELS)
+    and materialize safely inside HOT_FOLDER_DIR/{source_folder}/{safe_fname}.
+    """
+    if not img_bytes or len(img_bytes) < 64 or len(img_bytes) > 15 * 1024 * 1024:
+        return None
+    safe_folder = re.sub(r"[^A-Za-z0-9_.-]", "", (source_folder or "").strip())[:80]
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "", Path(fname or "").name)[:120]
+    if not safe_folder or not safe_name or safe_name.startswith("."):
+        return None
+    if Path(safe_name).suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+        safe_name = f"{Path(safe_name).stem}.jpg"
+
+    hot_root = HOT_FOLDER_DIR.resolve()
+    target_dir = (hot_root / safe_folder).resolve()
+    if target_dir.parent != hot_root:
+        return None
+
+    # Validate actual image integrity via Pillow (decompression bomb protected by Image.MAX_IMAGE_PIXELS)
+    im = None
+    try:
+        im = Image.open(BytesIO(img_bytes))
+        im.verify()
+    except Exception:
+        return None
+    finally:
+        if im is not None:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = (target_dir / safe_name).resolve()
+    if target_path.parent != target_dir:
+        return None
+    target_path.write_bytes(img_bytes)
+    return target_path
+
+
+def _resolve_or_materialize_photo_path(
+    source_folder: str,
+    fname: str,
+    photo_data_urls: Optional[Dict[str, str]] = None,
+    photo_urls: Optional[Dict[str, str]] = None,
+    existing_raw_items: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """
+    3-tier photo resolver resilient to Render Free ephemeral disk wipes:
+      1. Local disk (`HOT_FOLDER_DIR/{source_folder}/{fname}`)
+      2. Direct frontend base64 data URL (`photo_data_urls[fname]`)
+      3. Validated Cloudinary HTTPS URL (`photo_urls[fname]` or `existing_raw_items`)
+    """
+    # Tier 1: Local disk
+    resolved = resolve_photo_path(source_folder, fname)
+    if resolved and resolved.exists() and resolved.stat().st_size > 0:
+        return resolved
+
+    # Tier 2: Direct base64 image data from frontend
+    if photo_data_urls and fname in photo_data_urls:
+        raw_data_url = str(photo_data_urls.get(fname) or "").strip()
+        if raw_data_url:
+            b64_part = raw_data_url.split(",", 1)[1] if "," in raw_data_url else raw_data_url
+            try:
+                decoded = base64.b64decode(b64_part, validate=False)
+                mat = _materialize_validated_image_bytes(source_folder, fname, decoded)
+                if mat:
+                    return mat
+            except Exception:
+                pass
+
+    # Tier 3: Cloudinary HTTPS URL (from payload.photo_urls or existing session raw_image_urls)
+    cand_urls: List[str] = []
+    if photo_urls and fname in photo_urls:
+        u = str(photo_urls.get(fname) or "").strip()
+        if _is_safe_cloudinary_image_url(u):
+            cand_urls.append(u)
+    if existing_raw_items:
+        base_stem = Path(fname).stem.lower()
+        for item in existing_raw_items:
+            if not isinstance(item, dict):
+                continue
+            item_url = str(item.get("secure_url") or "").strip()
+            item_fn = str(item.get("filename") or "").lower()
+            if item_url and _is_safe_cloudinary_image_url(item_url) and (
+                item_fn == fname.lower() or (base_stem and base_stem in item_fn)
+            ):
+                if item_url not in cand_urls:
+                    cand_urls.append(item_url)
+
+    for cl_url in cand_urls:
+        try:
+            req = urllib.request.Request(cl_url, headers={"User-Agent": "PhotoboothStudio/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                dl_bytes = resp.read(15 * 1024 * 1024 + 1)
+            if dl_bytes and len(dl_bytes) <= 15 * 1024 * 1024:
+                mat = _materialize_validated_image_bytes(source_folder, fname, dl_bytes)
+                if mat:
+                    return mat
+        except Exception:
+            continue
+
+    return None
 
 
 def _resolve_selected_slot_photo_names(
@@ -3304,6 +3430,8 @@ class ExportPayload(BaseModel):
     selected_photo_ids: Optional[List[str]] = None
     selected_photo_indices: Optional[List[int]] = None
     all_photos: List[str] = []
+    photo_data_urls: Dict[str, str] = {}
+    photo_urls: Dict[str, str] = {}
     filter: str = "original"
     footer_text: str = ""
     footer_color: str = "auto"
@@ -3586,9 +3714,20 @@ async def api_export(
 
     photo_paths: List[Path] = []
     for fname in chosen_photo_names:
-        resolved = resolve_photo_path(payload.session_id, fname)
+        resolved = await asyncio.to_thread(
+            _resolve_or_materialize_photo_path,
+            payload.session_id,
+            fname,
+            payload.photo_data_urls,
+            payload.photo_urls,
+            None,
+        )
         if not resolved:
-            raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
+            raise HTTPException(
+                status_code=410,
+                detail=f"Ảnh tạm ({fname}) đã hết hạn trên máy chủ do hệ thống vừa khởi động lại — vui lòng chụp hoặc tải ảnh lại giúp mình nhé!",
+                headers={"X-Photo-Fallback-Needed": "1"},
+            )
         photo_paths.append(resolved)
 
     target_w = int(frame.get("width") or frame.get("output_width") or 1200)
@@ -3887,6 +4026,8 @@ class CompleteSessionPayload(BaseModel):
     selected_photo_ids: Optional[List[str]] = None
     selected_photo_indices: Optional[List[int]] = None
     all_photos: List[str] = []
+    photo_data_urls: Dict[str, str] = {}
+    photo_urls: Dict[str, str] = {}
     filter: str = "original"
     footer_text: str = ""
     footer_color: str = "auto"
@@ -4762,7 +4903,7 @@ async def api_complete_booth_session(
     if bound_folder and (HOT_FOLDER_DIR / bound_folder).exists() and any((HOT_FOLDER_DIR / bound_folder).iterdir()):
         source_folder = bound_folder
     else:
-        source_folder = (cand_payload_folder or bound_folder).strip()
+        source_folder = (cand_payload_folder or bound_folder or f"Booth_{token}").strip()
 
     if not _can_read_session(source_folder, user, admin):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xuất ảnh từ thư mục chụp này.")
@@ -4804,11 +4945,23 @@ async def api_complete_booth_session(
         all_photos=payload.all_photos,
     )
 
+    existing_raw_items = bs.get("raw_image_urls") if isinstance(bs.get("raw_image_urls"), list) else None
     photo_paths: List[Path] = []
     for fname in chosen_photo_names:
-        resolved = resolve_photo_path(source_folder, fname)
+        resolved = await asyncio.to_thread(
+            _resolve_or_materialize_photo_path,
+            source_folder,
+            fname,
+            payload.photo_data_urls,
+            payload.photo_urls,
+            existing_raw_items,
+        )
         if not resolved:
-            raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
+            raise HTTPException(
+                status_code=410,
+                detail=f"Ảnh tạm ({fname}) đã hết hạn trên máy chủ do hệ thống vừa khởi động lại — vui lòng chụp hoặc tải ảnh lại giúp mình nhé!",
+                headers={"X-Photo-Fallback-Needed": "1"},
+            )
         photo_paths.append(resolved)
 
     target_w = int(frame.get("width") or frame.get("output_width") or 1200)
@@ -4919,8 +5072,15 @@ async def api_complete_booth_session(
     if not _validate_image_bytes_strict(lossless_png_bytes):
         raise HTTPException(status_code=500, detail="Ảnh ghép xuất ra không hợp lệ (file rỗng hoặc sai định dạng PNG).")
 
-    # Collect ALL raw photos of this session (e.g. all 5 captured shots even for a 2-slot frame)
-    all_raw_paths = _collect_all_session_raw_paths(source_folder, photo_paths, payload.all_photos)
+    # Collect ALL raw photos of this session (e.g. all 10 captured shots even for an 8-slot frame)
+    all_raw_paths = await asyncio.to_thread(
+        _collect_all_session_raw_paths,
+        source_folder,
+        photo_paths,
+        payload.all_photos,
+        payload.photo_data_urls,
+        payload.photo_urls,
+    )
 
     # PRIMARY STORE (HOT PATH): Upload ONLY the composite `_final.png` to Cloudinary (`photobooth/exports/{token}/final`, overwrite=False)
     # & commit to PostgreSQL so `/complete` returns QR in < 10s! Raw photos upload in BackgroundTasks (non-blocking).

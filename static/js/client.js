@@ -669,8 +669,8 @@
 
   function createLightweightJpegDataUrl(sourceCanvas, maxSide = 1200, quality = 0.75) {
     try {
-      const sw = sourceCanvas.width || 1200;
-      const sh = sourceCanvas.height || 900;
+      const sw = sourceCanvas.naturalWidth || sourceCanvas.width || 1200;
+      const sh = sourceCanvas.naturalHeight || sourceCanvas.height || 900;
       const scale = Math.min(1, maxSide / Math.max(sw, sh));
       const tw = Math.max(2, Math.round(sw * scale));
       const th = Math.max(2, Math.round(sh * scale));
@@ -683,6 +683,74 @@
     } catch (_) {
       return "";
     }
+  }
+
+  function fileToLightweightJpegDataUrl(file, maxSide = 1200, quality = 0.78) {
+    return new Promise((resolve) => {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new Image();
+          img.onload = () => resolve(createLightweightJpegDataUrl(img, maxSide, quality));
+          img.onerror = () => resolve("");
+          img.src = reader.result;
+        };
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(file);
+      } catch (_) {
+        resolve("");
+      }
+    });
+  }
+
+  function collectPhotoFallbackPayloads(filenames, includeDataUrls = false) {
+    const session = getSelectedSession();
+    const sessPhotos = session && Array.isArray(session.photos) ? session.photos : [];
+    const byName = new Map();
+    sessPhotos.forEach((p) => {
+      if (p && p.filename) byName.set(p.filename, p);
+    });
+    (state.capturedPhotos || []).forEach((p) => {
+      if (p && p.filename) {
+        const existing = byName.get(p.filename) || {};
+        byName.set(p.filename, {
+          ...existing,
+          ...p,
+          url: p.url || existing.url || "",
+          data_url: p.data_url || existing.data_url || "",
+        });
+      }
+    });
+
+    const photoUrls = {};
+    const photoDataUrls = {};
+    const uniqueNames = Array.from(new Set((filenames || []).filter(Boolean)));
+    uniqueNames.forEach((fn) => {
+      const item = byName.get(fn);
+      if (!item) return;
+      const u = String(item.url || "").trim();
+      if (u.startsWith("https://res.cloudinary.com/")) {
+        photoUrls[fn] = u;
+      }
+      const needsInline = includeDataUrls || !u || u.startsWith("data:image/");
+      if (!needsInline) return;
+      if (item.data_url && String(item.data_url).startsWith("data:image/")) {
+        photoDataUrls[fn] = item.data_url;
+        return;
+      }
+      if (u.startsWith("data:image/")) {
+        photoDataUrls[fn] = u;
+        return;
+      }
+      const cachedImg = (u && imageCache.get(u)) || (item.thumb_url && imageCache.get(item.thumb_url));
+      if (cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0) {
+        const rendered = createLightweightJpegDataUrl(cachedImg, 1400, 0.84);
+        if (rendered && rendered.startsWith("data:image/")) {
+          photoDataUrls[fn] = rendered;
+        }
+      }
+    });
+    return { photoUrls, photoDataUrls };
   }
 
   function ensureSmartAutoFillSlots(neededCount = getRequiredSlotCount()) {
@@ -3751,15 +3819,24 @@
         state.boothSession.status = "capturing";
         syncBoothStepperUI();
       }
-      (data.photos || []).forEach((p) => {
-        if (p && p.filename && !state.capturedPhotos.some((x) => x.filename === p.filename)) {
-          state.capturedPhotos.push({
-            filename: p.filename,
-            url: p.url || "",
-            thumb_url: p.thumb_url || p.url || "",
-          });
+      const uploadedPhotos = data.photos || [];
+      for (let i = 0; i < uploadedPhotos.length; i++) {
+        const p = uploadedPhotos[i];
+        if (!p || !p.filename) continue;
+        let dataUrlBackup = "";
+        if (files[i]) {
+          dataUrlBackup = await fileToLightweightJpegDataUrl(files[i], 1200, 0.78);
         }
-      });
+        const existingIdx = state.capturedPhotos.findIndex((x) => x.filename === p.filename);
+        const entry = {
+          filename: p.filename,
+          url: p.url || dataUrlBackup || "",
+          thumb_url: p.thumb_url || p.url || dataUrlBackup || "",
+          data_url: dataUrlBackup || "",
+        };
+        if (existingIdx === -1) state.capturedPhotos.push(entry);
+        else state.capturedPhotos[existingIdx] = entry;
+      }
       await fetchSessions(false);
       const reqPkgSlotsUp = getRequiredPackageSlots();
       const needed = reqPkgSlotsUp || getRequiredSlotCount();
@@ -4318,6 +4395,7 @@
       return sc === reqSlots;
     };
 
+    // STRICT HARD FILTER: ONLY show frames where frame.slot_count === required_slots (hide mismatched completely!)
     const allMatching = state.frames.filter(isSlotMatch);
     const counts = { all: allMatching.length, daily: 0, christmas: 0, tet: 0, mid_autumn: 0 };
     allMatching.forEach((f) => {
@@ -4325,26 +4403,49 @@
       if (counts[c] !== undefined) counts[c] += 1;
     });
 
-    frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((btn) => {
-      const cat = btn.getAttribute("data-cat") || "all";
-      const label = cat === "all" ? "Tất cả" : (CATEGORY_LABELS[cat] || cat);
-      btn.textContent = `${label} (${counts[cat] || 0})`;
-    });
+    // Auto-reset active category to "all" if the current tab has 0 matching frames
+    if (state.selectedCategory !== "all" && (counts[state.selectedCategory] || 0) === 0) {
+      state.selectedCategory = "all";
+    }
 
-    const catFrames =
+    // Hide every category tab with count === 0; hide tab bar entirely if 0 matching frames
+    if (frameCategoryTabs) {
+      frameCategoryTabs.classList.toggle("hidden", allMatching.length === 0);
+      frameCategoryTabs.querySelectorAll(".frame-cat-tab").forEach((btn) => {
+        const cat = btn.getAttribute("data-cat") || "all";
+        const cnt = counts[cat] || 0;
+        const label = cat === "all" ? "Tất cả" : (CATEGORY_LABELS[cat] || cat);
+        btn.textContent = `${label} (${cnt})`;
+        const shouldHide = cat !== "all" ? cnt === 0 : allMatching.length === 0;
+        btn.classList.toggle("hidden", shouldHide);
+        btn.classList.toggle("active", cat === state.selectedCategory);
+      });
+    }
+
+    // Auto-select the single matching frame automatically when exactly 1 frame matches this package
+    if (allMatching.length === 1 && state.selectedFrameId !== allMatching[0].id && !isFrameLocked(allMatching[0])) {
+      state.selectedFrameId = allMatching[0].id;
+      const singleNeeded = getRequiredSlotCount();
+      if (getFilledSlotCount(singleNeeded) < singleNeeded) {
+        ensureSmartAutoFillSlots(singleNeeded);
+      }
+      if (allMatching[0].image_url) {
+        loadImage(allMatching[0].image_url).catch(() => {});
+      }
+      updateExportButton();
+      renderPreview().catch(() => {});
+    }
+
+    const orderedFrames =
       state.selectedCategory === "all"
-        ? state.frames
-        : state.frames.filter((f) => (f.category || "daily") === state.selectedCategory);
-    // Matching frames for the chosen package FIRST, mismatched frames dimmed & locked below
-    const matchingInCat = catFrames.filter(isSlotMatch);
-    const mismatchedInCat = reqSlots ? catFrames.filter((f) => !isSlotMatch(f)) : [];
-    const orderedFrames = [...matchingInCat, ...mismatchedInCat];
+        ? allMatching
+        : allMatching.filter((f) => (f.category || "daily") === state.selectedCategory);
 
     frameCountPill.textContent = reqSlots
-      ? `Gói ${reqSlots} ảnh • ${matchingInCat.length} khung khớp`
+      ? `Gói ${reqSlots} ảnh • ${orderedFrames.length} khung khớp`
       : state.selectedCategory === "all"
-      ? `${state.frames.length} mẫu khung`
-      : `${catFrames.length} mẫu (${CATEGORY_LABELS[state.selectedCategory] || ""})`;
+      ? `${allMatching.length} mẫu khung`
+      : `${orderedFrames.length} mẫu (${CATEGORY_LABELS[state.selectedCategory] || ""})`;
 
     frameGrid.replaceChildren();
     if (reqSlots > 0 && allMatching.length === 0) {
@@ -4353,7 +4454,7 @@
       const msg = document.createElement("div");
       msg.style.fontWeight = "700";
       msg.style.marginBottom = "8px";
-      msg.textContent = `⚠️ Hiện chưa có mẫu khung nào đúng ${reqSlots} ô cho gói bạn chọn.`;
+      msg.textContent = `⚠️ Chưa có khung nào cho gói ${reqSlots} ảnh.`;
       const swBtn = document.createElement("button");
       swBtn.type = "button";
       swBtn.className = "btn btn-primary btn-sm";
@@ -4375,20 +4476,12 @@
 
     orderedFrames.forEach((fr) => {
       const slotCnt = (fr.slots || []).length || Number(fr.slot_count || 0);
-      const slotMismatch = reqSlots > 0 && slotCnt !== reqSlots;
-      const active = !slotMismatch && fr.id === state.selectedFrameId;
+      const active = fr.id === state.selectedFrameId;
       const locked = isFrameLocked(fr);
       const effPrice = getEffectivePrice(fr);
 
       const card = document.createElement("div");
-      card.className =
-        "frame-card" +
-        (active ? " active" : "") +
-        (slotMismatch ? " frame-slot-mismatch" : "");
-      if (slotMismatch) {
-        card.setAttribute("aria-disabled", "true");
-        card.title = `Khung ${slotCnt} ô chỉ áp dụng cho gói ${slotCnt} ảnh (gói hiện tại: ${reqSlots} ảnh)`;
-      }
+      card.className = "frame-card" + (active ? " active" : "");
 
       const wrap = document.createElement("div");
       wrap.className = "frame-thumb-wrap";
@@ -4412,10 +4505,7 @@
       sub.textContent = `${slotCnt} ô ảnh • ${sizeTxt} • ${catName}`;
 
       const pBadge = document.createElement("div");
-      if (slotMismatch) {
-        pBadge.className = "frame-price-badge paid";
-        pBadge.textContent = `🔒 Dành cho gói ${slotCnt} ảnh`;
-      } else if (!state.pricingEnabled) {
+      if (!state.pricingEnabled) {
         // Paid Mode OFF: ALL matching frames display calm green FREE / Miễn phí badge and unlock immediately
         pBadge.className = "frame-price-badge unlocked";
         pBadge.textContent = "FREE • Miễn phí";
@@ -4440,10 +4530,6 @@
 
       card.addEventListener("click", () => {
         if (state.frameSelectLocked) return;
-        if (slotMismatch) {
-          showToast(`⚠️ Gói của bạn là ${reqSlots} ảnh — chỉ chọn được khung đúng ${reqSlots} ô!`);
-          return;
-        }
         if (locked) {
           openVietqrForFrame(fr);
           return;
@@ -5749,34 +5835,68 @@
       const endpoint = state.boothToken
         ? `/api/sessions/${encodeURIComponent(state.boothToken)}/complete`
         : "/api/export";
+
+      const buildCompleteBody = (includeInlineDataUrls) => {
+        const { photoUrls, photoDataUrls } = collectPhotoFallbackPayloads(
+          [...selectedPhotoIds, ...allPhotoNames],
+          includeInlineDataUrls
+        );
+        return JSON.stringify({
+          session_id: session.id,
+          frame_id: frame.id,
+          photos: selectedPhotoIds,
+          selected_photo_ids: selectedPhotoIds,
+          selected_photo_indices: selectedPhotoIndices,
+          all_photos: allPhotoNames,
+          photo_urls: photoUrls,
+          photo_data_urls: photoDataUrls,
+          filter: state.previewFilter,
+          footer_text: state.footerText.trim(),
+          footer_color: state.footerColor,
+          stickers: state.stickers.map((s) => ({
+            type: s.type,
+            x: s.x,
+            y: s.y,
+            size: s.size,
+          })),
+          slot_crops: cropsPayload,
+          order_code: state.activeOrderCodeByFrame[frame.id] || null,
+        });
+      };
+
       // 90s ceiling for cold-start safety on Render Free; NEVER resets capturedPhotos before 200 OK!
-      const res = await fetchWithTimeout(
+      let res = await fetchWithTimeout(
         endpoint,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            session_id: session.id,
-            frame_id: frame.id,
-            photos: selectedPhotoIds,
-            selected_photo_ids: selectedPhotoIds,
-            selected_photo_indices: selectedPhotoIndices,
-            all_photos: allPhotoNames,
-            filter: state.previewFilter,
-            footer_text: state.footerText.trim(),
-            footer_color: state.footerColor,
-            stickers: state.stickers.map((s) => ({
-              type: s.type,
-              x: s.x,
-              y: s.y,
-              size: s.size,
-            })),
-            slot_crops: cropsPayload,
-            order_code: state.activeOrderCodeByFrame[frame.id] || null,
-          }),
+          body: buildCompleteBody(false),
         },
         90000
       );
+
+      // Transparent Render-restart recovery: if ephemeral local CAM_*.jpg vanished (404/410 or X-Photo-Fallback-Needed),
+      // immediately resend with direct base64 `photo_data_urls` from capturedPhotos/imageCache!
+      if (
+        res.status === 404 ||
+        res.status === 410 ||
+        res.headers.get("X-Photo-Fallback-Needed") === "1"
+      ) {
+        const { photoDataUrls: recoveryMap } = collectPhotoFallbackPayloads(selectedPhotoIds, true);
+        const hasAnyInline = selectedPhotoIds.some((fn) => Boolean(recoveryMap[fn]));
+        if (hasAnyInline) {
+          setButtonBusy(btnExport, true, "Đang đồng bộ lại ảnh lên máy chủ & tạo mã QR...");
+          res = await fetchWithTimeout(
+            endpoint,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: buildCompleteBody(true),
+            },
+            90000
+          );
+        }
+      }
       if (handleAuthFailure(res.status)) return false;
       if (res.status === 402) {
         openVietqrForFrame(frame);
