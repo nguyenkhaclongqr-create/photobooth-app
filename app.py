@@ -2125,7 +2125,8 @@ async def api_user_delete_photo(
 async def _upload_frame_asset(upload: UploadFile, remove_green: bool = True) -> Dict[str, Any]:
     content = await _read_upload_limited(upload, MAX_FRAME_UPLOAD_BYTES)
     try:
-        return upload_frame_png(content, remove_green=remove_green)
+        # Run CPU-intensive resize + chroma-key + Cloudinary upload off the asyncio event loop
+        return await asyncio.to_thread(upload_frame_png, content, bool(remove_green))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2167,7 +2168,7 @@ async def api_preview_process_frame(
     """
     content = await _read_upload_limited(file, MAX_FRAME_UPLOAD_BYTES)
     try:
-        processed = process_uploaded_frame_image(content, remove_green=bool(remove_green))
+        processed = await asyncio.to_thread(process_uploaded_frame_image, content, bool(remove_green))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2223,23 +2224,37 @@ async def api_create_frame(
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
     uploaded = await _upload_frame_asset(file, remove_green=bool(remove_green))
-    parsed_slots = _parse_slots_json(slots, fallback_slots=uploaded.get("detected_slots"))
-    canon_w, canon_h, fmt_type = _canonical_print_dimensions(uploaded.get("width", 1200), uploaded.get("height", 1800))
-    record = create_db_frame(
-        name=name,
-        image_url=uploaded["image_url"],
-        cloudinary_public_id=uploaded["cloudinary_public_id"],
-        filename=uploaded["filename"],
-        slots=parsed_slots,
-        bg_color=bg_color,
-        width=canon_w,
-        height=canon_h,
-        price=max(0, int(price)),
-        is_premium=is_premium,
-        includes_video=bool(includes_video),
-        category=category,
-        format_type=fmt_type,
-    )
+    try:
+        parsed_slots = _parse_slots_json(slots, fallback_slots=uploaded.get("detected_slots"))
+        canon_w, canon_h, fmt_type = _canonical_print_dimensions(uploaded.get("width", 1200), uploaded.get("height", 1800))
+        record = create_db_frame(
+            name=name,
+            image_url=uploaded["image_url"],
+            cloudinary_public_id=uploaded["cloudinary_public_id"],
+            filename=uploaded["filename"],
+            slots=parsed_slots,
+            bg_color=bg_color,
+            width=canon_w,
+            height=canon_h,
+            price=max(0, int(price)),
+            is_premium=is_premium,
+            includes_video=bool(includes_video),
+            category=category,
+            format_type=fmt_type,
+        )
+    except Exception as exc:
+        # Roll back uploaded Cloudinary/local asset if slot validation or PostgreSQL save fails (zero orphan files!)
+        try:
+            delete_frame_asset(
+                cloudinary_public_id=uploaded.get("cloudinary_public_id"),
+                filename=uploaded.get("filename"),
+                is_default=False,
+            )
+        except Exception as cleanup_exc:
+            logging.getLogger("photobooth.cloudinary").warning("Rollback frame asset cleanup failed: %s", cleanup_exc)
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=500, detail=f"Không thể lưu khung vào cơ sở dữ liệu: {exc}")
     _broadcast_event("frames_updated")
     return {
         "ok": True,
@@ -2273,8 +2288,10 @@ async def _handle_update_frame(
     new_fmt = None
     chroma_applied = False
     detected_slots: List[Dict[str, Any]] = []
+    uploaded_new_asset = False
     if file is not None and file.filename:
         uploaded = await _upload_frame_asset(file, remove_green=bool(remove_green))
+        uploaded_new_asset = True
         new_url = uploaded["image_url"]
         new_pub_id = uploaded["cloudinary_public_id"]
         new_filename = uploaded["filename"]
@@ -2283,30 +2300,50 @@ async def _handle_update_frame(
         )
         chroma_applied = bool(uploaded.get("chroma_applied", False))
         detected_slots = uploaded.get("detected_slots", [])
-        # Clean up replaced asset
-        delete_frame_asset(
-            cloudinary_public_id=existing.get("cloudinary_public_id"),
-            filename=existing.get("filename"),
-            is_default=existing.get("is_default", False),
-        )
 
-    parsed_slots = _parse_slots_json(slots, fallback_slots=detected_slots or existing.get("slots"))
-    updated = update_db_frame(
-        frame_id=frame_id,
-        name=name,
-        slots=parsed_slots,
-        bg_color=bg_color,
-        image_url=new_url,
-        cloudinary_public_id=new_pub_id,
-        filename=new_filename,
-        width=new_width,
-        height=new_height,
-        price=price,
-        is_premium=is_premium,
-        includes_video=includes_video,
-        category=category,
-        format_type=new_fmt,
-    )
+    try:
+        parsed_slots = _parse_slots_json(slots, fallback_slots=detected_slots or existing.get("slots"))
+        updated = update_db_frame(
+            frame_id=frame_id,
+            name=name,
+            slots=parsed_slots,
+            bg_color=bg_color,
+            image_url=new_url,
+            cloudinary_public_id=new_pub_id,
+            filename=new_filename,
+            width=new_width,
+            height=new_height,
+            price=price,
+            is_premium=is_premium,
+            includes_video=includes_video,
+            category=category,
+            format_type=new_fmt,
+        )
+    except Exception as exc:
+        # Roll back newly uploaded Cloudinary/local asset if PostgreSQL update fails (zero orphan files!)
+        if uploaded_new_asset:
+            try:
+                delete_frame_asset(
+                    cloudinary_public_id=new_pub_id,
+                    filename=new_filename,
+                    is_default=False,
+                )
+            except Exception as cleanup_exc:
+                logging.getLogger("photobooth.cloudinary").warning("Rollback updated frame asset failed: %s", cleanup_exc)
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=500, detail=f"Không thể cập nhật khung trong cơ sở dữ liệu: {exc}")
+
+    # Only delete the old replaced asset AFTER PostgreSQL update succeeded!
+    if uploaded_new_asset:
+        try:
+            delete_frame_asset(
+                cloudinary_public_id=existing.get("cloudinary_public_id"),
+                filename=existing.get("filename"),
+                is_default=existing.get("is_default", False),
+            )
+        except Exception:
+            pass
     _broadcast_event("frames_updated")
     return {
         "ok": True,

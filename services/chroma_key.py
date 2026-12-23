@@ -3,6 +3,7 @@ Auto Chroma Key (#00FF00) removal + Green-Spill Suppression + Automatic Photo Sl
 Implemented with Pillow + NumPy (no heavy OpenCV/SciPy dependency, fast on Render & Windows).
 """
 from collections import deque
+import gc
 from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +14,8 @@ Image.MAX_IMAGE_PIXELS = 25_000_000
 
 MAX_FRAME_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_FRAME_DIMENSION = 5000
+MAX_FRAME_PROCESS_HEIGHT = 1800  # Cap height to 1800px BEFORE chroma-key to protect 512MB Render Free RAM
+MAX_FRAME_PROCESS_WIDTH = 1800
 MIN_FRAME_DIMENSION = 100
 ALLOWED_FRAME_FORMATS = {"PNG", "JPEG", "WEBP"}
 
@@ -414,6 +417,15 @@ def process_uploaded_frame_image(raw_bytes: bytes, remove_green: bool = True) ->
                 raise ValueError(
                     f"Kích thước khung quá lớn (tối đa {MAX_FRAME_DIMENSION}×{MAX_FRAME_DIMENSION}px)"
                 )
+            # Resize BEFORE chroma-key (#00FF00) & slot detection so height <= 1800px (prevents 512MB Render Free OOM)
+            if h > MAX_FRAME_PROCESS_HEIGHT or w > MAX_FRAME_PROCESS_WIDTH:
+                scale = min(
+                    MAX_FRAME_PROCESS_HEIGHT / float(h),
+                    MAX_FRAME_PROCESS_WIDTH / float(w),
+                )
+                new_w = max(MIN_FRAME_DIMENSION, int(round(w * scale)))
+                new_h = max(MIN_FRAME_DIMENSION, int(round(h * scale)))
+                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
             rgba = img.convert("RGBA")
     except ValueError:
         raise
@@ -430,13 +442,18 @@ def process_uploaded_frame_image(raw_bytes: bytes, remove_green: bool = True) ->
     detected_slots = detect_slots_from_frame(rgba, green_mask=green_mask)
 
     png_buf = BytesIO()
-    rgba.save(png_buf, format="PNG", optimize=True)
+    # compress_level=6 is fast & compact in RAM on Render Free (avoids slow optimize=True brute-force filter scan)
+    rgba.save(png_buf, format="PNG", compress_level=6)
     png_bytes = png_buf.getvalue()
+    out_w, out_h = rgba.width, rgba.height
+    rgba.close()
+    del green_mask
+    gc.collect()
 
     return {
         "png_bytes": png_bytes,
-        "width": rgba.width,
-        "height": rgba.height,
+        "width": out_w,
+        "height": out_h,
         "chroma_applied": chroma_applied,
         "detected_slots": detected_slots,
     }

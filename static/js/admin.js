@@ -225,6 +225,35 @@
     return Boolean(fallback);
   }
 
+  const ADMIN_FRAME_UPLOAD_TIMEOUT_MS = 60000;
+  let frameUploadInFlight = false;
+
+  function setButtonSpinnerLabel(btn, busy, labelText) {
+    if (!btn) return;
+    btn.replaceChildren();
+    if (busy) {
+      const sp = document.createElement("span");
+      sp.className = "admin-inline-spinner";
+      sp.setAttribute("aria-hidden", "true");
+      btn.append(sp, document.createTextNode(" " + labelText));
+    } else {
+      btn.textContent = labelText;
+    }
+  }
+
+  function setFrameUploadControlsLocked(locked, buttonText = null) {
+    frameUploadInFlight = Boolean(locked);
+    if (btnSaveFrame) {
+      btnSaveFrame.disabled = Boolean(locked);
+      if (buttonText !== null) {
+        setButtonSpinnerLabel(btnSaveFrame, Boolean(locked), buttonText);
+      }
+    }
+    if (pngFileInput) pngFileInput.disabled = Boolean(locked);
+    if (chkRemoveGreen) chkRemoveGreen.disabled = Boolean(locked);
+    if (pngDropzone) pngDropzone.classList.toggle("is-busy", Boolean(locked));
+  }
+
   async function adminFetchWithTimeout(url, options = {}, timeoutMs = 15000) {
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -662,15 +691,27 @@
   async function processUploadedFilePreview(file) {
     if (!file) return;
     const seq = ++previewProcessSeq;
-    chromaStatusNote.className = "chroma-status-note";
-    chromaStatusNote.textContent = "⏳ Đang xử lý ảnh khung (xóa nền xanh #00FF00 & nhận diện ô ảnh)...";
+    chromaStatusNote.className = "chroma-status-note is-loading";
+    chromaStatusNote.replaceChildren();
+    const sp = document.createElement("span");
+    sp.className = "admin-inline-spinner";
+    sp.setAttribute("aria-hidden", "true");
+    chromaStatusNote.append(
+      sp,
+      document.createTextNode(" Đang xử lý ảnh khung (xóa nền xanh #00FF00 & nhận diện ô ảnh), vui lòng đợi...")
+    );
+    setFrameUploadControlsLocked(true, "Đang xử lý ảnh khung...");
 
     const fd = new FormData();
     fd.append("file", file);
     fd.append("remove_green", chkRemoveGreen.checked ? "true" : "false");
 
     try {
-      const res = await fetch("/api/frames/preview-process", { method: "POST", body: fd });
+      const res = await adminFetchWithTimeout(
+        "/api/frames/preview-process",
+        { method: "POST", body: fd },
+        ADMIN_FRAME_UPLOAD_TIMEOUT_MS
+      );
       if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
       if (seq !== previewProcessSeq) return;
@@ -713,9 +754,20 @@
       renderStage();
     } catch (err) {
       if (seq !== previewProcessSeq) return;
+      const isTimeout = err && (String(err.message || "").includes("timeout_") || err.name === "AbortError");
+      const msg = isTimeout
+        ? "Quá thời gian xử lý (60 giây) — máy chủ đang bận, vui lòng thử chọn lại ảnh nhỏ hơn."
+        : (err && err.message) || "Không thể xử lý ảnh khung";
       chromaStatusNote.className = "chroma-status-note";
-      chromaStatusNote.textContent = "⚠️ " + err.message;
-      showToast("❌ Lỗi xử lý khung: " + err.message);
+      chromaStatusNote.textContent = "⚠️ " + msg;
+      showToast("❌ Lỗi xử lý khung: " + msg);
+    } finally {
+      if (seq === previewProcessSeq) {
+        setFrameUploadControlsLocked(
+          false,
+          state.editingFrameId ? "💾 CẬP NHẬT KHUNG ẢNH" : "💾 LƯU KHUNG ẢNH MỚI"
+        );
+      }
     }
   }
 
@@ -914,25 +966,50 @@
     const url = isEdit ? `/api/frames/${encodeURIComponent(state.editingFrameId)}` : "/api/frames";
     const method = isEdit ? "PUT" : "POST";
 
-    btnSaveFrame.disabled = true;
-    btnSaveFrame.textContent = "⏳ Đang lưu khung...";
+    if (frameUploadInFlight) return;
+    setFrameUploadControlsLocked(true, "Đang xử lý & tải khung lên Cloudinary, vui lòng đợi...");
+    chromaStatusNote.className = "chroma-status-note is-loading";
+    chromaStatusNote.replaceChildren();
+    const saveSp = document.createElement("span");
+    saveSp.className = "admin-inline-spinner";
+    saveSp.setAttribute("aria-hidden", "true");
+    chromaStatusNote.append(
+      saveSp,
+      document.createTextNode(" Đang xử lý & tải khung lên Cloudinary, vui lòng đợi...")
+    );
 
     try {
-      const res = await fetch(url, { method, body: fd });
+      const res = await adminFetchWithTimeout(
+        url,
+        { method, body: fd },
+        ADMIN_FRAME_UPLOAD_TIMEOUT_MS
+      );
       if (handleAdminAuthError(res.status)) return;
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không thể lưu khung");
 
+      chromaStatusNote.className = "chroma-status-note success";
+      chromaStatusNote.textContent = isEdit
+        ? "✅ Đã cập nhật mẫu khung & đồng bộ lên Cloudinary thành công!"
+        : "✅ Đã lưu mẫu khung mới lên Cloudinary & PostgreSQL thành công!";
       showToast(isEdit ? "✅ Đã cập nhật mẫu khung thành công!" : "✅ Đã lưu mẫu khung mới thành công!");
       await fetchFrames();
       if (data.frame) {
         loadFrameIntoEditor(data.frame);
       }
     } catch (err) {
-      showToast("❌ Lỗi: " + err.message);
+      const isTimeout = err && (String(err.message || "").includes("timeout_") || err.name === "AbortError");
+      const msg = isTimeout
+        ? "Quá thời gian tải khung (60 giây) — vui lòng kiểm tra mạng và thử lại."
+        : (err && err.message) || "Không thể lưu khung";
+      chromaStatusNote.className = "chroma-status-note";
+      chromaStatusNote.textContent = "⚠️ " + msg;
+      showToast("❌ Lỗi: " + msg);
     } finally {
-      btnSaveFrame.disabled = false;
-      btnSaveFrame.textContent = state.editingFrameId ? "💾 CẬP NHẬT KHUNG ẢNH" : "💾 LƯU KHUNG ẢNH MỚI";
+      setFrameUploadControlsLocked(
+        false,
+        state.editingFrameId ? "💾 CẬP NHẬT KHUNG ẢNH" : "💾 LƯU KHUNG ẢNH MỚI"
+      );
     }
   });
 
@@ -3105,6 +3182,11 @@
 
   async function runAdminPollCycle() {
     if (!adminPollActive || isPolling || document.hidden || adminAppShell.classList.contains("hidden")) {
+      return;
+    }
+    if (frameUploadInFlight) {
+      // Defer background polling cleanly while uploading/processing a frame so Render 512MB stays focused & silent
+      scheduleNextAdminPoll(5000);
       return;
     }
     clearAdminPollTimeout();

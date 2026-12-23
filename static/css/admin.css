@@ -1170,3 +1170,32 @@
   min-height: 30px !important;
   white-space: nowrap;
 }
+
+/* Inline spinner & busy state during frame upload/processing (60s window) */
+@keyframes adminSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.admin-inline-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -2px;
+  animation: adminSpin 0.75s linear infinite;
+}
+
+.dropzone.is-busy {
+  opacity: 0.6;
+  pointer-events: none;
+  cursor: wait;
+}
+
+.chroma-status-note.is-loading {
+  color: #1A1A1A;
+  font-weight: 600;
+}
