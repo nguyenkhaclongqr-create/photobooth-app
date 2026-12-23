@@ -293,14 +293,21 @@ def encode_raw_photo_jpeg_bytes(file_path: Path, quality: int = 90, max_side: in
     if not file_path or not file_path.exists():
         return b""
     try:
-        with Image.open(file_path) as raw_im:
-            im = ImageOps.exif_transpose(raw_im).convert("RGB")
-            if max(im.width, im.height) > max_side:
-                im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            buf = BytesIO()
-            im.save(buf, format="JPEG", quality=max(75, min(95, int(quality))), optimize=True, progressive=True)
-            out = buf.getvalue()
-            im.close()
+        im = None
+        try:
+            with Image.open(file_path) as raw_im:
+                im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                if max(im.width, im.height) > max_side:
+                    im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                im.save(buf, format="JPEG", quality=max(75, min(95, int(quality))), optimize=True, progressive=True)
+                out = buf.getvalue()
+        finally:
+            if im is not None:
+                try:
+                    im.close()
+                except Exception:
+                    pass
         return out if detect_valid_export_image_format(out) == "jpg" else b""
     except Exception as exc:
         logger.warning("Failed to encode raw photo %s to JPEG: %s", file_path, exc)

@@ -408,11 +408,12 @@ def _collect_all_session_raw_paths(
             ordered.append(p)
 
     # 1. Explicit full photo list sent by frontend (exact capture order)
-    for fname in (all_photo_names or [])[:24]:
+    for fname in (all_photo_names or [])[:30]:
         _add(resolve_photo_path(source_folder, fname))
 
-    # 2. If frontend didn't send all_photos, scan the session folder on disk (chronological)
-    if not ordered and source_folder:
+    # 2. ALWAYS also scan the session folder on disk (chronological) so ALL N captured photos
+    # (e.g. all 10 photos even for an 8-slot frame) are guaranteed to appear on `/d/{token}`
+    if source_folder:
         folder_dir = (HOT_FOLDER_DIR / source_folder).resolve()
         if folder_dir.exists() and folder_dir.is_dir() and folder_dir.parent == HOT_FOLDER_DIR.resolve():
             img_files = [
@@ -420,7 +421,7 @@ def _collect_all_session_raw_paths(
                 if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
             ]
             img_files.sort(key=lambda p: (p.stat().st_mtime, p.name))
-            for p in img_files[:24]:
+            for p in img_files[:30]:
                 _add(p)
 
     # 3. Always ensure every selected photo used in the composite is included
@@ -428,6 +429,45 @@ def _collect_all_session_raw_paths(
         _add(p)
 
     return ordered
+
+
+def _resolve_selected_slot_photo_names(
+    needed: int,
+    photos: Optional[List[str]] = None,
+    selected_photo_ids: Optional[List[str]] = None,
+    selected_photo_indices: Optional[List[int]] = None,
+    all_photos: Optional[List[str]] = None,
+) -> List[str]:
+    """
+    Resolve the exact `needed` slot photo filenames strictly from frontend selection
+    (`selected_photo_ids` -> `selected_photo_indices` -> `photos`).
+    NEVER slices `all_photos[:needed]` automatically!
+    """
+    chosen: List[str] = []
+    if selected_photo_ids and len(selected_photo_ids) > 0:
+        chosen = [str(x or "").strip() for x in selected_photo_ids[:needed]]
+    elif selected_photo_indices and len(selected_photo_indices) > 0 and all_photos:
+        for raw_idx in selected_photo_indices[:needed]:
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Chỉ số ảnh được chọn không hợp lệ.")
+            if idx < 0 or idx >= len(all_photos):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Chỉ số ảnh #{idx + 1} vượt quá số ảnh đã chụp ({len(all_photos)}).",
+                )
+            chosen.append(str(all_photos[idx] or "").strip())
+    elif photos and len(photos) > 0:
+        chosen = [str(x or "").strip() for x in photos[:needed]]
+
+    filled = [f for f in chosen if f]
+    if len(chosen) < needed or len(filled) < needed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Khung này cần đúng {needed} ảnh (bạn mới chọn {len(filled)}/{needed}).",
+        )
+    return chosen[:needed]
 
 
 def _maybe_schedule_cloudinary_cleanup(background_tasks: Optional[BackgroundTasks] = None) -> None:
@@ -3260,7 +3300,10 @@ class SlotCropItem(BaseModel):
 class ExportPayload(BaseModel):
     session_id: str
     frame_id: str
-    photos: List[str]
+    photos: List[str] = []
+    selected_photo_ids: Optional[List[str]] = None
+    selected_photo_indices: Optional[List[int]] = None
+    all_photos: List[str] = []
     filter: str = "original"
     footer_text: str = ""
     footer_color: str = "auto"
@@ -3533,14 +3576,16 @@ async def api_export(
     add_watermark = bool(watermark_on and effective_price == 0)
 
     needed = len(frame.get("slots", []))
-    if len(payload.photos) < needed:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)})",
-        )
+    chosen_photo_names = _resolve_selected_slot_photo_names(
+        needed=needed,
+        photos=payload.photos,
+        selected_photo_ids=payload.selected_photo_ids,
+        selected_photo_indices=payload.selected_photo_indices,
+        all_photos=payload.all_photos,
+    )
 
     photo_paths: List[Path] = []
-    for fname in payload.photos[:needed]:
+    for fname in chosen_photo_names:
         resolved = resolve_photo_path(payload.session_id, fname)
         if not resolved:
             raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")
@@ -3838,7 +3883,9 @@ class SelectSessionPackagePayload(BaseModel):
 class CompleteSessionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     frame_id: str
-    photos: List[str]
+    photos: List[str] = []
+    selected_photo_ids: Optional[List[str]] = None
+    selected_photo_indices: Optional[List[int]] = None
     all_photos: List[str] = []
     filter: str = "original"
     footer_text: str = ""
@@ -4749,14 +4796,16 @@ async def api_complete_booth_session(
                 detail=f"Gói chụp của bạn yêu cầu đúng {req_slots} ảnh, không thể ghép vào khung {needed} ô! Vui lòng chọn đúng khung {req_slots} ô hoặc đổi gói chụp.",
             )
 
-    if len(payload.photos) < needed:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Khung này cần {needed} ảnh (bạn mới chọn {len(payload.photos)}).",
-        )
+    chosen_photo_names = _resolve_selected_slot_photo_names(
+        needed=needed,
+        photos=payload.photos,
+        selected_photo_ids=payload.selected_photo_ids,
+        selected_photo_indices=payload.selected_photo_indices,
+        all_photos=payload.all_photos,
+    )
 
     photo_paths: List[Path] = []
-    for fname in payload.photos[:needed]:
+    for fname in chosen_photo_names:
         resolved = resolve_photo_path(source_folder, fname)
         if not resolved:
             raise HTTPException(status_code=404, detail=f"Không tìm thấy ảnh: {fname}")

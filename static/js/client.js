@@ -92,7 +92,9 @@
     selectedSessionId: null,
     cameraSessionId: null,
     selectedFrameId: null,
-    selectedPhotos: [],
+    selectedSlotPhotos: [], // Fixed-length array (length === frame.slot_count): [{photoId, photoIndex, zoom, offset_x, offset_y}]
+    selectedPhotos: [], // Synced mirror of selectedSlotPhotos.map(s => s.photoId || null)
+    activeSlotIndex: -1, // Currently highlighted slot on canvas/strip (-1 = none)
     previewFilter: "original",
     footerText: "",
     footerColor: "auto",
@@ -101,7 +103,7 @@
     swapSlotIndex: null,
     activeCropSlotIdx: -1,
     panMode: false,
-    slotCrops: [], // [{zoom, offset_x, offset_y}] per slot index
+    slotCrops: [], // Synced mirror of [{zoom, offset_x, offset_y}] per slot index
     pricingEnabled: true,
     freeWatermarkEnabled: false,
     unlockedFrameIds: new Set(),
@@ -244,11 +246,13 @@
   const photoPickerTitle = document.getElementById("photoPickerTitle");
   const photoPickerSubtitle = document.getElementById("photoPickerSubtitle");
   const photoPickerCountPill = document.getElementById("photoPickerCountPill");
+  const modalSlotSelectorBar = document.getElementById("modalSlotSelectorBar");
   const photoPickerModalGrid = document.getElementById("photoPickerModalGrid");
   const btnModalAutoPick = document.getElementById("btnModalAutoPick");
   const btnModalClearPick = document.getElementById("btnModalClearPick");
   const btnConfirmPhotoPicker = document.getElementById("btnConfirmPhotoPicker");
   const photoGrid = document.getElementById("photoGrid");
+  const s7SlotSelectorBar = document.getElementById("s7SlotSelectorBar");
   const screen7PhotoStrip = document.getElementById("screen7PhotoStrip");
   const readyToFrameBanner = document.getElementById("readyToFrameBanner");
   const readyBannerTitle = document.getElementById("readyBannerTitle");
@@ -425,6 +429,17 @@
         data_url: p.data_url || "",
       })),
       selectedPhotos: [...(state.selectedPhotos || [])],
+      selectedSlotPhotos: (state.selectedSlotPhotos || []).map((s) =>
+        s
+          ? {
+              photoId: s.photoId || null,
+              photoIndex: Number.isInteger(s.photoIndex) ? s.photoIndex : -1,
+              zoom: Number(s.zoom || 1.0),
+              offset_x: Number(s.offset_x || 0.0),
+              offset_y: Number(s.offset_y || 0.0),
+            }
+          : createEmptySlotEntry()
+      ),
     };
     try {
       sessionStorage.setItem(key, JSON.stringify(payloadFull));
@@ -459,12 +474,196 @@
         state.selectedSessionId = parsed.sessionId;
         state.cameraSessionId = parsed.sessionId;
       }
-      if (Array.isArray(parsed.selectedPhotos) && parsed.selectedPhotos.length > 0 && state.selectedPhotos.length === 0) {
-        state.selectedPhotos = parsed.selectedPhotos.filter(Boolean);
+      if (
+        Array.isArray(parsed.selectedSlotPhotos) &&
+        parsed.selectedSlotPhotos.length > 0 &&
+        getFilledSlotCount() === 0
+      ) {
+        state.selectedSlotPhotos = parsed.selectedSlotPhotos.map((s) => ({
+          photoId: (s && s.photoId) || null,
+          photoIndex: s && Number.isInteger(s.photoIndex) ? s.photoIndex : -1,
+          zoom: Number((s && s.zoom) || 1.0),
+          offset_x: Number((s && s.offset_x) || 0.0),
+          offset_y: Number((s && s.offset_y) || 0.0),
+        }));
+        syncMirrorsFromSlotPhotos();
+      } else if (
+        Array.isArray(parsed.selectedPhotos) &&
+        parsed.selectedPhotos.length > 0 &&
+        getFilledSlotCount() === 0
+      ) {
+        state.selectedSlotPhotos = parsed.selectedPhotos.map((fn) => ({
+          photoId: fn || null,
+          photoIndex: -1,
+          zoom: 1.0,
+          offset_x: 0.0,
+          offset_y: 0.0,
+        }));
+        syncMirrorsFromSlotPhotos();
       }
       return state.capturedPhotos.length > 0;
     } catch (_) {
       return false;
+    }
+  }
+
+  function createEmptySlotEntry() {
+    return { photoId: null, photoIndex: -1, zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
+  }
+
+  function resolvePhotoIndexInSession(filename) {
+    if (!filename) return -1;
+    const session = getSelectedSession();
+    const list = session && Array.isArray(session.photos) ? session.photos : state.capturedPhotos || [];
+    return list.findIndex((p) => p && p.filename === filename);
+  }
+
+  function syncMirrorsFromSlotPhotos() {
+    const arr = Array.isArray(state.selectedSlotPhotos) ? state.selectedSlotPhotos : [];
+    state.selectedPhotos = arr.map((s) => (s && s.photoId ? s.photoId : null));
+    state.slotCrops = arr.map((s) => {
+      if (!s) return { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
+      return s;
+    });
+    state.swapSlotIndex = state.activeSlotIndex >= 0 ? state.activeSlotIndex : null;
+  }
+
+  function ensureSelectedSlotArrayLength(neededCount = getRequiredSlotCount()) {
+    const target = Math.max(1, Number(neededCount || 0));
+    const prev = Array.isArray(state.selectedSlotPhotos) ? state.selectedSlotPhotos : [];
+    const next = [];
+    for (let i = 0; i < target; i++) {
+      const cur = prev[i];
+      if (cur && typeof cur === "object") {
+        const pid = cur.photoId || null;
+        next.push({
+          photoId: pid,
+          photoIndex: pid ? resolvePhotoIndexInSession(pid) : -1,
+          zoom: Number(cur.zoom || 1.0),
+          offset_x: Number(cur.offset_x || 0.0),
+          offset_y: Number(cur.offset_y || 0.0),
+        });
+      } else {
+        next.push(createEmptySlotEntry());
+      }
+    }
+    state.selectedSlotPhotos = next;
+    if (state.activeSlotIndex >= target) state.activeSlotIndex = -1;
+    if (state.activeCropSlotIdx >= target) state.activeCropSlotIdx = -1;
+    syncMirrorsFromSlotPhotos();
+    return state.selectedSlotPhotos;
+  }
+
+  function getFilledSlotCount(neededCount = getRequiredSlotCount()) {
+    const target = Math.max(1, Number(neededCount || 0));
+    const arr = Array.isArray(state.selectedSlotPhotos) ? state.selectedSlotPhotos : [];
+    let cnt = 0;
+    const limit = Math.min(target, arr.length);
+    for (let i = 0; i < limit; i++) {
+      if (arr[i] && arr[i].photoId) cnt += 1;
+    }
+    return cnt;
+  }
+
+  function getSlotIndicesForPhoto(filename, neededCount = getRequiredSlotCount()) {
+    if (!filename) return [];
+    const target = Math.max(1, Number(neededCount || 0));
+    const arr = Array.isArray(state.selectedSlotPhotos) ? state.selectedSlotPhotos : [];
+    const out = [];
+    const limit = Math.min(target, arr.length);
+    for (let i = 0; i < limit; i++) {
+      if (arr[i] && arr[i].photoId === filename) out.push(i);
+    }
+    return out;
+  }
+
+  function getFirstEmptySlotIndex(neededCount = getRequiredSlotCount()) {
+    const target = Math.max(1, Number(neededCount || 0));
+    ensureSelectedSlotArrayLength(target);
+    for (let i = 0; i < target; i++) {
+      if (!state.selectedSlotPhotos[i] || !state.selectedSlotPhotos[i].photoId) return i;
+    }
+    return -1;
+  }
+
+  function setActiveSlotIndex(idx) {
+    const needed = getRequiredSlotCount();
+    if (idx === null || idx === undefined || idx < 0 || idx >= needed) {
+      state.activeSlotIndex = -1;
+      state.swapSlotIndex = null;
+    } else {
+      state.activeSlotIndex = idx;
+      state.swapSlotIndex = idx;
+    }
+  }
+
+  function resetAllSlots(neededCount = getRequiredSlotCount()) {
+    const target = Math.max(0, Number(neededCount || 0));
+    state.selectedSlotPhotos = [];
+    for (let i = 0; i < target; i++) {
+      state.selectedSlotPhotos.push(createEmptySlotEntry());
+    }
+    state.activeSlotIndex = -1;
+    state.activeCropSlotIdx = -1;
+    syncMirrorsFromSlotPhotos();
+  }
+
+  function assignPhotoToSlot(slotIdx, filename, { resetCrop = true } = {}) {
+    const needed = getRequiredSlotCount();
+    ensureSelectedSlotArrayLength(needed);
+    if (slotIdx < 0 || slotIdx >= needed || !filename) return false;
+    const prev = state.selectedSlotPhotos[slotIdx] || createEmptySlotEntry();
+    const pIdx = resolvePhotoIndexInSession(filename);
+    state.selectedSlotPhotos[slotIdx] = {
+      photoId: filename,
+      photoIndex: pIdx,
+      zoom: resetCrop ? 1.0 : Number(prev.zoom || 1.0),
+      offset_x: resetCrop ? 0.0 : Number(prev.offset_x || 0.0),
+      offset_y: resetCrop ? 0.0 : Number(prev.offset_y || 0.0),
+    };
+    syncMirrorsFromSlotPhotos();
+    persistSessionPhotosToStorage();
+    return true;
+  }
+
+  function clearSlot(slotIdx) {
+    const needed = getRequiredSlotCount();
+    ensureSelectedSlotArrayLength(needed);
+    if (slotIdx < 0 || slotIdx >= needed) return;
+    state.selectedSlotPhotos[slotIdx] = createEmptySlotEntry();
+    if (state.activeCropSlotIdx === slotIdx) {
+      state.activeCropSlotIdx = -1;
+    }
+    syncMirrorsFromSlotPhotos();
+    persistSessionPhotosToStorage();
+  }
+
+  function swapSlots(a, b) {
+    const needed = getRequiredSlotCount();
+    ensureSelectedSlotArrayLength(needed);
+    if (a < 0 || b < 0 || a >= needed || b >= needed || a === b) return;
+    const tmp = state.selectedSlotPhotos[a];
+    state.selectedSlotPhotos[a] = state.selectedSlotPhotos[b];
+    state.selectedSlotPhotos[b] = tmp;
+    syncMirrorsFromSlotPhotos();
+    persistSessionPhotosToStorage();
+  }
+
+  function appendPhotoToFirstEmptySlot(filename, neededCount) {
+    if (!filename) return;
+    const target = Math.max(1, Number(neededCount || getRequiredSlotCount() || 4));
+    ensureSelectedSlotArrayLength(target);
+    if (getSlotIndicesForPhoto(filename, target).length > 0) return;
+    const emptyIdx = getFirstEmptySlotIndex(target);
+    if (emptyIdx !== -1) {
+      state.selectedSlotPhotos[emptyIdx] = {
+        photoId: filename,
+        photoIndex: resolvePhotoIndexInSession(filename),
+        zoom: 1.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+      };
+      syncMirrorsFromSlotPhotos();
     }
   }
 
@@ -490,21 +689,39 @@
     const session = getSelectedSession();
     const available = session && Array.isArray(session.photos) ? session.photos : [];
     const validSet = new Set(available.map((p) => p.filename));
-    // Preserve valid existing selection order first
-    const kept = (state.selectedPhotos || []).filter((fn) => validSet.has(fn));
     const target = Math.max(1, Number(neededCount || 0));
-    if (kept.length > target) {
-      state.selectedPhotos = kept.slice(0, target);
-    } else if (kept.length < target && available.length > 0) {
-      const next = [...kept];
-      for (const p of available) {
-        if (next.length >= target) break;
-        if (!next.includes(p.filename)) next.push(p.filename);
+    ensureSelectedSlotArrayLength(target);
+
+    // 1. Preserve every valid existing slot assignment in its EXACT slot index (NEVER shift slots!)
+    const usedSet = new Set();
+    for (let i = 0; i < target; i++) {
+      const entry = state.selectedSlotPhotos[i];
+      if (entry && entry.photoId && validSet.has(entry.photoId)) {
+        entry.photoIndex = resolvePhotoIndexInSession(entry.photoId);
+        usedSet.add(entry.photoId);
+      } else {
+        state.selectedSlotPhotos[i] = createEmptySlotEntry();
       }
-      state.selectedPhotos = next;
-    } else {
-      state.selectedPhotos = kept;
     }
+
+    // 2. Fill ONLY empty slots using unused capturedPhotos in capture order
+    if (available.length > 0) {
+      for (let i = 0; i < target; i++) {
+        if (state.selectedSlotPhotos[i].photoId) continue;
+        const candidate = available.find((p) => p && p.filename && !usedSet.has(p.filename));
+        if (!candidate) break;
+        usedSet.add(candidate.filename);
+        state.selectedSlotPhotos[i] = {
+          photoId: candidate.filename,
+          photoIndex: resolvePhotoIndexInSession(candidate.filename),
+          zoom: 1.0,
+          offset_x: 0.0,
+          offset_y: 0.0,
+        };
+      }
+    }
+
+    syncMirrorsFromSlotPhotos();
     persistSessionPhotosToStorage();
   }
 
@@ -911,7 +1128,7 @@
     if (isLocked) {
       closePhotoPickerModal();
       state.panMode = false;
-      state.swapSlotIndex = null;
+      setActiveSlotIndex(-1);
     }
   }
 
@@ -982,7 +1199,7 @@
 
       const needed = getRequiredSlotCount();
       // 2. If any slot is empty, auto-fill from capturedPhotos right away (non-blocking preview redraw)
-      if (frame && state.selectedPhotos.length < needed) {
+      if (frame && getFilledSlotCount(needed) < needed) {
         ensureSmartAutoFillSlots(needed);
         renderFrames();
         renderPhotos();
@@ -997,13 +1214,14 @@
       const session = getSelectedSession();
       const finalFrame = getSelectedFrame();
       const finalNeeded = getRequiredSlotCount();
+      const filledNow = getFilledSlotCount(finalNeeded);
       const slotMatchOk = !reqPkgSlots || finalNeeded === reqPkgSlots;
 
       // Guard #3: Never submit /complete if frame still lacks required photos
-      if (!finalFrame || !session || !slotMatchOk || state.selectedPhotos.length !== finalNeeded) {
+      if (!finalFrame || !session || !slotMatchOk || filledNow !== finalNeeded) {
         updateExportButton();
         showToast(
-          `⏰ Hết giờ chọn khung (00:00) — chưa đủ ${finalNeeded} ảnh (${state.selectedPhotos.length}/${finalNeeded}), ảnh đã chụp vẫn được giữ nguyên!`
+          `⏰ Hết giờ chọn khung (00:00) — chưa đủ ${finalNeeded} ảnh (${filledNow}/${finalNeeded}), ảnh đã chụp vẫn được giữ nguyên!`
         );
         return;
       }
@@ -1280,7 +1498,7 @@
     stopCamera();
 
     state.capturedPhotos = [];
-    state.selectedPhotos = [];
+    resetAllSlots(0);
     state.selectedFrameId = null;
     state.cameraSessionId = null;
     state.selectedSessionId = null;
@@ -1289,9 +1507,6 @@
     clearAllStoredSessionPhotos();
     state.stickers = [];
     state.selectedStickerId = null;
-    state.slotCrops = [];
-    state.activeCropSlotIdx = -1;
-    state.swapSlotIndex = null;
     state.pkgShotsTaken = 0;
     state.captureEnded = false;
     state.pendingOrder = null;
@@ -1367,7 +1582,7 @@
       state.boothToken = data.session.session_token;
       state.captureEnded = false;
       state.capturedPhotos = [];
-      state.selectedPhotos = [];
+      resetAllSlots(0);
       state.selectedFrameId = null;
       state.s8CompletedData = null;
       frameSelectTimeoutHandled = false;
@@ -1865,10 +2080,7 @@
     if (slotsChanged) {
       state.selectedFrameId = null;
       state.capturedPhotos = [];
-      state.selectedPhotos = [];
-      state.swapSlotIndex = null;
-      state.activeCropSlotIdx = -1;
-      state.slotCrops = [];
+      resetAllSlots(0);
       clearAllStoredSessionPhotos();
     }
 
@@ -2733,23 +2945,67 @@
     return sorted[0] || state.frames[0];
   }
 
+  function renderSlotSelectorBar(containerEl, onSelectSlot) {
+    if (!containerEl) return;
+    const needed = getRequiredSlotCount();
+    ensureSelectedSlotArrayLength(needed);
+    containerEl.replaceChildren();
+    for (let i = 0; i < needed; i++) {
+      const slot = state.selectedSlotPhotos[i];
+      const isFilled = Boolean(slot && slot.photoId);
+      const isActive = state.activeSlotIndex === i;
+      const pIdx = isFilled ? resolvePhotoIndexInSession(slot.photoId) : -1;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "slot-chip-btn" +
+        (isFilled ? " filled" : " empty") +
+        (isActive ? " active" : "");
+      btn.textContent = isFilled && pIdx >= 0 ? `Ô ${i + 1}: #${pIdx + 1}` : `Ô ${i + 1}${isFilled ? " ✓" : " (trống)"}`;
+      btn.title = isActive
+        ? `Đang chọn Ô #${i + 1} — bấm ảnh bất kỳ bên dưới để đặt vào Ô #${i + 1}`
+        : `Bấm để chọn Ô #${i + 1} cần thay ảnh`;
+      btn.addEventListener("click", () => {
+        if (state.frameSelectLocked) return;
+        setActiveSlotIndex(state.activeSlotIndex === i ? -1 : i);
+        if (state.activeSlotIndex >= 0) {
+          state.activeCropSlotIdx = state.activeSlotIndex;
+          if (previewHint) {
+            previewHint.textContent = `✏️ Đang chọn Ô #${i + 1} — bấm ảnh bất kỳ bên dưới (kể cả ảnh cuối) để đặt vào Ô #${i + 1}!`;
+          }
+        } else if (previewHint) {
+          previewHint.textContent = "💡 Bấm vào 1 ô trên khung để thay ảnh hoặc căn chỉnh Zoom/Crop • Kéo Sticker trực tiếp";
+        }
+        updateSlotCropBarUI();
+        renderPhotos();
+        renderPreview();
+        if (typeof onSelectSlot === "function") onSelectSlot();
+      });
+      containerEl.appendChild(btn);
+    }
+  }
+
   function renderPhotoPickerModal() {
     if (!photoPickerModal || !photoPickerModalGrid) return;
     const session = getSelectedSession();
     const frame = getSelectedFrame();
     const needed = getRequiredSlotCount();
+    ensureSelectedSlotArrayLength(needed);
     const total = session && Array.isArray(session.photos) ? session.photos.length : 0;
-    const picked = state.selectedPhotos.length;
+    const picked = getFilledSlotCount(needed);
 
     if (photoPickerTitle) {
       photoPickerTitle.textContent = `🖼️ Chọn đúng ${needed} ảnh cho khung "${(frame && frame.name) || `${needed} ô`}"`;
     }
     if (photoPickerSubtitle) {
       photoPickerSubtitle.textContent =
-        `Bạn đã chụp ${total} ảnh, khung này có ${needed} ô ảnh. Hãy chạm chọn đúng ${needed} tấm đẹp nhất vào khung (toàn bộ ${total} ảnh lẻ gốc vẫn được giữ trong mã QR tải về!).`;
+        state.activeSlotIndex >= 0
+          ? `✏️ Đang chọn Ô #${state.activeSlotIndex + 1} — chạm vào bất kỳ ảnh nào (1..${total}) để đặt ngay vào Ô #${state.activeSlotIndex + 1}!`
+          : `Bạn có ${total} ảnh cho khung ${needed} ô. Chạm chọn nút Ô (Ô 1..Ô ${needed}) bên dưới rồi chạm ảnh bất kỳ (kể cả ảnh ${total - 1}, ${total}) để xếp đúng ô! Toàn bộ ${total} ảnh lẻ gốc vẫn nằm trong mã QR.`;
     }
     if (photoPickerCountPill) {
-      photoPickerCountPill.textContent = `Đã chọn ${picked} / ${needed} ảnh`;
+      photoPickerCountPill.textContent = `Đã chọn ${picked} / ${needed} ô`;
       photoPickerCountPill.classList.toggle("ready", picked === needed);
     }
     if (btnConfirmPhotoPicker) {
@@ -2757,14 +3013,16 @@
       btnConfirmPhotoPicker.textContent =
         picked === needed
           ? `✅ Xác nhận ${needed} ảnh vào khung`
-          : `Chọn thêm ${Math.max(0, needed - picked)} ảnh nữa (${picked}/${needed})`;
+          : `Chọn thêm ${Math.max(0, needed - picked)} ô nữa (${picked}/${needed})`;
     }
+
+    renderSlotSelectorBar(modalSlotSelectorBar, renderPhotoPickerModal);
 
     photoPickerModalGrid.replaceChildren();
     if (!session || !session.photos || !session.photos.length) return;
     session.photos.forEach((p, idx) => {
-      const orderIdx = state.selectedPhotos.indexOf(p.filename);
-      const isSelected = orderIdx !== -1;
+      const assignedSlots = getSlotIndicesForPhoto(p.filename, needed);
+      const isSelected = assignedSlots.length > 0;
       const tile = document.createElement("div");
       tile.className = "photo-tile" + (isSelected ? " selected" : "");
       const img = document.createElement("img");
@@ -2772,10 +3030,16 @@
       img.alt = `Ảnh #${idx + 1}`;
       img.loading = "lazy";
       tile.appendChild(img);
+
+      const idxTag = document.createElement("div");
+      idxTag.className = "photo-idx-tag";
+      idxTag.textContent = `#${idx + 1}`;
+      tile.appendChild(idxTag);
+
       if (isSelected) {
         const ord = document.createElement("div");
         ord.className = "photo-order";
-        ord.textContent = String(orderIdx + 1);
+        ord.textContent = assignedSlots.map((s) => `Ô${s + 1}`).join(",");
         tile.appendChild(ord);
       }
       tile.addEventListener("click", () => {
@@ -2811,11 +3075,22 @@
   }
   if (btnModalAutoPick) {
     btnModalAutoPick.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
       const session = getSelectedSession();
       if (!session || !session.photos.length) return;
       const needed = getRequiredSlotCount();
-      state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
-      state.swapSlotIndex = null;
+      resetAllSlots(needed);
+      session.photos.slice(0, needed).forEach((p, idx) => {
+        state.selectedSlotPhotos[idx] = {
+          photoId: p.filename,
+          photoIndex: idx,
+          zoom: 1.0,
+          offset_x: 0.0,
+          offset_y: 0.0,
+        };
+      });
+      syncMirrorsFromSlotPhotos();
+      persistSessionPhotosToStorage();
       renderPhotos();
       renderPreview();
       renderPhotoPickerModal();
@@ -2823,8 +3098,10 @@
   }
   if (btnModalClearPick) {
     btnModalClearPick.addEventListener("click", () => {
-      state.selectedPhotos = [];
-      state.swapSlotIndex = null;
+      if (state.frameSelectLocked) return;
+      resetAllSlots(getRequiredSlotCount());
+      setActiveSlotIndex(0);
+      persistSessionPhotosToStorage();
       renderPhotos();
       renderPreview();
       renderPhotoPickerModal();
@@ -2839,18 +3116,26 @@
     const sameSlotCount = prevSlots > 0 && prevSlots === needed;
 
     if (sameSlotCount) {
-      // Switching between frames with the SAME slot count (e.g. 3 ô -> 3 ô khác):
-      // PRESERVE customer's selected photos, exact slot order, and slot crops!
-      if (state.selectedPhotos.length < needed) {
+      // Switching between frames with the SAME slot count (e.g. 8 ô -> 8 ô khác):
+      // PRESERVE customer's exact per-slot photo assignments, order, and zoom/crop!
+      ensureSelectedSlotArrayLength(needed);
+      if (getFilledSlotCount(needed) < needed) {
         ensureSmartAutoFillSlots(needed);
       }
     } else {
       // Different slot count (or first frame selection): smartly preserve & auto-fill up to `needed` — NEVER wipe to 0/N!
       ensureSmartAutoFillSlots(needed);
-      state.slotCrops = [];
+      state.selectedSlotPhotos.forEach((s) => {
+        if (s) {
+          s.zoom = 1.0;
+          s.offset_x = 0.0;
+          s.offset_y = 0.0;
+        }
+      });
+      syncMirrorsFromSlotPhotos();
     }
 
-    state.swapSlotIndex = null;
+    setActiveSlotIndex(-1);
     state.activeCropSlotIdx = -1;
     updateSlotCropBarUI();
     renderFrames();
@@ -3374,11 +3659,11 @@
       }
 
       await fetchSessions(false);
-      // Auto-select newly captured photo up to package required slots (not stale frames[0] 2 slots!)
+      // Auto-select newly captured photo into the first empty slot up to package required slots
       const reqPkgSlots = getRequiredPackageSlots();
       const needed = reqPkgSlots || getRequiredSlotCount();
-      if (data.photo && !state.selectedPhotos.includes(data.photo.filename) && state.selectedPhotos.length < needed) {
-        state.selectedPhotos.push(data.photo.filename);
+      if (data.photo && data.photo.filename) {
+        appendPhotoToFirstEmptySlot(data.photo.filename, needed);
       }
       persistSessionPhotosToStorage();
       state.pkgShotsTaken += 1;
@@ -3478,14 +3763,12 @@
       await fetchSessions(false);
       const reqPkgSlotsUp = getRequiredPackageSlots();
       const needed = reqPkgSlotsUp || getRequiredSlotCount();
-      // Preserve existing camera shots & append uploaded files cleanly up to package slot limit
+      // Preserve existing camera shots & append uploaded files cleanly into empty slots up to package slot limit
       (data.files || []).forEach((fn) => {
-        if (fn && !state.selectedPhotos.includes(fn) && state.selectedPhotos.length < needed) {
-          state.selectedPhotos.push(fn);
-        }
+        if (fn) appendPhotoToFirstEmptySlot(fn, needed);
       });
       persistSessionPhotosToStorage();
-      state.swapSlotIndex = null;
+      setActiveSlotIndex(-1);
       renderSessionsBar();
       renderPhotos();
       await renderPreview();
@@ -3566,10 +3849,10 @@
         const currentExists = state.sessions.some((s) => s.id === state.selectedSessionId);
         if (!currentExists) {
           state.selectedSessionId = newestId;
-          state.selectedPhotos = [];
+          resetAllSlots(0);
         } else if (autoSelectNewest && newestId && newestId !== prevNewest && !state.cameraSessionId) {
           state.selectedSessionId = newestId;
-          state.selectedPhotos = [];
+          resetAllSlots(0);
         }
       }
 
@@ -3584,15 +3867,27 @@
           data_url: localDataUrls.get(p.filename) || p.data_url || "",
         }));
         const validSet = new Set(session.photos.map((p) => p.filename));
-        state.selectedPhotos = state.selectedPhotos.filter((fn) => validSet.has(fn));
-        if (state.currentScreen === 7 && state.selectedPhotos.length === 0 && state.selectedFrameId) {
-          ensureSmartAutoFillSlots(getRequiredSlotCount());
+        const neededNow = getRequiredSlotCount();
+        ensureSelectedSlotArrayLength(neededNow);
+        state.selectedSlotPhotos.forEach((slot) => {
+          if (slot && slot.photoId) {
+            if (!validSet.has(slot.photoId)) {
+              slot.photoId = null;
+              slot.photoIndex = -1;
+            } else {
+              slot.photoIndex = resolvePhotoIndexInSession(slot.photoId);
+            }
+          }
+        });
+        syncMirrorsFromSlotPhotos();
+        if (state.currentScreen === 7 && getFilledSlotCount(neededNow) === 0 && state.selectedFrameId) {
+          ensureSmartAutoFillSlots(neededNow);
         } else {
           persistSessionPhotosToStorage();
         }
       } else if (!state.capturedPhotos || state.capturedPhotos.length === 0) {
-        // Only clear selectedPhotos if we genuinely have 0 captured photos in BOTH server AND local memory!
-        state.selectedPhotos = [];
+        // Only clear slots if we genuinely have 0 captured photos in BOTH server AND local memory!
+        resetAllSlots(0);
       }
 
       renderSessionsBar();
@@ -3652,8 +3947,7 @@
       btn.addEventListener("click", () => {
         if (s.id !== state.selectedSessionId) {
           state.selectedSessionId = s.id;
-          state.selectedPhotos = [];
-          state.swapSlotIndex = null;
+          resetAllSlots(getRequiredSlotCount());
           renderSessionsBar();
           renderPhotos();
           renderPreview();
@@ -3679,18 +3973,23 @@
 
   function renderPhotos() {
     const needed = getRequiredSlotCount();
+    ensureSelectedSlotArrayLength(needed);
     const pkg = getSelectedPackage();
     const pkgTarget = Math.max(1, Number((pkg && (pkg.shot_count || pkg.shots)) || needed));
     const session = getSelectedSession();
     const totalInTray = session && Array.isArray(session.photos) ? session.photos.length : 0;
-    const count = state.selectedPhotos.length;
+    const count = getFilledSlotCount(needed);
 
     if (trayStatusPill) trayStatusPill.textContent = `Khay ảnh: ${totalInTray} / ${pkgTarget} ảnh`;
     if (pickPhotosHeading) {
       pickPhotosHeading.textContent = `Khay ảnh phiên chụp (${totalInTray}/${pkgTarget} ảnh theo gói)`;
     }
     if (selectedCountPill) {
-      selectedCountPill.textContent = `Khung ${needed} ô • Đã chọn ${count}/${needed}` + (totalInTray > needed ? ` (có ${totalInTray} ảnh)` : "");
+      const activeTag = state.activeSlotIndex >= 0 ? ` • Đang sửa Ô ${state.activeSlotIndex + 1}` : "";
+      selectedCountPill.textContent =
+        `Khung ${needed} ô • Đã chọn ${count}/${needed}` +
+        (totalInTray > needed ? ` (có ${totalInTray} ảnh)` : "") +
+        activeTag;
       selectedCountPill.classList.toggle("ready", count === needed);
     }
     if (btnOpenPhotoPicker) {
@@ -3699,13 +3998,16 @@
     if (s7ExtraPhotosNotice) {
       if (totalInTray > needed) {
         s7ExtraPhotosNotice.textContent =
-          `💡 Bạn có ${totalInTray} ảnh đã chụp, khung này chỉ có ${needed} ô. Hãy chọn đúng ${needed} ảnh vào khung (toàn bộ ${totalInTray} ảnh lẻ gốc vẫn có trong mã QR!).`;
+          state.activeSlotIndex >= 0
+            ? `✏️ Đang sửa Ô #${state.activeSlotIndex + 1}: bấm ảnh bất kỳ bên dưới (#1..#${totalInTray}) để đặt thẳng vào Ô #${state.activeSlotIndex + 1}!`
+            : `💡 Bạn có ${totalInTray} ảnh cho khung ${needed} ô — bấm 1 ô trên khung (hoặc nút Ô 1..Ô ${needed}) rồi chọn ảnh bất kỳ (kể cả #${totalInTray - 1}, #${totalInTray}). Toàn bộ ${totalInTray} ảnh lẻ gốc đều có trong mã QR!`;
         s7ExtraPhotosNotice.classList.remove("hidden");
       } else {
         s7ExtraPhotosNotice.classList.add("hidden");
       }
     }
 
+    renderSlotSelectorBar(s7SlotSelectorBar);
     updateGoToFrameButtonState(totalInTray);
 
     if (readyToFrameBanner && readyBannerTitle) {
@@ -3730,16 +4032,17 @@
       return;
     }
 
-    session.photos.forEach((p) => {
-      const orderIdx = state.selectedPhotos.indexOf(p.filename);
-      const isSelected = orderIdx !== -1;
+    session.photos.forEach((p, photoIdx) => {
+      const assignedSlots = getSlotIndicesForPhoto(p.filename, needed);
+      const isSelected = assignedSlots.length > 0;
+      const badgeLabel = assignedSlots.map((s) => String(s + 1)).join(",");
 
       const tile = document.createElement("div");
       tile.className = "photo-tile" + (isSelected ? " selected" : "");
 
       const img = document.createElement("img");
       img.src = safeUrl(p.thumb_url);
-      img.alt = p.filename || "";
+      img.alt = `Ảnh #${photoIdx + 1}`;
       img.loading = "lazy";
       tile.appendChild(img);
 
@@ -3761,7 +4064,13 @@
             throw new Error(errBody.detail || "Không thể xóa ảnh");
           }
           state.capturedPhotos = (state.capturedPhotos || []).filter((x) => x.filename !== p.filename);
-          state.selectedPhotos = state.selectedPhotos.filter((x) => x !== p.filename);
+          state.selectedSlotPhotos.forEach((slot) => {
+            if (slot && slot.photoId === p.filename) {
+              slot.photoId = null;
+              slot.photoIndex = -1;
+            }
+          });
+          syncMirrorsFromSlotPhotos();
           persistSessionPhotosToStorage();
           await fetchSessions(false);
           showToast("🗑️ Đã xóa ảnh — bạn có thể chụp lại!");
@@ -3774,7 +4083,7 @@
       if (isSelected) {
         const ord = document.createElement("div");
         ord.className = "photo-order";
-        ord.textContent = String(orderIdx + 1);
+        ord.textContent = badgeLabel;
         tile.appendChild(ord);
       }
 
@@ -3785,19 +4094,26 @@
 
       photoGrid.appendChild(tile);
 
-      // Mirror compact selector tile into Screen 7 photo strip
+      // Mirror compact selector tile into Screen 7 photo strip (ALWAYS shows all N captured photos 0..N-1)
       if (screen7PhotoStrip) {
         const s7Tile = document.createElement("div");
         s7Tile.className = "photo-tile" + (isSelected ? " selected" : "");
+        s7Tile.title = `Ảnh #${photoIdx + 1}` + (isSelected ? ` (đang ở Ô ${badgeLabel})` : " (bấm để đặt vào ô đang chọn)");
         const s7Img = document.createElement("img");
         s7Img.src = safeUrl(p.thumb_url);
-        s7Img.alt = p.filename || "";
+        s7Img.alt = `Ảnh #${photoIdx + 1}`;
         s7Img.loading = "lazy";
         s7Tile.appendChild(s7Img);
+
+        const idxTag = document.createElement("div");
+        idxTag.className = "photo-idx-tag";
+        idxTag.textContent = `#${photoIdx + 1}`;
+        s7Tile.appendChild(idxTag);
+
         if (isSelected) {
           const ord2 = document.createElement("div");
           ord2.className = "photo-order";
-          ord2.textContent = String(orderIdx + 1);
+          ord2.textContent = `Ô${badgeLabel}`;
           s7Tile.appendChild(ord2);
         }
         s7Tile.addEventListener("click", () => togglePhotoSelection(p.filename));
@@ -3810,19 +4126,61 @@
 
   function togglePhotoSelection(filename) {
     if (state.currentScreen === 7 && state.frameSelectLocked) return;
+    if (!filename) return;
     const needed = getRequiredSlotCount();
-    const idx = state.selectedPhotos.indexOf(filename);
-    if (idx !== -1) {
-      state.selectedPhotos.splice(idx, 1);
-    } else {
-      if (state.selectedPhotos.length >= needed) {
-        showToast(`Bạn đã chọn đủ ${needed} ảnh! Bấm vào ảnh đang chọn để bỏ bớt trước.`);
+    ensureSelectedSlotArrayLength(needed);
+    const photoIdx = resolvePhotoIndexInSession(filename);
+    const photoLabel = photoIdx >= 0 ? `Ảnh #${photoIdx + 1}` : "Ảnh";
+
+    // Case 1: Customer explicitly selected a target slot (e.g. clicked Ô 8 on canvas or Ô 8 pill)
+    // -> Assign ANY photo in 0..capturedPhotos.length-1 (including #9, #10!) DIRECTLY into that slot!
+    if (state.activeSlotIndex >= 0 && state.activeSlotIndex < needed) {
+      const targetSlot = state.activeSlotIndex;
+      assignPhotoToSlot(targetSlot, filename, { resetCrop: true });
+      state.activeCropSlotIdx = targetSlot;
+      const nextEmpty = getFirstEmptySlotIndex(needed);
+      setActiveSlotIndex(nextEmpty !== -1 ? nextEmpty : -1);
+      updateSlotCropBarUI();
+      if (previewHint) {
+        previewHint.textContent =
+          nextEmpty !== -1
+            ? `✅ Đã đặt ${photoLabel} vào Ô #${targetSlot + 1}! Tiếp tục chọn ảnh cho Ô #${nextEmpty + 1}.`
+            : `✅ Đã đặt ${photoLabel} vào Ô #${targetSlot + 1}! Bấm vào ô khác để đổi ảnh hoặc căn chỉnh Zoom/Crop.`;
+      }
+      showToast(`✅ Đã đặt ${photoLabel} vào Ô #${targetSlot + 1}!`);
+      renderPhotos();
+      renderPreview();
+      return;
+    }
+
+    // Case 2: No specific activeSlotIndex highlighted -> fill first empty slot OR clear existing slot cleanly (no shift!)
+    const existingSlots = getSlotIndicesForPhoto(filename, needed);
+    const firstEmpty = getFirstEmptySlotIndex(needed);
+
+    if (existingSlots.length === 0) {
+      if (firstEmpty !== -1) {
+        assignPhotoToSlot(firstEmpty, filename, { resetCrop: true });
+        state.activeCropSlotIdx = firstEmpty;
+        updateSlotCropBarUI();
+        renderPhotos();
+        renderPreview();
         return;
       }
-      state.selectedPhotos.push(filename);
+      showToast(
+        `💡 Tất cả ${needed} ô đã có ảnh — bấm chọn 1 ô trên khung (hoặc nút Ô 1..Ô ${needed}) rồi bấm ${photoLabel} để thay vào đúng ô đó!`
+      );
+      return;
     }
-    state.swapSlotIndex = null;
-    persistSessionPhotosToStorage();
+
+    // Photo is already in slot(s) -> remove it from its last slot WITHOUT shifting other slots,
+    // and highlight that freed slot so the next clicked photo (e.g. #9 or #10) drops straight into it!
+    const freedSlot = existingSlots[existingSlots.length - 1];
+    clearSlot(freedSlot);
+    setActiveSlotIndex(freedSlot);
+    updateSlotCropBarUI();
+    if (previewHint) {
+      previewHint.textContent = `✏️ Ô #${freedSlot + 1} đang trống — bấm ảnh bất kỳ bên dưới để điền vào Ô #${freedSlot + 1}!`;
+    }
     renderPhotos();
     renderPreview();
   }
@@ -3832,18 +4190,29 @@
     const session = getSelectedSession();
     if (!session || !session.photos.length) return;
     const needed = getRequiredSlotCount();
-    state.selectedPhotos = session.photos.slice(0, needed).map((p) => p.filename);
-    state.swapSlotIndex = null;
+    resetAllSlots(needed);
+    session.photos.slice(0, needed).forEach((p, idx) => {
+      state.selectedSlotPhotos[idx] = {
+        photoId: p.filename,
+        photoIndex: idx,
+        zoom: 1.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+      };
+    });
+    syncMirrorsFromSlotPhotos();
     persistSessionPhotosToStorage();
+    updateSlotCropBarUI();
     renderPhotos();
     renderPreview();
   });
 
   btnClearPick.addEventListener("click", () => {
     if (state.frameSelectLocked) return;
-    state.selectedPhotos = [];
-    state.swapSlotIndex = null;
+    resetAllSlots(getRequiredSlotCount());
+    setActiveSlotIndex(0);
     persistSessionPhotosToStorage();
+    updateSlotCropBarUI();
     renderPhotos();
     renderPreview();
   });
@@ -3916,7 +4285,7 @@
           if (capturedCount > needed) {
             showToast(`🔒 Đã tự xếp ${needed} ảnh vào khung — bạn có thể bấm "🖼️ Chọn ảnh vào khung" để đổi ảnh trong ${capturedCount} tấm đã chụp!`);
           } else {
-            showToast(`🔒 Đã khóa Camera! Đã tự điền ${state.selectedPhotos.length}/${needed} ảnh vào khung.`);
+            showToast(`🔒 Đã khóa Camera! Đã tự điền ${getFilledSlotCount(needed)}/${needed} ảnh vào khung.`);
           }
         }
       } catch (err) {
@@ -4349,15 +4718,15 @@
   }
 
   function getSlotCrop(idx) {
-    if (!state.slotCrops[idx]) {
-      state.slotCrops[idx] = { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
-    }
-    return state.slotCrops[idx];
+    const needed = Math.max(idx + 1, getRequiredSlotCount());
+    ensureSelectedSlotArrayLength(needed);
+    return state.selectedSlotPhotos[idx];
   }
 
   function updateSlotCropBarUI() {
     const idx = state.activeCropSlotIdx;
-    if (idx < 0 || idx >= state.selectedPhotos.length) {
+    const slot = idx >= 0 && state.selectedSlotPhotos[idx];
+    if (idx < 0 || !slot || !slot.photoId) {
       slotCropBar.classList.add("hidden");
       return;
     }
@@ -4376,6 +4745,7 @@
     const c = getSlotCrop(state.activeCropSlotIdx);
     c.zoom = Number(slotZoomRange.value) / 100;
     slotZoomVal.textContent = `${c.zoom.toFixed(1)}×`;
+    persistSessionPhotosToStorage();
     renderPreview();
   });
 
@@ -4389,7 +4759,11 @@
   btnResetSlotCrop.addEventListener("click", () => {
     if (state.frameSelectLocked) return;
     if (state.activeCropSlotIdx < 0) return;
-    state.slotCrops[state.activeCropSlotIdx] = { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
+    const c = getSlotCrop(state.activeCropSlotIdx);
+    c.zoom = 1.0;
+    c.offset_x = 0.0;
+    c.offset_y = 0.0;
+    persistSessionPhotosToStorage();
     updateSlotCropBarUI();
     renderPreview();
   });
@@ -4405,6 +4779,7 @@
       if (dir === "right") c.offset_x = Math.min(1, c.offset_x + step);
       if (dir === "up") c.offset_y = Math.max(-1, c.offset_y - step);
       if (dir === "down") c.offset_y = Math.min(1, c.offset_y + step);
+      persistSessionPhotosToStorage();
       renderPreview();
     });
   });
@@ -4480,8 +4855,10 @@
       for (const p of session.photos) photoMap.set(p.filename, p.url || p.data_url || "");
     }
 
+    ensureSelectedSlotArrayLength(frame.slots.length);
     const photoPromises = frame.slots.map((_, idx) => {
-      const fn = state.selectedPhotos[idx];
+      const slotEntry = state.selectedSlotPhotos[idx];
+      const fn = slotEntry && slotEntry.photoId;
       if (!fn || !photoMap.has(fn)) return Promise.resolve(null);
       return loadImage(photoMap.get(fn)).catch(() => null);
     });
@@ -4518,7 +4895,7 @@
       const img = loadedPhotos[idx];
       if (img) {
         ctx.filter = filterDef.css;
-        drawImageCenterCrop(ctx, img, sx, sy, sw, sh, state.slotCrops[idx] || null);
+        drawImageCenterCrop(ctx, img, sx, sy, sw, sh, state.selectedSlotPhotos[idx] || null);
         ctx.filter = "none";
         if (filterDef.rosyOverlay > 0) {
           ctx.fillStyle = `rgba(255, 214, 228, ${filterDef.rosyOverlay})`;
@@ -4599,14 +4976,35 @@
       ctx.restore();
     }
 
-    // Highlight swap slot
-    if (state.swapSlotIndex !== null && frame.slots[state.swapSlotIndex]) {
-      const s = frame.slots[state.swapSlotIndex];
+    // Highlight active editing slot (`activeSlotIndex`) with clear glowing border + badge
+    if (state.activeSlotIndex >= 0 && frame.slots[state.activeSlotIndex]) {
+      const s = frame.slots[state.activeSlotIndex];
+      const rx = s.x * cw + 3;
+      const ry = s.y * ch + 3;
+      const rw = Math.max(8, s.w * cw - 6);
+      const rh = Math.max(8, s.h * ch - 6);
       ctx.save();
+      ctx.shadowColor = "rgba(236, 72, 153, 0.72)";
+      ctx.shadowBlur = 14;
       ctx.strokeStyle = "#ec4899";
       ctx.lineWidth = 6;
-      ctx.setLineDash([12, 8]);
-      ctx.strokeRect(s.x * cw + 3, s.y * ch + 3, s.w * cw - 6, s.h * ch - 6);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.shadowBlur = 0;
+
+      const label = `✏️ Ô ${state.activeSlotIndex + 1}`;
+      ctx.font = "800 15px 'Be Vietnam Pro', 'Segoe UI', sans-serif";
+      const tw = ctx.measureText(label).width;
+      const bw = tw + 18;
+      const bh = 26;
+      const bx = rx + 6;
+      const by = ry + 6;
+      drawRoundedRectPath(ctx, bx, by, bw, bh, 13);
+      ctx.fillStyle = "#ec4899";
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, bx + 9, by + bh / 2);
       ctx.restore();
     }
   }
@@ -4646,7 +5044,7 @@
     const hit = hitTestSticker(nx, ny);
     if (hit) {
       state.selectedStickerId = hit.id;
-      state.swapSlotIndex = null;
+      setActiveSlotIndex(-1);
       dragSticker = {
         st: hit,
         offsetX: nx - hit.x,
@@ -4664,7 +5062,8 @@
         const hitIdx = frame.slots.findIndex(
           (s) => nx >= s.x && nx <= s.x + s.w && ny >= s.y && ny <= s.y + s.h
         );
-        if (hitIdx !== -1 && hitIdx < state.selectedPhotos.length) {
+        const slotObj = hitIdx !== -1 ? state.selectedSlotPhotos[hitIdx] : null;
+        if (hitIdx !== -1 && slotObj && slotObj.photoId) {
           state.activeCropSlotIdx = hitIdx;
           const c = getSlotCrop(hitIdx);
           dragPanSlot = {
@@ -4727,42 +5126,45 @@
 
     const frame = getSelectedFrame();
     if (!frame || !frame.slots.length) return;
+    ensureSelectedSlotArrayLength(frame.slots.length);
     const hitIdx = frame.slots.findIndex(
       (s) => nx >= s.x && nx <= s.x + s.w && ny >= s.y && ny <= s.y + s.h
     );
-    if (hitIdx === -1 || hitIdx >= state.selectedPhotos.length) {
-      state.swapSlotIndex = null;
+    // Allow clicking ANY valid slot (filled OR empty) in 0..frame.slots.length-1!
+    if (hitIdx === -1) {
+      setActiveSlotIndex(-1);
       state.activeCropSlotIdx = -1;
       updateSlotCropBarUI();
-      previewHint.textContent = "💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp";
+      previewHint.textContent = "💡 Bấm vào 1 ô trên khung để thay ảnh, căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp";
+      renderPhotos();
       renderPreview();
       return;
     }
 
-    state.activeCropSlotIdx = hitIdx;
+    const clickedSlot = state.selectedSlotPhotos[hitIdx];
+    state.activeCropSlotIdx = clickedSlot && clickedSlot.photoId ? hitIdx : -1;
     updateSlotCropBarUI();
 
     if (state.panMode) return;
 
-    if (state.swapSlotIndex === null) {
-      state.swapSlotIndex = hitIdx;
-      previewHint.textContent = `🔄 Đang chọn Ô ${hitIdx + 1} (chỉnh Zoom/Crop bên dưới hoặc bấm ô khác để đổi vị trí!)`;
+    if (state.activeSlotIndex === -1) {
+      setActiveSlotIndex(hitIdx);
+      previewHint.textContent = `✏️ Đang chọn Ô #${hitIdx + 1} — bấm ảnh bất kỳ bên dưới để thay vào Ô #${hitIdx + 1}, hoặc bấm ô khác trên khung để đổi chỗ!`;
+      renderPhotos();
       renderPreview();
-    } else if (state.swapSlotIndex === hitIdx) {
-      state.swapSlotIndex = null;
-      previewHint.textContent = "💡 Bấm vào ô ảnh để căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp";
+    } else if (state.activeSlotIndex === hitIdx) {
+      setActiveSlotIndex(-1);
+      previewHint.textContent = "💡 Bấm vào 1 ô trên khung để thay ảnh, căn chỉnh Zoom/Crop hoặc đổi vị trí • Kéo Sticker trực tiếp";
+      renderPhotos();
       renderPreview();
     } else {
-      const a = state.swapSlotIndex;
+      const a = state.activeSlotIndex;
       const b = hitIdx;
-      const tmp = state.selectedPhotos[a];
-      state.selectedPhotos[a] = state.selectedPhotos[b];
-      state.selectedPhotos[b] = tmp;
-      const tmpCrop = state.slotCrops[a];
-      state.slotCrops[a] = state.slotCrops[b];
-      state.slotCrops[b] = tmpCrop;
-      state.swapSlotIndex = null;
-      previewHint.textContent = `✅ Đã đổi vị trí Ô ${a + 1} và Ô ${b + 1}!`;
+      swapSlots(a, b);
+      setActiveSlotIndex(-1);
+      state.activeCropSlotIdx = b;
+      updateSlotCropBarUI();
+      previewHint.textContent = `✅ Đã đổi vị trí Ô #${a + 1} và Ô #${b + 1}!`;
       renderPhotos();
       renderPreview();
     }
@@ -4771,7 +5173,7 @@
   // ---------- Export Button, Screen 8 QR Result & Album Modal ----------
   function updateExportButton() {
     const needed = getRequiredSlotCount();
-    const count = state.selectedPhotos.length;
+    const count = getFilledSlotCount(needed);
     const frame = getSelectedFrame();
     const session = getSelectedSession();
 
@@ -5306,10 +5708,12 @@
       }
       return false;
     }
-    // Guard #3: Never submit /complete when selected photos !== required slot count
-    if (!frame || !session || state.selectedPhotos.length !== needed) {
+    // Guard #3: Never submit /complete when selected slot count !== required slot count
+    ensureSelectedSlotArrayLength(needed);
+    const filledCount = getFilledSlotCount(needed);
+    if (!frame || !session || filledCount !== needed) {
       if (!autoTriggered) {
-        showToast(`⚠️ Vui lòng chọn đủ ${needed} ảnh trước khi ghép khung!`);
+        showToast(`⚠️ Vui lòng chọn đủ ${needed} ảnh cho tất cả các ô trước khi ghép khung (${filledCount}/${needed})!`);
       }
       return false;
     }
@@ -5326,10 +5730,20 @@
 
     let shouldAutoRetry = false;
     try {
+      const allPhotoNames = (session.photos || []).map((p) => p.filename).filter(Boolean);
+      const selectedPhotoIds = [];
+      const selectedPhotoIndices = [];
       const cropsPayload = [];
       for (let i = 0; i < needed; i++) {
-        const c = state.slotCrops[i] || { zoom: 1.0, offset_x: 0.0, offset_y: 0.0 };
-        cropsPayload.push({ zoom: c.zoom, offset_x: c.offset_x, offset_y: c.offset_y });
+        const slot = state.selectedSlotPhotos[i] || createEmptySlotEntry();
+        const pid = slot.photoId || "";
+        selectedPhotoIds.push(pid);
+        selectedPhotoIndices.push(allPhotoNames.indexOf(pid));
+        cropsPayload.push({
+          zoom: Number(slot.zoom || 1.0),
+          offset_x: Number(slot.offset_x || 0.0),
+          offset_y: Number(slot.offset_y || 0.0),
+        });
       }
 
       const endpoint = state.boothToken
@@ -5344,8 +5758,10 @@
           body: JSON.stringify({
             session_id: session.id,
             frame_id: frame.id,
-            photos: state.selectedPhotos.slice(0, needed),
-            all_photos: (session.photos || []).map((p) => p.filename),
+            photos: selectedPhotoIds,
+            selected_photo_ids: selectedPhotoIds,
+            selected_photo_indices: selectedPhotoIndices,
+            all_photos: allPhotoNames,
             filter: state.previewFilter,
             footer_text: state.footerText.trim(),
             footer_color: state.footerColor,
