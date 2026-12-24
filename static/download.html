@@ -733,14 +733,18 @@
           const rawList = Array.isArray(d.raw_image_urls)
             ? d.raw_image_urls.filter((it) => it && typeof it.secure_url === "string" && safeUrl(it.secure_url))
             : [];
+          const totalExpected = Math.max(rawList.length, Number(d.raw_total_count || 0));
+          const isStillUploading = rawUploadStatus === "uploading";
 
           if (!rawList.length) {
-            if (rawUploadStatus === "uploading") {
-              // Guard #1: Show live syncing banner when customer scans QR before background raw upload completes
+            if (isStillUploading) {
+              // Guard #1: Show live syncing progress when customer scans QR before first raw photo commits
               const syncBanner = document.createElement("div");
-              syncBanner.className = "processing-banner";
+              syncBanner.className = "processing-banner raw-sync-progress-banner";
               syncBanner.style.marginTop = "16px";
-              syncBanner.textContent = "⏳ Đang đồng bộ ảnh lẻ... (tự động cập nhật sau vài giây)";
+              syncBanner.textContent = totalExpected > 0
+                ? `⏳ Đang đồng bộ ảnh lẻ (0/${totalExpected})... (tự động cập nhật sau vài giây)`
+                : "⏳ Đang đồng bộ ảnh lẻ... (tự động cập nhật sau vài giây)";
               rawSectionSlot.appendChild(syncBanner);
               return { count: 0, uploading: true };
             }
@@ -755,7 +759,9 @@
           head.className = "raw-section-head";
           const hTitle = document.createElement("h2");
           hTitle.className = "raw-section-title";
-          hTitle.textContent = `📸 Ảnh lẻ đã chụp (${rawList.length} ảnh)`;
+          hTitle.textContent = isStillUploading && totalExpected > rawList.length
+            ? `📸 Ảnh lẻ đã chụp (${rawList.length}/${totalExpected} ảnh)`
+            : `📸 Ảnh lẻ đã chụp (${rawList.length} ảnh)`;
           head.appendChild(hTitle);
 
           const rHint = document.createElement("div");
@@ -787,9 +793,9 @@
             imgEl.addEventListener("error", () => {
               card.remove();
               const remaining = grid.children.length;
-              if (remaining === 0) {
+              if (remaining === 0 && !isStillUploading) {
                 rawSectionSlot.replaceChildren();
-              } else {
+              } else if (remaining > 0) {
                 hTitle.textContent = `📸 Ảnh lẻ đã chụp (${remaining} ảnh)`;
               }
             });
@@ -808,23 +814,34 @@
             grid.appendChild(card);
           });
 
-          sec.append(head, rHint, grid);
+          sec.append(head, rHint);
+          if (isStillUploading) {
+            const progBanner = document.createElement("div");
+            progBanner.className = "processing-banner raw-sync-progress-banner";
+            progBanner.style.margin = "0 0 12px";
+            progBanner.textContent = totalExpected > rawList.length
+              ? `⏳ Đang đồng bộ ảnh lẻ (${rawList.length}/${totalExpected})...`
+              : `⏳ Đang hoàn tất đồng bộ ảnh lẻ (${rawList.length} ảnh)...`;
+            sec.appendChild(progBanner);
+          }
+          sec.appendChild(grid);
           rawSectionSlot.appendChild(sec);
-          return { count: rawList.length, uploading: false };
+          return { count: rawList.length, uploading: isStillUploading };
         }
 
         const initialRawState = renderRawPhotosSection(data);
-        // Single unified recursive setTimeout poller (every 3s, max 10 tries, zero overlapping requests, safe against transient 502)
+        // Single unified recursive setTimeout poller (every 3s, max 20 tries = ~60s, zero overlapping requests, safe against transient 502)
         let lastImgState = curImgSt;
         let lastVideoState = initialVideoState;
         let lastRawUploading = Boolean(initialRawState.uploading);
+        let lastRawCount = Number(initialRawState.count || 0);
 
         const needsUnifiedSync =
           lastImgState === "processing" || lastVideoState === "uploading" || lastRawUploading;
 
         if (needsUnifiedSync) {
           let syncTries = 0;
-          const MAX_SYNC_TRIES = 10; // 10 tries * 3s = 30s
+          const MAX_SYNC_TRIES = 20; // 20 tries * 3s = 60s max cap
           let syncTimer = null;
           let syncInFlight = false;
 
@@ -839,7 +856,14 @@
               lastVideoState = "failed";
             }
             if (lastRawUploading) {
-              rawSectionSlot.replaceChildren();
+              // NEVER wipe already-loaded raw photo cards! Only remove the syncing progress banner.
+              rawSectionSlot.querySelectorAll(".raw-sync-progress-banner").forEach((el) => el.remove());
+              if (lastRawCount <= 0) {
+                rawSectionSlot.replaceChildren();
+              } else {
+                const titleEl = rawSectionSlot.querySelector(".raw-section-title");
+                if (titleEl) titleEl.textContent = `📸 Ảnh lẻ đã chụp (${lastRawCount} ảnh)`;
+              }
               lastRawUploading = false;
             }
           };
@@ -872,6 +896,7 @@
                 lastVideoState = renderMediaAndVideoState(vd);
                 const rSt = renderRawPhotosSection(vd);
                 lastRawUploading = Boolean(rSt.uploading);
+                lastRawCount = Number(rSt.count || 0);
               }
               // Transient 502/503/5xx: ignore quietly and retry after 3s without breaking UI
             } catch (_) {

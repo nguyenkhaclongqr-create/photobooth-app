@@ -7,7 +7,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import cloudinary
 import cloudinary.uploader
@@ -362,17 +362,19 @@ def upload_raw_photo_to_cloudinary(
 def upload_raw_photos_batch_to_cloudinary(
     photo_paths: List[Path],
     session_code: str,
-    max_workers: int = 2,
+    max_workers: int = 1,
     session_token: str = "",
+    on_item_uploaded: Optional[Callable[[List[Dict[str, Any]], int, int], None]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Upload all raw session photos to Cloudinary `photobooth/exports/{token}/raw_{i}`
-    with bounded concurrency (max 2-3 workers to protect 512MB RAM and avoid timeouts) and `overwrite=False`.
-    Each photo is independently guarded by try/except so one failure never breaks the session or QR.
+    with `overwrite=False` and NO eager transformations.
+    Supports progressive per-photo persistence via `on_item_uploaded(sorted_items, done_count, total_count)`
+    so partial progress is immediately committed to PostgreSQL (never loses 1..k if network drops or container restarts).
     """
     if not photo_paths or not is_cloudinary_configured():
         return []
-    capped_workers = max(1, min(3, int(max_workers or 2)))
+    capped_workers = max(1, min(3, int(max_workers or 1)))
     dedup_paths: List[Path] = []
     seen: set = set()
     for p in photo_paths:
@@ -385,20 +387,44 @@ def upload_raw_photos_batch_to_cloudinary(
     if not dedup_paths:
         return []
 
+    total_count = len(dedup_paths)
     results_by_idx: Dict[int, Dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=capped_workers) as pool:
-        future_map = {
-            pool.submit(upload_raw_photo_to_cloudinary, p, session_code, idx, session_token): idx
-            for idx, p in enumerate(dedup_paths, start=1)
-        }
-        for fut in as_completed(future_map):
-            idx = future_map[fut]
+
+    def _notify_progress() -> None:
+        if on_item_uploaded is None:
+            return
+        try:
+            snap = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
+            on_item_uploaded(snap, len(snap), total_count)
+        except Exception as cb_exc:
+            logger.warning("Raw photo progress callback failed (token=%s): %s", session_token or session_code, cb_exc)
+
+    if capped_workers == 1:
+        for idx, p in enumerate(dedup_paths, start=1):
             try:
-                item = fut.result()
+                item = upload_raw_photo_to_cloudinary(p, session_code, idx, session_token)
                 if item and item.get("secure_url"):
                     results_by_idx[idx] = item
+                    _notify_progress()
             except Exception as exc:
-                logger.warning("Raw photo worker failed (token=%s, idx=%d): %s", session_token or session_code, idx, exc)
+                logger.warning("Raw photo upload failed (token=%s, idx=%d): %s", session_token or session_code, idx, exc)
+            if idx % 2 == 0:
+                gc.collect()
+    else:
+        with ThreadPoolExecutor(max_workers=capped_workers) as pool:
+            future_map = {
+                pool.submit(upload_raw_photo_to_cloudinary, p, session_code, idx, session_token): idx
+                for idx, p in enumerate(dedup_paths, start=1)
+            }
+            for fut in as_completed(future_map):
+                idx = future_map[fut]
+                try:
+                    item = fut.result()
+                    if item and item.get("secure_url"):
+                        results_by_idx[idx] = item
+                        _notify_progress()
+                except Exception as exc:
+                    logger.warning("Raw photo worker failed (token=%s, idx=%d): %s", session_token or session_code, idx, exc)
 
     gc.collect()
     return [results_by_idx[i] for i in sorted(results_by_idx.keys())]

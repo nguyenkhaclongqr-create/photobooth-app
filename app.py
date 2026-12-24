@@ -49,12 +49,14 @@ from services.compositor import (
     compose_boomerang_gif,
     compose_loop_mp4_if_ffmpeg,
     compose_photobooth_image,
+    compose_ptb_process_video_mp4,
     compose_strip_double_sheet,
     generate_qr_data_uri,
     invalidate_frame_overlay_cache,
     render_lossless_300dpi_png_bytes,
     render_paired_strip_png_bytes,
     render_sheet_4x6_png_bytes,
+    resolve_ffmpeg_exe,
 )
 from services.google_drive import (
     MIN_VALID_IMAGE_BYTES,
@@ -365,7 +367,10 @@ def _format_raw_image_urls_for_client(
     raw_items: Optional[List[Dict[str, Any]]],
     session_code: str,
 ) -> List[Dict[str, Any]]:
-    """Enrich stored `raw_image_urls` with direct Cloudinary `fl_attachment` download URLs."""
+    """
+    Enrich stored `raw_image_urls` with direct Cloudinary `fl_attachment` download URLs,
+    or trusted relative `/api/exports/{token}/raw/{index}` fallback URLs when Cloudinary is unconfigured.
+    """
     out: List[Dict[str, Any]] = []
     if not raw_items:
         return out
@@ -374,16 +379,23 @@ def _format_raw_image_urls_for_client(
         if not isinstance(item, dict):
             continue
         url = str(item.get("secure_url") or item.get("url") or "").strip()
-        if not _is_cloudinary_cdn_url(url):
+        is_cloud = _is_cloudinary_cdn_url(url)
+        is_local_raw = bool(re.match(r"^/api/exports/[A-Za-z0-9_-]{4,64}/raw/\d+$", url))
+        if not is_cloud and not is_local_raw:
             continue
         idx = int(item.get("index") or pos)
         fname = str(item.get("filename") or f"{safe_code}_raw_{idx}.jpg").strip()
+        dl_url = (
+            build_cloudinary_attachment_url(url, f"{safe_code}_raw_{idx}")
+            if is_cloud
+            else f"{url}?download=1"
+        )
         out.append({
             "index": idx,
             "secure_url": url,
             "public_id": str(item.get("public_id") or "").strip(),
             "filename": fname,
-            "download_url": build_cloudinary_attachment_url(url, f"{safe_code}_raw_{idx}"),
+            "download_url": dl_url,
         })
     return out
 
@@ -4686,6 +4698,29 @@ async def api_upload_session_video(
         update_booth_session_media(session_token=token, video_status="no_video")
         return {"ok": False, "video_status": "no_video", "detail": "File video rỗng (0 byte)."}
 
+    has_ffmpeg = bool(resolve_ffmpeg_exe())
+    is_already_completed = (bs.get("status") or "").strip().lower() == "completed"
+
+    if has_ffmpeg and not is_already_completed:
+        # Keep the recorded MediaRecorder video on disk so `_finalize_session_media_bg` Phase 2
+        # transforms it into a Mall PTB standard .mp4 (2.5x timelapse + vertical 720x960 + flash + 1.45s composite outro)
+        # AFTER Phase 1 raw photos finish uploading! Avoids premature raw .webm upload & semaphore contention.
+        update_booth_session_media(
+            session_token=token,
+            process_video_filename=fname,
+            video_status="processing",
+        )
+        return {
+            "ok": True,
+            "video_status": "processing",
+            "filename": fname,
+            "size_bytes": total_written,
+            "mime_type": mime,
+            "deferred_ptb_transcode": True,
+            "video_stream_url": f"/api/exports/{token}/video",
+            "video_download_url": f"/api/exports/{token}/video?download=1",
+        }
+
     update_booth_session_media(
         session_token=token,
         process_video_url=f"/api/exports/{token}/video",
@@ -4721,12 +4756,17 @@ def _finalize_session_media_bg(
 ) -> None:
     """
     Memory-safe, strictly serialized background media finalizer (Render Free 512MB):
-    Uses `_HEAVY_MEDIA_SEMAPHORE` so AT MOST ONE heavy task runs at a time (never overlaps video + raw uploads!).
-    Phase 1: Encode low-RAM MP4 timelapse (or GIF fallback ONLY if FFmpeg unavailable) -> upload to Cloudinary -> commit DB -> delete temp files -> gc.collect().
-    Phase 2: Upload ALL N raw photos sequentially (`max_workers=1`, JPEG 90%, img.close()) -> commit `raw_upload_status="done"` -> gc.collect().
+    Uses `_HEAVY_MEDIA_SEMAPHORE` so AT MOST ONE heavy task runs at a time (never overlaps raw uploads + FFmpeg!).
+    - PHASE 1 (HIGHEST PRIORITY): Upload ALL N raw photos sequentially (`max_workers=1`) and commit
+      `raw_image_urls` progressively to PostgreSQL after EACH photo (`1/N, 2/N, ...`), ending with `raw_upload_status="done"`.
+      Guaranteed to complete & persist even if Phase 2 video encoding fails!
+    - PHASE 2 (ISOLATED): Encode Mall PTB standard `.mp4` (`2.5x` timelapse or crisp flash slideshow + `1.45s` final framed composite outro,
+      `libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart`, `< 10MB`) -> upload to Cloudinary -> commit DB -> delete temp files -> `gc.collect()`.
     """
     bg_log = logging.getLogger("photobooth.media_bg")
     sess_code_bg = format_session_code(session_token)
+    lossless_png_path = EXPORTS_DIR / f"photobooth_{export_id}.png"
+    composite_outro_path = lossless_png_path if lossless_png_path.exists() else output_path
 
     with _HEAVY_MEDIA_SEMAPHORE:
         bs_cur = get_booth_session(session_token)
@@ -4740,43 +4780,10 @@ def _finalize_session_media_bg(
         cloud_mp4_url = (bs_cur.get("cloudinary_video_url") if bs_cur else "") or ""
         cloud_mp4_pid = (bs_cur.get("cloudinary_video_public_id") if bs_cur else "") or ""
 
-        generated_mp4_path: Optional[Path] = None
-        generated_gif_path: Optional[Path] = None
-        mp4_path = existing_rec_vid if (existing_rec_vid and existing_rec_vid.suffix.lower() in (".mp4", ".webm")) else None
-        gif_path: Optional[Path] = None
-
+        # =====================================================================
+        # PHASE 1 (FIRST PRIORITY): Composite fallback + ALL N Raw Photos (progressive DB commit per photo!)
+        # =====================================================================
         try:
-            # --- PHASE 1: Video generation & upload (ONLY if not already uploaded to Cloudinary!) ---
-            if not cloud_mp4_url:
-                if not mp4_path:
-                    try:
-                        mp4_cand = compose_loop_mp4_if_ffmpeg(
-                            photo_paths=photo_paths,
-                            export_id=export_id,
-                            photo_filter=photo_filter,
-                        )
-                        if mp4_cand and mp4_cand.exists() and mp4_cand.stat().st_size > 0:
-                            mp4_path = mp4_cand
-                            generated_mp4_path = mp4_cand
-                    except Exception as exc:
-                        bg_log.warning("Background FFmpeg MP4 generation failed (%s): %s", session_token, exc)
-
-                # Generate compact Boomerang GIF ONLY as a fallback when MP4 is unavailable (saves ~50% RAM!)
-                if not mp4_path:
-                    try:
-                        gif_cand = compose_boomerang_gif(
-                            photo_paths=photo_paths,
-                            export_id=export_id,
-                            photo_filter=photo_filter,
-                            footer_text=footer_text,
-                            frame_name=frame_name or "PHOTOBOOTH",
-                        )
-                        if gif_cand and gif_cand.exists() and gif_cand.stat().st_size > 0:
-                            gif_path = gif_cand
-                            generated_gif_path = gif_cand
-                    except Exception as exc:
-                        bg_log.warning("Background GIF fallback failed (%s): %s", session_token, exc)
-
             if is_cloudinary_configured():
                 if not cloud_img_url:
                     try:
@@ -4793,8 +4800,19 @@ def _finalize_session_media_bg(
                         if ci and ci.get("secure_url"):
                             cloud_img_url = ci["secure_url"]
                             cloud_img_pid = ci.get("public_id", "")
-                    except Exception:
-                        pass
+                            set_booth_session_cloudinary(
+                                session_token=session_token,
+                                cloudinary_image_url=cloud_img_url,
+                                cloudinary_image_public_id=cloud_img_pid or None,
+                            )
+                            update_db_export_media(
+                                export_id=export_id,
+                                image_url=cloud_img_url,
+                                cloudinary_public_id=cloud_img_pid or None,
+                            )
+                    except Exception as exc:
+                        bg_log.warning("Fallback Cloudinary composite upload failed (%s): %s", session_token, exc)
+
                 try:
                     if print_sheet_path and print_sheet_path.exists() and print_sheet_path.stat().st_size > MIN_VALID_IMAGE_BYTES:
                         cp = upload_export_image_to_cloudinary(
@@ -4805,8 +4823,159 @@ def _finalize_session_media_bg(
                         )
                         if cp and cp.get("secure_url"):
                             cloud_ps_url = cp["secure_url"]
+                            update_db_export_media(export_id=export_id, print_sheet_url=cloud_ps_url)
                 except Exception:
                     pass
+
+                # Upload ALL N raw session photos sequentially (`max_workers=1`) with progressive DB commit after EACH photo!
+                existing_raw_list = (bs_cur.get("raw_image_urls") if bs_cur else None) or []
+                valid_raw_paths = [p for p in (photo_paths or []) if p and p.exists()]
+                if valid_raw_paths and len(existing_raw_list) < len(valid_raw_paths):
+                    total_raw = len(valid_raw_paths)
+                    set_booth_session_cloudinary(
+                        session_token=session_token,
+                        raw_upload_status="uploading",
+                        raw_total_count=total_raw,
+                    )
+
+                    def _on_raw_photo_committed(
+                        snapshot: List[Dict[str, Any]], done_count: int, total_count: int
+                    ) -> None:
+                        set_booth_session_cloudinary(
+                            session_token=session_token,
+                            raw_image_urls=snapshot,
+                            raw_upload_status="uploading" if done_count < total_count else "done",
+                            raw_total_count=total_count,
+                        )
+                        update_db_export_media(
+                            export_id=export_id,
+                            raw_image_urls=snapshot,
+                        )
+
+                    raw_uploaded_bg = upload_raw_photos_batch_to_cloudinary(
+                        valid_raw_paths,
+                        sess_code_bg,
+                        max_workers=1,
+                        session_token=session_token,
+                        on_item_uploaded=_on_raw_photo_committed,
+                    )
+                    if raw_uploaded_bg:
+                        set_booth_session_cloudinary(
+                            session_token=session_token,
+                            raw_image_urls=raw_uploaded_bg,
+                            raw_upload_status="done",
+                            raw_total_count=total_raw,
+                        )
+                        update_db_export_media(
+                            export_id=export_id,
+                            raw_image_urls=raw_uploaded_bg,
+                        )
+                    else:
+                        set_booth_session_cloudinary(
+                            session_token=session_token,
+                            raw_upload_status="done",
+                            raw_total_count=total_raw,
+                        )
+                else:
+                    set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
+            else:
+                # Non-Cloudinary local fallback: expose validated local raw photos cleanly via `/api/exports/{token}/raw/{i}`
+                valid_raw_paths = [p for p in (photo_paths or []) if p and p.exists()]
+                if valid_raw_paths:
+                    safe_c = re.sub(r"[^A-Za-z0-9_-]", "", sess_code_bg)[:32] or "PB"
+                    local_raw_items = [
+                        {
+                            "index": idx,
+                            "secure_url": f"/api/exports/{session_token}/raw/{idx}",
+                            "public_id": "",
+                            "filename": f"{safe_c}_raw_{idx}.jpg",
+                            "local_name": p.name,
+                        }
+                        for idx, p in enumerate(valid_raw_paths, start=1)
+                    ]
+                    set_booth_session_cloudinary(
+                        session_token=session_token,
+                        raw_image_urls=local_raw_items,
+                        raw_upload_status="done",
+                        raw_total_count=len(local_raw_items),
+                    )
+                    update_db_export_media(
+                        export_id=export_id,
+                        raw_image_urls=local_raw_items,
+                    )
+                else:
+                    set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
+        except Exception as exc:
+            bg_log.warning("Phase 1 raw photos background upload failed (%s): %s", session_token, exc)
+            try:
+                set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
+            except Exception:
+                pass
+        finally:
+            try:
+                bs_p1 = get_booth_session(session_token)
+                if bs_p1 and (bs_p1.get("raw_upload_status") or "").lower() != "done":
+                    set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
+            except Exception:
+                pass
+            gc.collect()
+
+        # =====================================================================
+        # PHASE 2 (ISOLATED): Mall PTB Standard Process Video (.mp4) + Cloudinary upload
+        # Any FFmpeg / video failure sets `video_status="failed"` ONLY and NEVER affects raw photos!
+        # =====================================================================
+        generated_mp4_path: Optional[Path] = None
+        generated_gif_path: Optional[Path] = None
+        mp4_path: Optional[Path] = None
+        gif_path: Optional[Path] = None
+        # Refresh existing_rec_vid in case client MediaRecorder finished uploading while Phase 1 ran
+        bs_before_vid = get_booth_session(session_token)
+        if bs_before_vid:
+            cloud_mp4_url = (bs_before_vid.get("cloudinary_video_url") or "") or cloud_mp4_url
+            cloud_mp4_pid = (bs_before_vid.get("cloudinary_video_public_id") or "") or cloud_mp4_pid
+            latest_rec = _is_valid_video_local_file(bs_before_vid.get("process_video_filename") or "")
+            if latest_rec:
+                existing_rec_vid = latest_rec
+
+        try:
+            if not cloud_mp4_url:
+                try:
+                    mp4_cand = compose_ptb_process_video_mp4(
+                        photo_paths=photo_paths,
+                        export_id=export_id,
+                        composite_path=composite_outro_path if (composite_outro_path and composite_outro_path.exists()) else None,
+                        source_video_path=existing_rec_vid if (existing_rec_vid and existing_rec_vid.suffix.lower() in (".mp4", ".webm")) else None,
+                        photo_filter=photo_filter,
+                        footer_text=footer_text,
+                    )
+                    if mp4_cand and mp4_cand.exists() and mp4_cand.stat().st_size > 0:
+                        mp4_path = mp4_cand
+                        generated_mp4_path = mp4_cand
+                except Exception as exc:
+                    bg_log.warning("Background Mall PTB MP4 generation failed (%s): %s", session_token, exc)
+
+                # Fallback 1: If FFmpeg unavailable/failed, keep valid pre-recorded client video as-is
+                if not mp4_path and existing_rec_vid and existing_rec_vid.exists() and existing_rec_vid.stat().st_size > 0:
+                    if existing_rec_vid.suffix.lower() in (".mp4", ".webm"):
+                        mp4_path = existing_rec_vid
+
+                # Fallback 2: Compact Boomerang GIF ONLY when no MP4/WebM is available
+                if not mp4_path:
+                    try:
+                        gif_cand = compose_boomerang_gif(
+                            photo_paths=photo_paths,
+                            export_id=export_id,
+                            photo_filter=photo_filter,
+                            footer_text=footer_text,
+                            frame_name=frame_name or "PHOTOBOOTH",
+                        )
+                        if gif_cand and gif_cand.exists() and gif_cand.stat().st_size > 0:
+                            gif_path = gif_cand
+                            generated_gif_path = gif_cand
+                    except Exception as exc:
+                        bg_log.warning("Background GIF fallback failed (%s): %s", session_token, exc)
+
+            if is_cloudinary_configured():
                 if not cloud_mp4_url and mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0 and mp4_path.suffix.lower() in (".mp4", ".webm"):
                     try:
                         cm = upload_video_mp4_to_cloudinary(
@@ -4827,7 +4996,6 @@ def _finalize_session_media_bg(
                     except Exception as exc:
                         bg_log.warning("Cloudinary GIF upload failed (%s): %s", session_token, exc)
 
-            # Immediately persist video status to DB right after Phase 1 so `/d/{token}` shows Video button ASAP!
             has_valid_mp4_or_webm = bool(cloud_mp4_url or (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0))
             has_valid_gif = bool(cloud_gif_url or (gif_path and gif_path.exists() and gif_path.stat().st_size > 0))
             final_mp4_url = cloud_mp4_url or (f"/api/exports/{session_token}/video" if (mp4_path and mp4_path.exists() and mp4_path.stat().st_size > 0) else "")
@@ -4868,8 +5036,14 @@ def _finalize_session_media_bg(
                 _broadcast_event("booth_sessions_updated", {"session_token": session_token, "media_ready": True})
             except Exception as exc:
                 bg_log.warning("Background video DB update failed (%s): %s", session_token, exc)
+        except Exception as exc:
+            bg_log.warning("Phase 2 video pipeline crashed cleanly (%s): %s", session_token, exc)
+            try:
+                set_booth_session_cloudinary(session_token=session_token, video_status="failed")
+            except Exception:
+                pass
         finally:
-            # Clean up temporary generated video/GIF files once safely persisted to Cloudinary
+            # Clean up temporary generated video/GIF/raw-recording files once safely persisted to Cloudinary
             if cloud_mp4_url:
                 for p_clean in (generated_mp4_path, existing_rec_vid):
                     if p_clean and p_clean.exists():
@@ -4877,49 +5051,18 @@ def _finalize_session_media_bg(
                             p_clean.unlink(missing_ok=True)
                         except Exception:
                             pass
+            elif generated_mp4_path and generated_mp4_path.exists() and existing_rec_vid and existing_rec_vid != generated_mp4_path:
+                # Local mode: remove superseded raw MediaRecorder source once Mall PTB .mp4 is ready
+                try:
+                    existing_rec_vid.unlink(missing_ok=True)
+                except Exception:
+                    pass
             if cloud_gif_url and generated_gif_path and generated_gif_path.exists():
                 try:
                     generated_gif_path.unlink(missing_ok=True)
                 except Exception:
                     pass
             gc.collect()
-
-        # --- PHASE 2: Upload all N raw session photos sequentially (`max_workers=1`) AFTER video finishes ---
-        # Zero concurrent RAM overlap with FFmpeg/Pillow video encoding!
-        bs_after_vid = get_booth_session(session_token)
-        if is_cloudinary_configured() and photo_paths and not (bs_after_vid and bs_after_vid.get("raw_image_urls")):
-            try:
-                raw_uploaded_bg = upload_raw_photos_batch_to_cloudinary(
-                    photo_paths,
-                    sess_code_bg,
-                    max_workers=1,
-                    session_token=session_token,
-                )
-                if raw_uploaded_bg:
-                    set_booth_session_cloudinary(
-                        session_token=session_token,
-                        raw_image_urls=raw_uploaded_bg,
-                        raw_upload_status="done",
-                    )
-                    update_db_export_media(
-                        export_id=export_id,
-                        raw_image_urls=raw_uploaded_bg,
-                    )
-                else:
-                    set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
-            except Exception as exc:
-                bg_log.warning("Background raw photos Cloudinary upload failed (%s): %s", session_token, exc)
-                try:
-                    set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
-                except Exception:
-                    pass
-            finally:
-                gc.collect()
-        else:
-            try:
-                set_booth_session_cloudinary(session_token=session_token, raw_upload_status="done")
-            except Exception:
-                pass
 
         # Detach Google Drive completely when Cloudinary already holds the composite image (keeps Render 512MB fast!)
         if not cloud_img_url and is_google_drive_configured():
@@ -5153,8 +5296,14 @@ async def api_complete_booth_session(
     )
 
     # PRIMARY STORE (HOT PATH): Upload ONLY the composite `_final.png` to Cloudinary (`photobooth/exports/{token}/final`, overwrite=False)
-    # & commit to PostgreSQL so `/complete` returns QR in < 10s! Raw photos upload in BackgroundTasks (non-blocking).
+    # & commit to PostgreSQL so `/complete` returns QR in < 10s!
+    # Raw photos (Phase 1) + Mall PTB Video (Phase 2) run sequentially in BackgroundTasks (non-blocking).
     sess_code_now = format_session_code(token)
+    raw_expected_total = len(all_raw_paths or photo_paths)
+    init_raw_status = "uploading" if raw_expected_total > 0 else "done"
+    has_final_cloud_vid = bool((completed_bs.get("cloudinary_video_url") or "").strip())
+    init_vid_status = "ready" if has_final_cloud_vid else "uploading"
+
     primary_cloud_img_url = ""
     primary_cloud_img_pid = ""
     if is_cloudinary_configured():
@@ -5172,17 +5321,12 @@ async def api_complete_booth_session(
             if cl_up and cl_up.get("secure_url"):
                 primary_cloud_img_url = cl_up["secure_url"]
                 primary_cloud_img_pid = cl_up.get("public_id") or ""
-                init_raw_status = "uploading" if all_raw_paths else "done"
-                has_preexisting_vid = bool(
-                    (completed_bs.get("cloudinary_video_url") or "").strip()
-                    or _is_valid_video_local_file(completed_bs.get("process_video_filename") or "")
-                )
-                init_vid_status = "ready" if has_preexisting_vid else "uploading"
                 updated_after_cl = set_booth_session_cloudinary(
                     session_token=token,
                     cloudinary_image_url=primary_cloud_img_url,
                     cloudinary_image_public_id=primary_cloud_img_pid or None,
                     raw_upload_status=init_raw_status,
+                    raw_total_count=raw_expected_total,
                     video_status=init_vid_status,
                 )
                 if updated_after_cl:
@@ -5196,6 +5340,17 @@ async def api_complete_booth_session(
             logging.getLogger("photobooth.cloudinary").warning(
                 "Primary Cloudinary composite upload failed (%s), falling back to Google Drive: %s", token, exc
             )
+
+    if not primary_cloud_img_url:
+        # Ensure `raw_upload_status`, `raw_total_count`, and `video_status` are always persisted before returning QR!
+        updated_init = set_booth_session_cloudinary(
+            session_token=token,
+            raw_upload_status=init_raw_status,
+            raw_total_count=raw_expected_total,
+            video_status=init_vid_status,
+        )
+        if updated_init:
+            completed_bs = updated_init
 
     # FALLBACK STORE (ONLY when Cloudinary is unconfigured or failed): persist composite PNG to Google Drive!
     if not primary_cloud_img_url and is_google_drive_configured():
@@ -6063,6 +6218,24 @@ def _verify_local_image_file(file_path: Path) -> Optional[tuple[Path, str, int, 
         return None
 
 
+def _is_media_bg_recently_active(bs: Optional[Dict[str, Any]], max_age_sec: int = 120) -> bool:
+    """Return True if a completed session's background media finalizer (raw photos / video) is within active window (< 120s)."""
+    if not bs:
+        return False
+    ts_str = (bs.get("updated_at") or bs.get("completed_at") or bs.get("created_at") or "").strip()
+    if not ts_str:
+        return False
+    try:
+        from datetime import timezone as _tz
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_tz.utc)
+        age = (datetime.now(_tz.utc) - dt).total_seconds()
+        return -5 <= age <= max_age_sec
+    except Exception:
+        return False
+
+
 def _is_session_recently_processing(bs: Optional[Dict[str, Any]], max_age_sec: int = 90) -> bool:
     """Return True if a completed session's Drive upload is still actively in progress (< 90s old)."""
     if not bs:
@@ -6444,13 +6617,25 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
             gif_url = cloud_gif if has_cloud_gif else f"/api/exports/{tok}/gif"
 
         stored_vstatus = (bs.get("video_status") or "").strip().lower()
-        if has_video_file or has_gif_file:
+        is_ptb_video_still_building = (
+            stored_vstatus in ("processing", "uploading")
+            and not has_cloud_vid
+            and _is_media_bg_recently_active(bs, max_age_sec=120)
+        )
+        if is_ptb_video_still_building:
+            # While Phase 2 is transcoding raw MediaRecorder recording into Mall PTB .mp4, keep `/d/{token}` polling cleanly
+            video_status = "processing"
+            video_upload_status = "uploading"
+            video_stream_url = None
+            video_download_url = None
+            mp4_url = None
+        elif has_video_file or has_gif_file:
             video_status = "ready"
             video_upload_status = "done"
         elif stored_vstatus in ("failed", "no_video"):
             video_status = "failed" if stored_vstatus == "failed" else "no_video"
             video_upload_status = "failed"
-        elif _is_session_recently_processing(bs):
+        elif _is_media_bg_recently_active(bs, max_age_sec=120):
             video_status = "processing"
             video_upload_status = "uploading"
         else:
@@ -6469,10 +6654,11 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
             sess_code,
         )
         stored_raw_status = (bs.get("raw_upload_status") or "done").strip().lower()
-        # Only report "uploading" while background task is genuinely active (< 90s since completion and 0 raw items saved)
+        raw_total_count = max(len(formatted_raw_items), int(bs.get("raw_total_count") or 0))
+        # Stay "uploading" across progressive per-photo commits (1/N, 2/N, ...) until Phase 1 commits "done" (capped by 120s window)
         effective_raw_status = (
             "uploading"
-            if (stored_raw_status == "uploading" and not formatted_raw_items and _is_session_recently_processing(bs))
+            if (stored_raw_status == "uploading" and _is_media_bg_recently_active(bs, max_age_sec=120))
             else "done"
         )
         return JSONResponse(
@@ -6488,6 +6674,7 @@ def api_get_export(export_id: str, background_tasks: BackgroundTasks):
                 "cloudinary_video_url": cloud_vid if has_cloud_vid else "",
                 "raw_image_urls": formatted_raw_items,
                 "raw_upload_status": effective_raw_status,
+                "raw_total_count": raw_total_count,
                 "image_storage": image_storage,
                 "drive_upload_status": bs.get("drive_upload_status") or "pending",
                 "drive_file_id": drive_comp_id,
@@ -6692,6 +6879,67 @@ async def _stream_verified_export_image(
         404,
         "Ảnh đã hết hạn lưu trữ hoặc chưa đồng bộ kịp.",
         status_tag="expired",
+    )
+
+
+@app.get("/api/exports/{export_id}/raw/{index}")
+async def api_get_export_raw_photo(export_id: str, index: int, request: Request, download: int = 0):
+    """
+    Serve an individual raw photo (`1..N`) for a session when Cloudinary is unconfigured (local fallback).
+    Enforces strict token isolation (`WHERE session_token = :export_id`), path-traversal guard, and magic-byte validation.
+    """
+    if index < 1 or index > 50:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ảnh lẻ này.")
+    bs, rec = _resolve_session_or_export(export_id)
+    if not bs:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp.")
+    tok = bs["session_token"]
+    sess_code = bs.get("session_code") or format_session_code(tok)
+    raw_items = bs.get("raw_image_urls") or []
+    target_item = next((it for it in raw_items if isinstance(it, dict) and int(it.get("index") or 0) == index), None)
+
+    # If item has a Cloudinary URL, redirect cleanly to CDN
+    if target_item and _is_cloudinary_cdn_url(str(target_item.get("secure_url") or "")):
+        url = str(target_item["secure_url"]).strip()
+        if download:
+            url = build_cloudinary_attachment_url(url, f"{sess_code}_raw_{index}")
+        return RedirectResponse(url=url, status_code=302)
+
+    folder_id = (bs.get("photo_folder_id") or "").strip()
+    if not folder_id:
+        raise HTTPException(status_code=404, detail="Ảnh lẻ đã hết hạn lưu trữ.")
+    folder_dir = (HOT_FOLDER_DIR / folder_id).resolve()
+    if folder_dir.parent != HOT_FOLDER_DIR.resolve() or not folder_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Ảnh lẻ đã hết hạn lưu trữ.")
+
+    chosen_path: Optional[Path] = None
+    if target_item and target_item.get("local_name"):
+        cand = (folder_dir / Path(str(target_item["local_name"])).name).resolve()
+        if cand.parent == folder_dir and cand.is_file():
+            chosen_path = cand
+    if chosen_path is None:
+        imgs = [
+            p for p in folder_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+        ]
+        imgs.sort(key=lambda p: (p.stat().st_mtime, p.name))
+        if 1 <= index <= len(imgs):
+            chosen_path = imgs[index - 1]
+    if chosen_path is None:
+        raise HTTPException(status_code=404, detail="Ảnh lẻ không còn trên máy chủ.")
+
+    verified = _verify_local_image_file(chosen_path)
+    if not verified:
+        raise HTTPException(status_code=404, detail="Ảnh lẻ không hợp lệ hoặc đã hết hạn.")
+    vpath, mt, _, etag = verified
+    ext = ".png" if mt == "image/png" else ".jpg"
+    return _stream_local_file_response(
+        vpath,
+        mt,
+        request=request,
+        attachment_filename=f"{sess_code}_raw_{index}{ext}" if download else None,
+        cache_control="private, max-age=300",
+        etag=etag,
     )
 
 

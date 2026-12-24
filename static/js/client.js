@@ -829,6 +829,9 @@
     const photoUrls = {};
     const photoDataUrls = {};
     const uniqueNames = Array.from(new Set((filenames || []).filter(Boolean)));
+    // Adaptive compression so even 10-photo recovery payloads stay compact (< 2.5MB, zero 413 Payload Too Large)
+    const fallbackMaxSide = uniqueNames.length > 6 ? 1280 : 1400;
+    const fallbackQuality = uniqueNames.length > 6 ? 0.80 : 0.84;
     uniqueNames.forEach((fn) => {
       const item = byName.get(fn);
       if (!item) return;
@@ -838,17 +841,23 @@
       }
       const needsInline = includeDataUrls || !u || u.startsWith("data:image/");
       if (!needsInline) return;
+      const cachedImg = (u && imageCache.get(u)) || (item.thumb_url && imageCache.get(item.thumb_url));
       if (item.data_url && String(item.data_url).startsWith("data:image/")) {
-        photoDataUrls[fn] = item.data_url;
+        // Re-compress oversized data_url (> 360KB) if we have the decoded image in cache
+        if (String(item.data_url).length > 360000 && cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0) {
+          const compact = createLightweightJpegDataUrl(cachedImg, fallbackMaxSide, fallbackQuality);
+          photoDataUrls[fn] = compact && compact.startsWith("data:image/") ? compact : item.data_url;
+        } else {
+          photoDataUrls[fn] = item.data_url;
+        }
         return;
       }
       if (u.startsWith("data:image/")) {
         photoDataUrls[fn] = u;
         return;
       }
-      const cachedImg = (u && imageCache.get(u)) || (item.thumb_url && imageCache.get(item.thumb_url));
       if (cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0) {
-        const rendered = createLightweightJpegDataUrl(cachedImg, 1400, 0.84);
+        const rendered = createLightweightJpegDataUrl(cachedImg, fallbackMaxSide, fallbackQuality);
         if (rendered && rendered.startsWith("data:image/")) {
           photoDataUrls[fn] = rendered;
         }
@@ -6356,7 +6365,7 @@
         res.status === 410 ||
         res.headers.get("X-Photo-Fallback-Needed") === "1"
       ) {
-        const { photoDataUrls: recoveryMap } = collectPhotoFallbackPayloads(selectedPhotoIds, true);
+        const { photoDataUrls: recoveryMap } = collectPhotoFallbackPayloads([...selectedPhotoIds, ...allPhotoNames], true);
         const hasAnyInline = selectedPhotoIds.some((fn) => Boolean(recoveryMap[fn]));
         if (hasAnyInline) {
           setButtonBusy(btnExport, true, "Đang đồng bộ lại ảnh lên máy chủ & tạo mã QR...");

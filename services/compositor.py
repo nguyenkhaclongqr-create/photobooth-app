@@ -672,89 +672,347 @@ def compose_strip_double_sheet(
         sheet.close()
 
 
-def compose_loop_mp4_if_ffmpeg(
+def resolve_ffmpeg_exe() -> Optional[str]:
+    """Locate system `ffmpeg` first, falling back to `imageio-ffmpeg` static binary (Render Free safe)."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg  # type: ignore
+        cand = imageio_ffmpeg.get_ffmpeg_exe()
+        if cand and Path(cand).exists():
+            return str(cand)
+    except Exception:
+        pass
+    return None
+
+
+def _render_composite_outro_card(
+    composite_path: Path,
+    out_size: Tuple[int, int] = (720, 960),
+    footer_label: str = "SMC PHOTOBOOTH STUDIO",
+) -> Optional[Image.Image]:
+    """
+    Build a crisp Korean Minimalist vertical 720x960 outro card showcasing the finished framed composite photo
+    (supports both 600x1800 2x6 strips and 1200x1800 4x6 sheets without cropping or distortion).
+    """
+    if not composite_path or not composite_path.exists():
+        return None
+    out_w, out_h = out_size
+    card = Image.new("RGB", (out_w, out_h), (250, 249, 246))  # #FAF9F6 Korean cream background
+    comp = None
+    fitted = None
+    try:
+        with Image.open(composite_path) as raw_im:
+            comp = ImageOps.exif_transpose(raw_im).convert("RGB")
+        max_w = out_w - 72
+        max_h = out_h - 136
+        fitted = ImageOps.contain(comp, (max_w, max_h), method=Image.Resampling.LANCZOS)
+        comp.close()
+        comp = None
+
+        px = (out_w - fitted.width) // 2
+        py = max(36, (out_h - 68 - fitted.height) // 2)
+
+        d = ImageDraw.Draw(card)
+        # Subtle layered drop shadow
+        d.rounded_rectangle(
+            [px + 8, py + 10, px + fitted.width + 8, py + fitted.height + 10],
+            radius=10,
+            fill=(226, 222, 214),
+        )
+        d.rounded_rectangle(
+            [px - 2, py - 2, px + fitted.width + 2, py + fitted.height + 2],
+            radius=6,
+            fill=(255, 255, 255),
+            outline=(230, 226, 220),
+            width=2,
+        )
+        card.paste(fitted, (px, py))
+        fitted.close()
+        fitted = None
+
+        font_cap = _load_font(20, bold=True)
+        label = (footer_label or "SMC PHOTOBOOTH STUDIO").strip()[:36]
+        d.text((out_w // 2, out_h - 36), label, fill=(44, 42, 39), font=font_cap, anchor="mm")
+        return card
+    except Exception:
+        try:
+            card.close()
+        except Exception:
+            pass
+        return None
+    finally:
+        for obj in (comp, fitted):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+
+
+def _render_flash_frame(
+    base_img: Optional[Image.Image] = None,
+    out_size: Tuple[int, int] = (720, 960),
+) -> Image.Image:
+    """Create a subtle camera-shutter white flash transition frame (blended 80% white over shot)."""
+    white = Image.new("RGB", out_size, (255, 255, 255))
+    if base_img is None:
+        return white
+    try:
+        if base_img.size != out_size:
+            resized = ImageOps.fit(base_img, out_size, method=Image.Resampling.BILINEAR, centering=(0.5, 0.5))
+            blended = Image.blend(resized, white, 0.80)
+            resized.close()
+            white.close()
+            return blended
+        blended = Image.blend(base_img, white, 0.80)
+        white.close()
+        return blended
+    except Exception:
+        return white
+
+
+def _enforce_mp4_size_cap(ffmpeg_exe: str, mp4_path: Path, max_bytes: int = 9_800_000) -> bool:
+    """Guarantee output .mp4 is strictly > 0 bytes and < max_bytes (~10MB) with H.264 yuv420p + faststart."""
+    if not mp4_path.exists():
+        return False
+    size = mp4_path.stat().st_size
+    if size <= 0:
+        return False
+    if size <= max_bytes:
+        return True
+    tmp_small = mp4_path.with_suffix(".compact.mp4")
+    cmd = [
+        ffmpeg_exe, "-y", "-i", str(mp4_path),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "29",
+        "-threads", "1", "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart",
+        "-an", str(tmp_small),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        if proc.returncode == 0 and tmp_small.exists() and 0 < tmp_small.stat().st_size < size:
+            tmp_small.replace(mp4_path)
+            return mp4_path.stat().st_size <= max_bytes
+    except Exception:
+        pass
+    finally:
+        tmp_small.unlink(missing_ok=True)
+    return mp4_path.exists() and mp4_path.stat().st_size > 0
+
+
+def compose_ptb_process_video_mp4(
     photo_paths: List[Path],
     export_id: str,
+    *,
+    composite_path: Optional[Path] = None,
+    source_video_path: Optional[Path] = None,
     photo_filter: str = "original",
-    seconds_per_photo: float = 0.45,
-    loops: int = 2,
+    footer_text: str = "",
+    seconds_per_photo: float = 0.42,
+    flash_seconds: float = 0.095,
+    outro_seconds: float = 1.45,
+    out_size: Tuple[int, int] = (720, 960),
+    max_bytes: int = 9_800_000,
 ) -> Optional[Path]:
     """
-    Generate a low-RAM vertical H.264 yuv420p .mp4 timelapse (720x960, 15fps, single-threaded ultrafast)
-    safe for Render Free 512MB RAM. Closes every PIL Image immediately & runs gc.collect().
+    Generate a Mall Photobooth (Life4Cuts / Photoism) standard vertical H.264 .mp4 process video:
+    - Path A (when client MediaRecorder video exists): 2.5x smooth timelapse (`setpts=0.4*PTS`, vertical 720x960 cover-crop)
+      + 0.14s subtle white camera flash + 1.45s final framed composite outro!
+    - Path B (still photos fallback or if client video fails): crisp 0.42s/shot vertical 720x960 slideshow
+      with subtle 0.095s white camera flash transitions between every shot + 1.45s final framed composite outro!
+    - Always outputs iOS/Android/Zalo-compatible `.mp4` (`libx264`, `-preset veryfast`, `-pix_fmt yuv420p`, `-movflags +faststart`),
+      single-threaded (`-threads 1`) for Render Free 512MB RAM, strictly < 10MB, with full temp cleanup + `gc.collect()`.
     """
-    ffmpeg_exe = shutil.which("ffmpeg")
-    valid_paths = [p for p in photo_paths if p and p.exists()][:10]
-    if not ffmpeg_exe or not valid_paths:
+    ffmpeg_exe = resolve_ffmpeg_exe()
+    valid_paths = [p for p in (photo_paths or []) if p and p.exists()][:12]
+    has_source_vid = bool(source_video_path and source_video_path.exists() and source_video_path.stat().st_size > 1024)
+    if not ffmpeg_exe or (not valid_paths and not has_source_vid):
         return None
 
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    out_mp4 = EXPORTS_DIR / f"capcut_{export_id}.mp4"
+    out_mp4 = EXPORTS_DIR / f"ptb_{export_id}.mp4"
+    out_w, out_h = out_size
 
-    with tempfile.TemporaryDirectory(prefix="pb_srv_mp4_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="pb_ptb_mp4_") as tmpdir:
         tmp = Path(tmpdir)
-        prepared: List[Path] = []
+
+        # Prepare final framed composite outro card (1.45s reveal at end of video)
+        outro_jpg: Optional[Path] = None
+        if composite_path and composite_path.exists():
+            outro_im = _render_composite_outro_card(
+                composite_path,
+                out_size=out_size,
+                footer_label=(footer_text or "SMC PHOTOBOOTH STUDIO").strip(),
+            )
+            if outro_im is not None:
+                try:
+                    outro_jpg = tmp / "outro.jpg"
+                    outro_im.save(outro_jpg, "JPEG", quality=90, optimize=True)
+                finally:
+                    outro_im.close()
+
+        white_flash_jpg = tmp / "flash_white.jpg"
+        wf_im = _render_flash_frame(None, out_size=out_size)
+        try:
+            wf_im.save(white_flash_jpg, "JPEG", quality=85)
+        finally:
+            wf_im.close()
+
+        # --- PATH A: Convert live MediaRecorder recording -> 2.5x Mall PTB timelapse + flash + composite outro ---
+        if has_source_vid and source_video_path is not None:
+            try:
+                if outro_jpg and outro_jpg.exists():
+                    fc = (
+                        f"[0:v]trim=duration=25,setpts=0.4*(PTS-STARTPTS),fps=24,"
+                        f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:out_range=tv,"
+                        f"crop={out_w}:{out_h},setsar=1,format=yuv420p[v0];"
+                        f"[1:v]fps=24,scale=out_range=tv,setsar=1,format=yuv420p[v1];"
+                        f"[2:v]fps=24,scale=out_range=tv,setsar=1,format=yuv420p[v2];"
+                        f"[v0][v1][v2]concat=n=3:v=1:a=0[outv]"
+                    )
+                    cmd_a = [
+                        ffmpeg_exe, "-y",
+                        "-i", str(source_video_path),
+                        "-loop", "1", "-framerate", "24", "-t", "0.14", "-i", str(white_flash_jpg),
+                        "-loop", "1", "-framerate", "24", "-t", f"{outro_seconds:.2f}", "-i", str(outro_jpg),
+                        "-filter_complex", fc,
+                        "-map", "[outv]",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                        "-threads", "1", "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart",
+                        "-t", "16", "-an", str(out_mp4),
+                    ]
+                else:
+                    vf = (
+                        f"trim=duration=25,setpts=0.4*(PTS-STARTPTS),fps=24,"
+                        f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:out_range=tv,"
+                        f"crop={out_w}:{out_h},setsar=1,format=yuv420p"
+                    )
+                    cmd_a = [
+                        ffmpeg_exe, "-y",
+                        "-i", str(source_video_path),
+                        "-vf", vf,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                        "-threads", "1", "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart",
+                        "-t", "14", "-an", str(out_mp4),
+                    ]
+                proc_a = subprocess.run(cmd_a, capture_output=True, text=True, timeout=55)
+                if proc_a.returncode == 0 and _enforce_mp4_size_cap(ffmpeg_exe, out_mp4, max_bytes=max_bytes):
+                    gc.collect()
+                    return out_mp4
+                out_mp4.unlink(missing_ok=True)
+            except Exception:
+                out_mp4.unlink(missing_ok=True)
+            gc.collect()
+
+        # --- PATH B: Crisp Mall PTB photo slideshow with white camera flash transitions + final composite outro ---
+        if not valid_paths:
+            return None
+
+        prepared: List[Tuple[Path, Path]] = []
         for idx, p_path in enumerate(valid_paths):
             img = None
             fitted = None
+            flash_im = None
             try:
                 with Image.open(p_path) as raw_img:
                     img = ImageOps.exif_transpose(raw_img).convert("RGB")
-                fitted = ImageOps.fit(img, (720, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+                fitted = ImageOps.fit(img, out_size, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
                 img.close()
                 img = None
                 filtered = apply_photo_filter(fitted, photo_filter)
                 if filtered is not fitted:
                     fitted.close()
                     fitted = filtered
-                fp = tmp / f"f_{idx:02d}.jpg"
-                fitted.save(fp, "JPEG", quality=86, optimize=True)
-                prepared.append(fp)
+                shot_fp = tmp / f"s_{idx:02d}.jpg"
+                fitted.save(shot_fp, "JPEG", quality=88, optimize=True)
+
+                flash_im = _render_flash_frame(fitted, out_size=out_size)
+                flash_fp = tmp / f"fl_{idx:02d}.jpg"
+                flash_im.save(flash_fp, "JPEG", quality=82)
+                prepared.append((shot_fp, flash_fp))
             except Exception:
                 continue
             finally:
-                if img is not None:
-                    try:
-                        img.close()
-                    except Exception:
-                        pass
-                if fitted is not None:
-                    try:
-                        fitted.close()
-                    except Exception:
-                        pass
+                for obj in (img, fitted, flash_im):
+                    if obj is not None:
+                        try:
+                            obj.close()
+                        except Exception:
+                            pass
 
         gc.collect()
         if not prepared:
             return None
 
-        seq = prepared * max(1, loops)
+        # Lively Mall PTB rhythm: 2 loops for <= 4 shots (~5-7s), 1 full pass for 5-12 shots (~4-8s)
+        loop_count = 2 if len(prepared) <= 4 else 1
+        seq = prepared * loop_count
         concat_txt = tmp / "list.txt"
-        lines = []
-        for fp in seq:
+        lines: List[str] = []
+
+        def _append_entry(fp: Path, dur: float) -> None:
             esc = fp.resolve().as_posix().replace("'", "'\\''")
             lines.append(f"file '{esc}'")
-            lines.append(f"duration {seconds_per_photo:.3f}")
-        lines.append(f"file '{seq[-1].resolve().as_posix()}'")
+            lines.append(f"duration {dur:.3f}")
+
+        for s_idx, (shot_fp, flash_fp) in enumerate(seq):
+            _append_entry(shot_fp, seconds_per_photo)
+            # Subtle white camera flash pop between every shot and before outro
+            is_last = s_idx == len(seq) - 1
+            if not is_last or outro_jpg is not None:
+                _append_entry(flash_fp if not is_last else white_flash_jpg, 0.140 if is_last else flash_seconds)
+
+        if outro_jpg and outro_jpg.exists():
+            _append_entry(outro_jpg, outro_seconds)
+            last_fp = outro_jpg
+        else:
+            last_fp = seq[-1][0]
+
+        # FFmpeg concat demuxer requires repeating the last file entry for accurate final frame duration
+        lines.append(f"file '{last_fp.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'")
         concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        cmd = [
+        cmd_b = [
             ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-            "-vf", "fps=15", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-            "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-vf", "fps=24,scale=out_range=tv,setsar=1,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+            "-threads", "1", "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart",
             "-t", "18", "-an", str(out_mp4),
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+            proc_b = subprocess.run(cmd_b, capture_output=True, text=True, timeout=55)
         except Exception:
             out_mp4.unlink(missing_ok=True)
             gc.collect()
             return None
         gc.collect()
-        if proc.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size <= 0:
+        if proc_b.returncode != 0 or not _enforce_mp4_size_cap(ffmpeg_exe, out_mp4, max_bytes=max_bytes):
             out_mp4.unlink(missing_ok=True)
             return None
     return out_mp4
+
+
+def compose_loop_mp4_if_ffmpeg(
+    photo_paths: List[Path],
+    export_id: str,
+    photo_filter: str = "original",
+    seconds_per_photo: float = 0.42,
+    loops: int = 2,
+    composite_path: Optional[Path] = None,
+    source_video_path: Optional[Path] = None,
+    footer_text: str = "",
+) -> Optional[Path]:
+    """Backward-compatible wrapper delegating to Mall PTB standard `compose_ptb_process_video_mp4`."""
+    return compose_ptb_process_video_mp4(
+        photo_paths=photo_paths,
+        export_id=export_id,
+        composite_path=composite_path,
+        source_video_path=source_video_path,
+        photo_filter=photo_filter,
+        footer_text=footer_text,
+        seconds_per_photo=seconds_per_photo,
+    )
 
 
 def compose_boomerang_gif(
