@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261225b" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261225d" />
 </head>
 <body class="kiosk-body">
 
@@ -329,11 +329,14 @@
               </div>
             </div>
 
-            <!-- Prominent Pinned Shutter Bar directly under Camera Preview (always visible on 16:9 laptop, zero scroll) -->
+            <!-- Prominent Pinned Shutter Bar directly under Camera Preview (always visible on laptop & mobile) -->
             <div class="shutter-action-group kiosk-cam-shutter-bar">
               <button class="shutter-btn" id="btnCapture" type="button" disabled>📸 CHỤP 1 TẤM</button>
               <button class="btn btn-accent btn-sm" id="btnAutoShoot" type="button" disabled>
-                🎬 Chụp tự động đủ gói
+                🎬 Chụp tự động (6 tấm)
+              </button>
+              <button class="btn btn-ghost btn-sm" id="btnRetakeLastShot" type="button" disabled title="Xóa tấm vừa chụp để chụp lại">
+                🔄 Chụp lại
               </button>
             </div>
             <canvas id="captureCanvas" class="hidden"></canvas>
@@ -357,12 +360,21 @@
               </div>
 
               <div class="control-block">
-                <span class="control-label">⏱️ Hẹn giờ mỗi tấm</span>
+                <span class="control-label">⏱️ Đếm ngược mỗi tấm</span>
                 <div class="chip-row" id="timerRow">
-                  <button class="chip-btn active" id="btnPkgTimerChip" data-timer="7" type="button">📦 Theo gói (7s)</button>
-                  <button class="chip-btn" data-timer="0" type="button">⚡ Ngay</button>
                   <button class="chip-btn" data-timer="3" type="button">⏱️ 3s</button>
-                  <button class="chip-btn" data-timer="5" type="button">⏱️ 5s</button>
+                  <button class="chip-btn active" id="btnPkgTimerChip" data-timer="5" type="button">⏱️ 5s</button>
+                  <button class="chip-btn" data-timer="7" type="button">⏱️ 7s</button>
+                  <button class="chip-btn" data-timer="0" type="button">⚡ Ngay</button>
+                </div>
+              </div>
+
+              <div class="control-block">
+                <span class="control-label">📸 Số tấm mỗi lượt (chụp dư để chọn ảnh đẹp)</span>
+                <div class="chip-row" id="shotCountRow">
+                  <button class="chip-btn active" data-shots="6" type="button">6 tấm</button>
+                  <button class="chip-btn" data-shots="8" type="button">8 tấm</button>
+                  <button class="chip-btn" data-shots="10" type="button">10 tấm</button>
                 </div>
               </div>
 
@@ -736,6 +748,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261225c"></script>
+  <script src="/static/js/client.js?v=20261225d"></script>
 </body>
 </html>

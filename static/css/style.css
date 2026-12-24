@@ -752,11 +752,11 @@ code {
   height: 100%;
   object-fit: cover;
   display: block;
-  transition: filter 0.16s var(--ease);
+  transform: translateZ(0);
 }
 
 #cameraVideo.mirrored {
-  transform: scaleX(-1);
+  transform: scaleX(-1) translateZ(0);
 }
 
 .camera-placeholder {
@@ -812,12 +812,11 @@ code {
   z-index: 8;
   padding: 5px 12px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: var(--text);
   border: 1px solid var(--border);
   font-size: 12px;
   font-weight: 700;
-  backdrop-filter: blur(6px);
 }
 
 .camera-controls-panel {
@@ -2276,24 +2275,37 @@ code {
   display: flex;
   flex-direction: row;
   align-items: stretch;
-  gap: 10px;
+  gap: 8px;
   margin-top: 10px;
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .kiosk-cam-shutter-bar .shutter-btn {
-  flex: 1.35;
-  min-height: 50px;
-  padding: 10px 20px;
-  font-size: 16px;
+  flex: 1.3;
+  min-width: 140px;
+  min-height: 48px;
+  padding: 10px 16px;
+  font-size: 15.5px;
   font-weight: 800;
 }
 
 .kiosk-cam-shutter-bar #btnAutoShoot {
-  flex: 1;
-  min-height: 50px;
-  padding: 10px 14px;
-  font-size: 13.5px;
+  flex: 1.1;
+  min-width: 136px;
+  min-height: 48px;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.kiosk-cam-shutter-bar #btnRetakeLastShot {
+  flex: 0.75;
+  min-width: 108px;
+  min-height: 48px;
+  padding: 10px 12px;
+  font-size: 13px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -2785,6 +2797,34 @@ code {
 
 /* ---------- Responsive Breakpoints ---------- */
 @media (max-width: 1023px) {
+  /* Mobile / Zalo WebView Performance Guard: eliminate GPU-heavy backdrop-filter & deep shadows */
+  .topbar,
+  .sticky-cta-bar,
+  .modal-backdrop,
+  .camera-filter-badge,
+  .shot-review-badge,
+  #screen-6 *,
+  .kiosk-cam-stage * {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .topbar {
+    background: rgba(250, 249, 246, 0.98);
+  }
+  .sticky-cta-bar {
+    background: #FFFFFF;
+  }
+  #screen-6 .kiosk-cam-right,
+  #screen-6 .camera-stage,
+  #screen-6 .pkg-timer-bar,
+  #screen-6 .btn,
+  #screen-6 .shutter-btn,
+  #screen-6 .chip-btn {
+    box-shadow: none !important;
+  }
+  #screen-6 .camera-countdown {
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  }
   .package-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
