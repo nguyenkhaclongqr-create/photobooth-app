@@ -229,6 +229,8 @@
             vid.loop = true;
             vid.muted = true;
             vid.playsInline = true;
+            vid.setAttribute("playsinline", "");
+            vid.setAttribute("webkit-playsinline", "");
             vBox.appendChild(vid);
 
             const vDl = document.createElement("a");

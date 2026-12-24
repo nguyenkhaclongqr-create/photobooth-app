@@ -2956,6 +2956,310 @@ code {
   }
 }
 
+.btn-logout-compact .logout-icon {
+  display: none;
+}
+
+/* ---------- Mobile First Responsive Hardening (<= 640px: iPhone / Safari / Zalo WebView) ---------- */
+@media (max-width: 640px) {
+  /* 1. Compact 1-2 line non-overlapping Header (position: relative in flex flow -> NEVER overlaps countdown!) */
+  .topbar,
+  .kiosk-topbar {
+    position: relative !important;
+    top: auto;
+    z-index: 20;
+    flex-shrink: 0;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    padding-top: env(safe-area-inset-top);
+  }
+  .topbar-inner,
+  .kiosk-topbar-inner {
+    padding: 5px 10px !important;
+    min-height: 0;
+    gap: 4px 6px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .brand {
+    gap: 6px;
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .brand > div {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .brand-logo-img {
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+  }
+  .brand h1 {
+    font-size: 13.5px !important;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub,
+  .user-chip,
+  .kiosk-dots,
+  #boothSessionBadge {
+    display: none !important;
+  }
+  .topbar-actions {
+    order: 2;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  #btnOpenAlbum {
+    padding: 4px 9px;
+    min-height: 30px;
+    font-size: 11.5px;
+  }
+  .btn-logout-compact {
+    padding: 4px 7px;
+    min-height: 30px;
+    min-width: 32px;
+    font-size: 13px;
+  }
+  .btn-logout-compact .logout-icon {
+    display: inline;
+  }
+  .btn-logout-compact .logout-text {
+    display: none;
+  }
+  .kiosk-progress-wrap {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  #btnWizardBack {
+    padding: 3px 9px;
+    min-height: 28px;
+    font-size: 11.5px;
+  }
+  .kiosk-step-pill {
+    font-size: 11px;
+    padding: 3px 9px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  /* 2. Clean top-aligned scrollable viewport with safe-area bottom breathing room (ZERO header clipping!) */
+  .kiosk-shell {
+    height: auto;
+    min-height: 100dvh;
+    overflow-x: hidden;
+    overflow-y: visible;
+  }
+  .kiosk-viewport {
+    overflow: visible;
+    padding: 8px 10px calc(20px + env(safe-area-inset-bottom));
+    align-items: flex-start;
+  }
+  .kiosk-screen {
+    height: auto;
+    align-items: flex-start;
+  }
+  .kiosk-center-card,
+  .welcome-hero-card,
+  .kiosk-wide-card {
+    padding: 16px 14px;
+    border-radius: var(--radius-lg);
+    max-height: none !important;
+    overflow: visible !important;
+  }
+  .welcome-logo {
+    width: 96px;
+    height: 96px;
+    margin-bottom: 12px;
+  }
+  .welcome-title {
+    font-size: 24px;
+  }
+  .welcome-sub {
+    font-size: 13.5px;
+    margin-bottom: 18px;
+  }
+  .welcome-cta-btn {
+    width: 100%;
+    min-height: 52px;
+    padding: 0 20px;
+    font-size: 15.5px;
+  }
+  .kiosk-screen-head {
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .kiosk-screen-head h2 {
+    font-size: 19px;
+  }
+  .kiosk-footer-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .kiosk-footer-bar .kiosk-next-btn {
+    flex: 1 1 auto;
+    min-height: 46px;
+  }
+
+  /* 3. Screen 6 Mobile Camera: Countdown + Camera (50dvh max) + Shutter Buttons fit cleanly in 1 screen above iPhone/Zalo bottom bar */
+  .kiosk-camera-shell {
+    height: auto;
+    overflow: visible;
+    gap: 10px;
+  }
+  .kiosk-cam-left {
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
+    overflow: visible;
+    border-radius: var(--radius-lg);
+  }
+  #screen-6 .pkg-timer-bar {
+    padding: 6px 8px;
+    margin-bottom: 6px !important;
+    gap: 6px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  #screen-6 .pkg-timer-info {
+    gap: 4px 6px;
+    min-width: 0;
+  }
+  #screen-6 #pkgTimerName {
+    font-size: 12.5px;
+  }
+  #screen-6 .pkg-timer-meta {
+    font-size: 11.5px;
+  }
+  #screen-6 #pkgPerShotPill {
+    font-size: 11px;
+    padding: 2px 7px;
+  }
+  #screen-6 .pkg-timer-right {
+    gap: 5px;
+    align-items: center;
+  }
+  #screen-6 .pkg-clock-label {
+    display: none;
+  }
+  #screen-6 .pkg-clock-val {
+    font-size: 15px;
+  }
+  #screen-6 #btnStartPkgTimer,
+  #screen-6 #btnResetPkgTimer {
+    padding: 4px 8px;
+    min-height: 30px;
+    font-size: 11.5px;
+  }
+  .kiosk-cam-stage {
+    flex: none;
+    width: 100%;
+    aspect-ratio: 3 / 4;
+    min-height: 210px;
+    max-height: 48dvh;
+    border-radius: 12px;
+  }
+  .camera-placeholder {
+    padding: 14px 12px;
+    gap: 8px;
+    overflow-y: auto;
+  }
+  .camera-placeholder strong {
+    font-size: 14.5px !important;
+    line-height: 1.3;
+  }
+  .camera-placeholder span {
+    font-size: 12px !important;
+    line-height: 1.4 !important;
+  }
+  /* Smart 2-row Shutter Bar: Row 1 = primary CHỤP 1 TẤM, Row 2 = Tự động + Chụp lại side-by-side */
+  .kiosk-cam-shutter-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    margin-top: 8px;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .kiosk-cam-shutter-bar .shutter-btn {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+    min-height: 48px;
+    padding: 10px 14px;
+    font-size: 15px;
+  }
+  .kiosk-cam-shutter-bar #btnAutoShoot,
+  .kiosk-cam-shutter-bar #btnRetakeLastShot {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 8px 8px;
+    font-size: 12.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kiosk-cam-right {
+    overflow: visible;
+    padding: 10px;
+    border-radius: var(--radius-lg);
+    gap: 8px;
+  }
+  #screen-6 .chip-btn {
+    min-width: 0;
+    min-height: 36px;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
+  /* 4. Screen 7 (Frame Studio) & Screen 8 (QR Result) clean mobile stacking without clipping */
+  .kiosk-studio-shell {
+    height: auto;
+    overflow: visible;
+    gap: 10px;
+  }
+  .kiosk-studio-left,
+  .kiosk-studio-right,
+  .kiosk-studio-right-scroll {
+    overflow: visible !important;
+    max-height: none !important;
+    padding: 12px 10px;
+  }
+  .kiosk-canvas-stage #previewCanvas {
+    max-height: 48dvh;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+  }
+  .kiosk-studio-cta {
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  .kiosk-screen[data-screen="8"] {
+    padding-top: 4px;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
+  }
+  .s8-result-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .s8-photo-box img {
+    max-height: 46dvh;
+  }
+  .s8-finish-bar {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
 /* Mandatory Photo Picker Modal & Extra Photos Notice */
 .s7-extra-notice {
   font-size: 12px;

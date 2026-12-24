@@ -1534,13 +1534,18 @@
     syncFrameSelectCountdownTick();
   }
 
-  // Guard #1: Recompute from exact deadline whenever user returns to the tab (both Screen 6 Capture & Screen 7 Frame Select)
+  // Guard #1: Recompute from exact deadline + recover iOS/Zalo paused/ended camera stream whenever returning to tab
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     if (state.currentScreen === 7) {
       syncFrameSelectCountdownTick();
-    } else if (state.currentScreen === 6 && (state.pkgTimerRunning || getStoredCaptureDeadline())) {
-      syncCaptureCountdownTick();
+    } else if (state.currentScreen === 6) {
+      if (state.pkgTimerRunning || getStoredCaptureDeadline()) {
+        syncCaptureCountdownTick();
+      }
+      if (typeof ensureCameraStreamAlive === "function") {
+        ensureCameraStreamAlive("visibilitychange");
+      }
     }
   });
 
@@ -3762,7 +3767,28 @@
     });
   });
 
-  // ---------- Live Camera Controls (GPU CSS filter only; zero rAF canvas overhead) ----------
+  // ---------- Live Camera Controls (iOS/Zalo playsinline hardened; zero rAF canvas overhead) ----------
+  let intentionalCameraStop = false;
+  let cameraRecovering = false;
+
+  function enforceInlineCameraVideoAttrs(videoEl) {
+    if (!videoEl) return;
+    try {
+      videoEl.playsInline = true;
+      videoEl.muted = true;
+      videoEl.autoplay = true;
+      videoEl.controls = false;
+      videoEl.removeAttribute("controls");
+      videoEl.setAttribute("playsinline", "");
+      videoEl.setAttribute("webkit-playsinline", "");
+      videoEl.setAttribute("muted", "");
+      videoEl.setAttribute("autoplay", "");
+      videoEl.setAttribute("disablepictureinpicture", "");
+    } catch (_) {}
+  }
+
+  enforceInlineCameraVideoAttrs(cameraVideo);
+
   function applyLiveVideoFilter() {
     const f = FILTERS[state.cameraFilter] || FILTERS.original;
     cameraVideo.style.filter = f.css && f.css !== "none" ? f.css : "none";
@@ -3776,12 +3802,33 @@
   let recordedVideoBlob = null;
   let recorderStopTimer = null;
 
+  function resetStaleMediaRecorder() {
+    clearTimeout(recorderStopTimer);
+    recorderStopTimer = null;
+    const mr = activeMediaRecorder;
+    activeMediaRecorder = null;
+    if (mr) {
+      try {
+        mr.ondataavailable = null;
+        mr.onstop = null;
+        mr.onerror = null;
+        if (mr.state && mr.state !== "inactive") {
+          mr.stop();
+        }
+      } catch (_) {}
+    }
+    recordedVideoChunks = [];
+    recordedVideoBlob = null;
+    recordedVideoMime = "";
+  }
+
   function pickSupportedVideoMimeType() {
     if (typeof window.MediaRecorder === "undefined" || typeof window.MediaRecorder.isTypeSupported !== "function") {
       return "";
     }
-    // Prefer hardware-accelerated H.264/MP4 & lightweight VP8 BEFORE heavy software VP9 on mobile!
+    // Prefer hardware-accelerated H.264/MP4 (avc3 handles dynamic mobile resolution changes cleanly!) & lightweight VP8 BEFORE heavy software VP9 on mobile!
     const candidates = [
+      "video/mp4;codecs=avc3.42E01E",
       "video/mp4;codecs=avc1.42E01E",
       "video/mp4",
       "video/webm;codecs=vp8",
@@ -3902,44 +3949,87 @@
     if (!cameraPlaceholder) return;
     cameraPlaceholder.replaceChildren();
     const icon = document.createElement("div");
-    icon.style.fontSize = "44px";
+    icon.style.fontSize = "34px";
     icon.textContent = "📷";
     const title = document.createElement("strong");
-    title.style.fontSize = "16px";
+    title.style.cssText = "font-size:15px; line-height:1.3;";
     title.textContent = titleText;
     const hint = document.createElement("span");
-    hint.style.cssText = "font-size:13px; color:var(--text-muted); max-width:340px; line-height:1.5; text-align:center;";
+    hint.style.cssText = "font-size:12.5px; color:var(--text-muted); max-width:300px; line-height:1.4; text-align:center;";
     hint.textContent = hintText;
-    const btnRow = document.createElement("div");
-    btnRow.style.cssText = "display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:4px;";
     const retryBtn = document.createElement("button");
     retryBtn.className = "btn btn-primary";
+    retryBtn.id = "btnRetryCameraRecovery";
     retryBtn.type = "button";
-    retryBtn.textContent = "🔄 Thử kết nối lại camera";
+    retryBtn.style.cssText = "min-height:44px; padding:0 20px; margin-top:2px;";
+    retryBtn.textContent = "📷 Bật lại camera";
     retryBtn.addEventListener("click", () => startCamera());
-    const uploadFallbackBtn = document.createElement("button");
-    uploadFallbackBtn.className = "btn btn-ghost";
-    uploadFallbackBtn.type = "button";
-    uploadFallbackBtn.textContent = "📤 Hoặc tải ảnh lên";
-    uploadFallbackBtn.addEventListener("click", () => {
-      const uploadTab = document.querySelector('.mode-tab[data-mode="upload"]');
-      if (uploadTab) uploadTab.click();
-    });
-    btnRow.append(retryBtn, uploadFallbackBtn);
-    cameraPlaceholder.append(icon, title, hint, btnRow);
+    cameraPlaceholder.append(icon, title, hint, retryBtn);
     cameraPlaceholder.classList.remove("hidden");
+  }
+
+  async function ensureCameraStreamAlive(reason = "resume") {
+    if (
+      cameraRecovering ||
+      intentionalCameraStop ||
+      document.hidden ||
+      state.currentScreen !== 6 ||
+      state.captureEnded ||
+      captureTimeExpired
+    ) {
+      return;
+    }
+    if (paneCamera && paneCamera.classList.contains("hidden")) return;
+    if (!state.mediaStream) return;
+
+    cameraRecovering = true;
+    try {
+      const tracks = state.mediaStream.getVideoTracks ? state.mediaStream.getVideoTracks() : [];
+      const firstTrack = tracks[0] || null;
+      const trackDead = !firstTrack || firstTrack.readyState === "ended" || firstTrack.enabled === false;
+      if (trackDead) {
+        console.warn(`[Camera] Stream track ended on ${reason}, restarting camera & resetting MediaRecorder...`);
+        resetStaleMediaRecorder();
+        await startCamera();
+        return;
+      }
+      if (cameraVideo.paused || cameraVideo.readyState < 2) {
+        enforceInlineCameraVideoAttrs(cameraVideo);
+        try {
+          await cameraVideo.play();
+        } catch (playErr) {
+          console.warn(`[Camera] video.play() failed on ${reason}, reacquiring stream:`, playErr);
+          resetStaleMediaRecorder();
+          await startCamera();
+        }
+      }
+    } finally {
+      cameraRecovering = false;
+    }
+  }
+
+  if (cameraVideo) {
+    cameraVideo.addEventListener("pause", () => {
+      if (intentionalCameraStop || document.hidden || state.currentScreen !== 6 || state.captureEnded) return;
+      // Defer slightly so iOS/Zalo transition settles before checking track readyState & resuming
+      setTimeout(() => {
+        ensureCameraStreamAlive("video_pause");
+      }, 220);
+    });
   }
 
   async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showCameraRecoveryState(
-        "Trình duyệt không hỗ trợ mở Camera",
-        "Hãy mở trang bằng HTTPS (hoặc localhost) trên Chrome/Safari, hoặc chuyển sang tab Tải ảnh lên."
+        "Không mở được Camera",
+        "Hãy mở trang bằng Safari/Chrome (HTTPS) hoặc chọn tab Tải ảnh lên."
       );
-      showToast("❌ Trình duyệt hoặc kết nối HTTP không hỗ trợ Camera (cần HTTPS hoặc localhost).");
+      showToast("❌ Trình duyệt không hỗ trợ mở Camera.");
       return;
     }
     stopCamera();
+    intentionalCameraStop = false;
+    enforceInlineCameraVideoAttrs(cameraVideo);
     try {
       let stream = null;
       try {
@@ -3964,9 +4054,14 @@
           throw constraintErr;
         }
       }
+      // Always reset any stale MediaRecorder from a previous stream before attaching the new stream!
+      resetStaleMediaRecorder();
       state.mediaStream = stream;
+      enforceInlineCameraVideoAttrs(cameraVideo);
       cameraVideo.srcObject = stream;
-      await cameraVideo.play();
+      await cameraVideo.play().catch((playErr) => {
+        console.warn("[Camera] Initial play() warning:", playErr);
+      });
       cameraPlaceholder.classList.add("hidden");
       btnStopCamera.classList.remove("hidden");
       btnCapture.disabled = false;
@@ -3975,17 +4070,21 @@
       updateRetakeButtonState();
       applyLiveVideoFilter();
 
-      // Detect accidental camera unplug / disconnect mid-session -> never leave black/frozen screen!
+      // Detect accidental camera unplug / iOS background track death -> reset MediaRecorder & offer clean recovery
       const vTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
       if (vTracks[0]) {
         vTracks[0].addEventListener("ended", () => {
-          if (state.mediaStream === stream && !state.captureEnded && state.currentScreen === 6) {
-            stopCamera();
-            showCameraRecoveryState(
-              "Camera vừa bị ngắt kết nối",
-              "Kiểm tra lại dây cáp webcam hoặc đóng ứng dụng khác đang dùng camera, rồi bấm Thử kết nối lại camera (ảnh đã chụp vẫn được giữ nguyên!)."
-            );
-            showToast("⚠️ Camera vừa bị ngắt kết nối — bấm Thử kết nối lại camera nhé!");
+          if (state.mediaStream === stream && !intentionalCameraStop && !state.captureEnded && state.currentScreen === 6) {
+            resetStaleMediaRecorder();
+            if (!document.hidden) {
+              ensureCameraStreamAlive("track_ended");
+            } else {
+              stopCamera();
+              showCameraRecoveryState(
+                "Camera tạm ngắt kết nối",
+                "Bấm Bật lại camera để tiếp tục chụp (ảnh đã chụp vẫn được giữ nguyên)."
+              );
+            }
           }
         });
       }
@@ -3997,17 +4096,17 @@
     } catch (err) {
       console.error(err);
       const errName = String((err && err.name) || "");
-      let title = "Không thể kết nối Camera";
-      let hint = "Hãy kiểm tra quyền Camera trên thanh địa chỉ trình duyệt rồi bấm Thử kết nối lại camera.";
+      let title = "Chưa bật được Camera";
+      let hint = "Kiểm tra quyền Camera của trình duyệt rồi bấm Bật lại camera.";
       if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
-        title = "Trình duyệt đang chặn quyền Camera";
-        hint = "Bấm biểu tượng ổ khóa / máy ảnh trên thanh địa chỉ → chọn Cho phép (Allow) Camera → rồi bấm Thử kết nối lại camera.";
+        title = "Chưa cấp quyền Camera";
+        hint = "Hãy cho phép quyền Camera trong trình duyệt / Zalo rồi bấm Bật lại camera.";
       } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
-        title = "Không tìm thấy thiết bị Camera";
-        hint = "Hãy kiểm tra webcam đã cắm chặt chưa, hoặc chuyển sang tab Tải ảnh lên để dùng ảnh có sẵn.";
+        title = "Không tìm thấy Camera";
+        hint = "Kiểm tra thiết bị camera hoặc chuyển sang tab Tải ảnh lên.";
       } else if (errName === "NotReadableError" || errName === "TrackStartError") {
-        title = "Camera đang bận ở ứng dụng khác";
-        hint = "Hãy tắt Zoom/Meet/Camera Windows đang chiếm webcam rồi bấm Thử kết nối lại camera.";
+        title = "Camera đang bận";
+        hint = "Đóng ứng dụng khác đang dùng camera rồi bấm Bật lại camera.";
       }
       showCameraRecoveryState(title, hint);
       showToast("❌ " + title);
@@ -4015,6 +4114,7 @@
   }
 
   function stopCamera() {
+    intentionalCameraStop = true;
     clearTimeout(recorderStopTimer);
     recorderStopTimer = null;
     if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") {
@@ -4161,6 +4261,20 @@
         return false;
       }
 
+      // iOS Safari guard: wait briefly for first real decoded frame if videoWidth is still 0
+      if (!cameraVideo.videoWidth || !cameraVideo.videoHeight) {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            cameraVideo.removeEventListener("loadeddata", finish);
+            resolve();
+          };
+          cameraVideo.addEventListener("loadeddata", finish, { once: true });
+          setTimeout(finish, 750);
+        });
+      }
       const vw = cameraVideo.videoWidth || 1280;
       const vh = cameraVideo.videoHeight || 720;
       // Cap camera capture to max 1280px & JPEG 0.84 (single fast encode, light RAM on mobile/Zalo)
@@ -4238,7 +4352,7 @@
       }
 
       const [res] = await Promise.all([
-        fetch("/api/camera-capture", { method: "POST", body: fd }),
+        fetchWithTimeout("/api/camera-capture", { method: "POST", body: fd }, 20000),
         reviewPromise,
       ]);
       if (handleAuthFailure(res.status)) return false;
@@ -4525,10 +4639,14 @@
     }
   }
 
+  let sessionsFetchInFlight = false;
+
   async function fetchSessions(autoSelectNewest = false) {
+    if (sessionsFetchInFlight) return;
+    sessionsFetchInFlight = true;
     try {
       const prevNewest = state.sessions.length ? state.sessions[0].id : null;
-      const res = await fetchWithTimeout("/api/user/sessions", { cache: "no-store" }, 25000);
+      const res = await fetchWithTimeout("/api/user/sessions", { cache: "no-store" }, 15000);
       if (handleAuthFailure(res.status)) return;
       if (!res.ok) return;
       const data = await res.json();
@@ -4555,12 +4673,14 @@
 
       const session = getSelectedSession();
       if (session && Array.isArray(session.photos) && session.photos.length > 0) {
-        // Sync server photos into authoritative `state.capturedPhotos` without wiping local backup
+        // Sync server photos into authoritative `state.capturedPhotos` while preserving local ObjectURL & backup data_url!
         const localDataUrls = new Map((state.capturedPhotos || []).map((p) => [p.filename, p.data_url || ""]));
+        const localObjUrls = new Map((state.capturedPhotos || []).map((p) => [p.filename, p.object_url || ""]));
         state.capturedPhotos = session.photos.map((p) => ({
           filename: p.filename,
           url: p.url || "",
-          thumb_url: p.thumb_url || p.url || "",
+          thumb_url: localObjUrls.get(p.filename) || p.thumb_url || p.url || "",
+          object_url: localObjUrls.get(p.filename) || "",
           data_url: localDataUrls.get(p.filename) || p.data_url || "",
         }));
         const validSet = new Set(session.photos.map((p) => p.filename));
@@ -4589,9 +4709,14 @@
 
       renderSessionsBar();
       renderPhotos();
-      await renderPreview();
+      // NEVER block mobile camera capture by downloading full-res frame/photos to draw hidden Screen 7 canvas!
+      if (state.currentScreen === 7) {
+        await renderPreview();
+      }
     } catch (e) {
       if (!e || e.name !== "AbortError") console.warn("[Kiosk] fetchSessions:", e);
+    } finally {
+      sessionsFetchInFlight = false;
     }
   }
 
@@ -4802,9 +4927,10 @@
         s7Tile.className = "photo-tile" + (isSelected ? " selected" : "");
         s7Tile.title = `Ảnh #${photoIdx + 1}` + (isSelected ? ` (đang ở Ô ${badgeLabel})` : " (bấm để đặt vào ô đang chọn)");
         const s7Img = document.createElement("img");
-        s7Img.src = safeUrl(p.thumb_url);
+        s7Img.src = safeUrl(preferredThumb);
         s7Img.alt = `Ảnh #${photoIdx + 1}`;
         s7Img.loading = "lazy";
+        s7Img.decoding = "async";
         s7Tile.appendChild(s7Img);
 
         const idxTag = document.createElement("div");
@@ -6808,7 +6934,9 @@
     es.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
-        if (msg.type === "sessions_updated") fetchSessions(false);
+        if (msg.type === "sessions_updated") {
+          if (!isCapturing && !state.capturing) fetchSessions(false);
+        }
         else if (msg.type === "frames_updated") {
           imageCache.clear();
           fetchFrames();

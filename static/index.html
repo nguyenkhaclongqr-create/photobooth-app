@@ -2,12 +2,12 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SMC Photobooth Studio — CLB Truyền Thông ĐH Đồng Nai</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261225d" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261225e" />
 </head>
 <body class="kiosk-body">
 
@@ -117,7 +117,9 @@
             <span class="user-avatar-fallback" id="userAvatarFallback">U</span>
             <span class="user-name" id="userNameText"></span>
           </div>
-          <button class="btn btn-ghost btn-sm" id="btnLogout" type="button">Đăng xuất</button>
+          <button class="btn btn-ghost btn-sm btn-logout-compact" id="btnLogout" type="button" aria-label="Đăng xuất">
+            <span class="logout-icon" aria-hidden="true">🚪</span><span class="logout-text">Đăng xuất</span>
+          </button>
         </div>
       </div>
     </header>
@@ -300,7 +302,7 @@
             </div>
 
             <div class="camera-stage kiosk-cam-stage" id="cameraStage">
-              <video id="cameraVideo" class="mirrored" autoplay playsinline muted></video>
+              <video id="cameraVideo" class="mirrored" autoplay playsinline webkit-playsinline muted disablepictureinpicture></video>
               <div class="camera-filter-badge" id="camFilterBadge">✨ Gốc</div>
               <div class="camera-countdown hidden" id="cameraCountdown">3</div>
               <div class="shot-review-overlay hidden" id="shotReviewOverlay">
@@ -748,6 +750,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261225d"></script>
+  <script src="/static/js/client.js?v=20261225e"></script>
 </body>
 </html>
