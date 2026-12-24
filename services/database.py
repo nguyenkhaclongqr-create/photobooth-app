@@ -1080,7 +1080,7 @@ def get_all_switch_states() -> Dict[str, bool]:
         rows = db.query(AppSetting).filter(AppSetting.key.in_(keys)).all()
         mapping = {r.key: r.value for r in rows}
     tether_on = _parse_bool_setting(mapping.get("camera_tether_mode"), default=False)
-    pricing_on = _parse_bool_setting(mapping.get("pricing_enabled"), default=True)
+    pricing_on = _parse_bool_setting(mapping.get("pricing_enabled"), default=False)
     wm_on = _parse_bool_setting(mapping.get("free_watermark_enabled"), default=False)
     return {
         "camera_tether_mode": tether_on,
@@ -1136,26 +1136,22 @@ def set_camera_tether_mode(enabled: bool) -> bool:
 
 
 def is_payment_bypass_active() -> bool:
-    """
-    Temporary testing bypass for SePay payment blocking so shoot -> frame -> QR -> print flows smoothly.
-    Set env `ENABLE_SEPAY_PAYMENT=true` on Render whenever ready to re-enable Paid Mode enforcement.
-    """
-    if os.environ.get("ENABLE_SEPAY_PAYMENT", "").strip().lower() in ("1", "true", "yes", "on"):
-        return False
-    return os.environ.get("BYPASS_PAYMENT", "true").strip().lower() in ("1", "true", "yes", "on")
+    """Derived strictly from PostgreSQL `pricing_enabled` (Single Source of Truth; env never overrides DB)."""
+    return not get_pricing_enabled()
 
 
 def get_pricing_enabled() -> bool:
-    """Global Paid Mode switch (temporarily bypassed to False while testing shoot -> print flow)."""
-    if is_payment_bypass_active():
-        return False
-    return _parse_bool_setting(get_db_setting("pricing_enabled", "true"), default=True)
+    """
+    Global Paid Mode switch — Single Source of Truth is PostgreSQL (`app_settings.pricing_enabled`).
+    Never silently overridden by environment variables so Admin toggle in `/admin` always persists across F5/restarts.
+    """
+    return _parse_bool_setting(get_db_setting("pricing_enabled", "false"), default=False)
 
 
 def set_pricing_enabled(enabled: bool) -> bool:
-    val = _parse_bool_setting(enabled, default=True)
-    set_switch_states(pricing_enabled=val)
-    return val
+    val = _parse_bool_setting(enabled, default=False)
+    res = set_switch_states(pricing_enabled=val)
+    return bool(res.get("pricing_enabled", val))
 
 
 def get_free_watermark_enabled() -> bool:

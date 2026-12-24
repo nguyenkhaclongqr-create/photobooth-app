@@ -1031,12 +1031,17 @@
   }
 
   async function fetchFrames() {
+    const seqAtStart = switchMutationSeq;
     try {
       const res = await adminFetchWithTimeout(`/api/frames?_t=${Date.now()}`, {}, 15000);
       if (!res.ok) return;
       const data = await res.json();
       state.frames = data.frames || [];
-      if (!switchUpdateInFlight && (data.pricing_enabled !== undefined || data.paid_mode !== undefined)) {
+      if (
+        seqAtStart === switchMutationSeq &&
+        !switchUpdateInFlight &&
+        (data.pricing_enabled !== undefined || data.paid_mode !== undefined)
+      ) {
         applyMasterSwitchesUI({
           pricing_enabled: data.pricing_enabled !== undefined ? data.pricing_enabled : data.paid_mode,
           free_watermark_enabled: data.free_watermark_enabled,
@@ -1392,6 +1397,7 @@
   // ---------- Camera Tether Mode & 3 Master Switches (Admin Only) ----------
   let switchUpdateInFlight = false;
   let switchMutationSeq = 0;
+  const confirmingCashIds = new Set();
   let tetherPollInFlight = false;
 
   function applyMasterSwitchesUI(partial = {}, rerenderFramesIfChanged = false) {
@@ -1634,7 +1640,7 @@
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || `Lỗi máy chủ (HTTP ${res.status})`);
+        throw new Error(`HTTP ${res.status}: ${data.detail || "Không thể lưu cài đặt trên máy chủ"}`);
       }
 
       // Apply authoritative booleans returned straight from PostgreSQL
@@ -1645,13 +1651,13 @@
       fetchFrames();
       fetchPackages();
     } catch (err) {
-      // Rollback toggle & badge immediately to previous state on ANY error/timeout
+      // Rollback toggle & badge immediately to previous state on ANY error/timeout, with explicit HTTP error toast
       applyMasterSwitchesUI(prevSwitches, false);
       const errMsg =
         err && err.name === "AbortError"
           ? "Quá thời gian chờ (15s) — đã hoàn tác công tắc, vui lòng thử lại!"
           : (err && err.message) || "Không thể cập nhật cài đặt";
-      showToast("❌ " + errMsg);
+      showToast("❌ Lỗi cập nhật công tắc (" + errMsg + ")");
     } finally {
       switchUpdateInFlight = false;
       setSwitchesLocked(false, null);
@@ -1792,6 +1798,7 @@
   }
 
   async function fetchPackages() {
+    const seqAtStart = switchMutationSeq;
     try {
       const ts = Date.now();
       const [resShoot, resPrint] = await Promise.all([
@@ -1802,7 +1809,11 @@
       if (resShoot.ok) {
         const data = await resShoot.json();
         state.packages = data.packages || [];
-        if (!switchUpdateInFlight && (data.pricing_enabled !== undefined || data.paid_mode !== undefined)) {
+        if (
+          seqAtStart === switchMutationSeq &&
+          !switchUpdateInFlight &&
+          (data.pricing_enabled !== undefined || data.paid_mode !== undefined)
+        ) {
           applyMasterSwitchesUI({
             pricing_enabled: data.pricing_enabled !== undefined ? data.pricing_enabled : data.paid_mode,
           });
@@ -2486,21 +2497,36 @@
       const confirmBtn = document.createElement("button");
       confirmBtn.type = "button";
       confirmBtn.className = "btn btn-success btn-sm";
-      confirmBtn.textContent = "💵 Xác nhận đã thu tiền";
+      const cashKey = `ord:${ord.order_code}`;
+      const isBusy = confirmingCashIds.has(cashKey);
+      confirmBtn.disabled = isBusy;
+      confirmBtn.textContent = isBusy ? "⏳ Đang xác nhận..." : "💵 Xác nhận đã thu tiền";
       confirmBtn.addEventListener("click", async () => {
+        if (confirmingCashIds.has(cashKey)) return;
+        confirmingCashIds.add(cashKey);
         confirmBtn.disabled = true;
+        confirmBtn.textContent = "⏳ Đang xác nhận...";
         try {
-          const r = await fetch(`/api/admin/orders/${encodeURIComponent(ord.order_code)}/confirm-payment`, {
-            method: "POST",
-          });
+          const r = await adminFetchWithTimeout(
+            `/api/admin/orders/${encodeURIComponent(ord.order_code)}/confirm-payment`,
+            { method: "POST" },
+            15000
+          );
           if (handleAdminAuthError(r.status)) return;
-          const d = await r.json();
-          if (!r.ok) throw new Error(d.detail || "Không thể xác nhận thanh toán");
-          showToast(`✅ Đã mở khóa khung cho mã ${ord.order_code}!`);
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(`HTTP ${r.status}: ${d.detail || "Không thể xác nhận thanh toán"}`);
+          showToast(
+            d.already_paid
+              ? `ℹ️ Mã ${ord.order_code} đã được xác nhận trước đó!`
+              : `✅ Đã mở khóa khung cho mã ${ord.order_code}!`
+          );
           await fetchBoothSessions();
         } catch (err) {
-          showToast("❌ " + err.message);
+          showToast("❌ " + ((err && err.message) || "Không thể xác nhận thanh toán"));
+        } finally {
+          confirmingCashIds.delete(cashKey);
           confirmBtn.disabled = false;
+          confirmBtn.textContent = "💵 Xác nhận đã thu tiền";
         }
       });
       right.appendChild(confirmBtn);
@@ -2574,21 +2600,36 @@
         const cashBtn = document.createElement("button");
         cashBtn.type = "button";
         cashBtn.className = "btn btn-success btn-sm";
-        cashBtn.textContent = "💵 Xác nhận đã thu tiền";
+        const cashKey = `sess:${bs.session_token}`;
+        const isBusy = confirmingCashIds.has(cashKey);
+        cashBtn.disabled = isBusy;
+        cashBtn.textContent = isBusy ? "⏳ Đang xác nhận..." : "💵 Xác nhận đã thu tiền";
         cashBtn.addEventListener("click", async () => {
+          if (confirmingCashIds.has(cashKey)) return;
+          confirmingCashIds.add(cashKey);
           cashBtn.disabled = true;
+          cashBtn.textContent = "⏳ Đang xác nhận...";
           try {
-            const res = await fetch(`/api/sessions/${encodeURIComponent(bs.session_token)}/confirm-payment`, {
-              method: "POST",
-            });
+            const res = await adminFetchWithTimeout(
+              `/api/sessions/${encodeURIComponent(bs.session_token)}/confirm-payment`,
+              { method: "POST" },
+              15000
+            );
             if (handleAdminAuthError(res.status)) return;
-            const d = await res.json();
-            if (!res.ok) throw new Error(d.detail || "Không thể xác nhận thanh toán");
-            showToast(`✅ Đã xác nhận thu tiền cho phiên #${bs.session_token.slice(0, 6).toUpperCase()}!`);
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(`HTTP ${res.status}: ${d.detail || "Không thể xác nhận thanh toán"}`);
+            showToast(
+              d.already_paid
+                ? `ℹ️ Phiên #${bs.session_token.slice(0, 6).toUpperCase()} đã thanh toán trước đó!`
+                : `✅ Đã xác nhận thu tiền cho phiên #${bs.session_token.slice(0, 6).toUpperCase()}!`
+            );
             await fetchBoothSessions();
           } catch (err) {
-            showToast("❌ " + err.message);
+            showToast("❌ " + ((err && err.message) || "Không thể xác nhận thanh toán"));
+          } finally {
+            confirmingCashIds.delete(cashKey);
             cashBtn.disabled = false;
+            cashBtn.textContent = "💵 Xác nhận đã thu tiền";
           }
         });
         right.appendChild(cashBtn);
@@ -2816,21 +2857,36 @@
       const confirmBtn = document.createElement("button");
       confirmBtn.type = "button";
       confirmBtn.className = "btn btn-success btn-sm";
-      confirmBtn.textContent = "💵 Xác nhận thu tiền mặt";
+      const cashKey = `pj:${job.id}`;
+      const isBusy = confirmingCashIds.has(cashKey);
+      confirmBtn.disabled = isBusy;
+      confirmBtn.textContent = isBusy ? "⏳ Đang xác nhận..." : "💵 Xác nhận thu tiền mặt";
       confirmBtn.addEventListener("click", async () => {
+        if (confirmingCashIds.has(cashKey)) return;
+        confirmingCashIds.add(cashKey);
         confirmBtn.disabled = true;
+        confirmBtn.textContent = "⏳ Đang xác nhận...";
         try {
-          const res = await fetch(`/api/admin/print-queue/${encodeURIComponent(job.id)}/confirm-payment`, {
-            method: "POST",
-          });
+          const res = await adminFetchWithTimeout(
+            `/api/admin/print-queue/${encodeURIComponent(job.id)}/confirm-payment`,
+            { method: "POST" },
+            15000
+          );
           if (handleAdminAuthError(res.status)) return;
-          const d = await res.json();
-          if (!res.ok) throw new Error(d.detail || "Không thể xác nhận thanh toán");
-          showToast(`✅ Đã xác nhận tiền mặt — Cấp mã #${d.print_job.print_code} vào Hàng chờ in!`);
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(`HTTP ${res.status}: ${d.detail || "Không thể xác nhận thanh toán"}`);
+          showToast(
+            d.already_paid
+              ? `ℹ️ Đơn in #${d.print_job.print_code} đã xác nhận trước đó!`
+              : `✅ Đã xác nhận tiền mặt — Cấp mã #${d.print_job.print_code} vào Hàng chờ in!`
+          );
           await fetchPrintQueue();
         } catch (err) {
-          showToast("❌ " + err.message);
+          showToast("❌ " + ((err && err.message) || "Không thể xác nhận thanh toán"));
+        } finally {
+          confirmingCashIds.delete(cashKey);
           confirmBtn.disabled = false;
+          confirmBtn.textContent = "💵 Xác nhận thu tiền mặt";
         }
       });
 

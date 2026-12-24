@@ -74,6 +74,14 @@
     mid_autumn: "Trung thu",
   };
 
+  const SESSION_PHASE = Object.freeze({
+    IDLE: "IDLE",
+    CAPTURING: "CAPTURING",
+    SELECTING_FRAME: "SELECTING_FRAME",
+    COMPLETING: "COMPLETING",
+    DONE: "DONE",
+  });
+
   const state = {
     user: null,
     sessions: [],
@@ -112,6 +120,7 @@
     exporting: false,
 
     // Live camera & Mall Booth Kiosk Wizard state (8 Screens)
+    sessionPhase: SESSION_PHASE.IDLE,
     currentScreen: 1,
     boothToken: null,
     boothSession: null,
@@ -1229,6 +1238,45 @@
   let frameSelectTimeoutHandled = false;
   let isFrameSelectionLocked = false;
   let isCompleting = false;
+
+  function setSessionPhase(nextPhase) {
+    if (!Object.values(SESSION_PHASE).includes(nextPhase)) return;
+    const prev = state.sessionPhase;
+    state.sessionPhase = nextPhase;
+    if (prev !== nextPhase) {
+      console.log(`[Kiosk] SessionPhase: ${prev} -> ${nextPhase}`);
+    }
+    if (nextPhase === SESSION_PHASE.IDLE) {
+      state.captureEnded = false;
+      captureTimeExpired = false;
+      captureTimeoutHandled = false;
+      frameSelectTimeoutHandled = false;
+      isCompleting = false;
+      state.exporting = false;
+      setFrameStudioEditingLocked(false);
+    } else if (nextPhase === SESSION_PHASE.CAPTURING) {
+      state.captureEnded = false;
+      setFrameStudioEditingLocked(false);
+    } else if (nextPhase === SESSION_PHASE.SELECTING_FRAME) {
+      state.captureEnded = true;
+      stopPackageSessionTimer();
+      cancelPerShotCountdown();
+      state.autoShooting = false;
+      isCapturing = false;
+      state.capturing = false;
+    } else if (nextPhase === SESSION_PHASE.COMPLETING) {
+      isCompleting = true;
+      state.exporting = true;
+      setFrameStudioEditingLocked(true);
+    } else if (nextPhase === SESSION_PHASE.DONE) {
+      stopPackageSessionTimer();
+      cancelPerShotCountdown();
+      stopFrameSelectTimer();
+      isCompleting = false;
+      state.exporting = false;
+      setFrameStudioEditingLocked(false);
+    }
+  }
   let screen5PollTimer = null;
   let s8ResetTimer = null;
   let s8VideoPollTimer = null;
@@ -1571,6 +1619,7 @@
       fetchModes();
       fetchPrintPackages();
     } else if (target === 6) {
+      setSessionPhase(SESSION_PHASE.CAPTURING);
       if (captureZeroTimeoutOverlay && !captureTimeExpired) {
         captureZeroTimeoutOverlay.classList.add("hidden");
       }
@@ -1594,6 +1643,7 @@
         renderPhotos();
       }
     } else if (target === 7) {
+      setSessionPhase(SESSION_PHASE.SELECTING_FRAME);
       if (state.boothToken && (!state.capturedPhotos || !state.capturedPhotos.length)) {
         restoreSessionPhotosFromStorage(state.boothToken);
       }
@@ -1611,6 +1661,7 @@
       renderPreview();
       updateExportButton();
     } else if (target === 8) {
+      setSessionPhase(SESSION_PHASE.DONE);
       stopFrameSelectTimer();
       setFrameStudioEditingLocked(false);
       stopS8AutoResetTimer();
@@ -1644,10 +1695,7 @@
   async function resetKioskToWelcome() {
     stopScreen5Polling();
     stopFrameSelectTimer();
-    frameSelectTimeoutHandled = false;
-    isCompleting = false;
-    state.exporting = false;
-    setFrameStudioEditingLocked(false);
+    setSessionPhase(SESSION_PHASE.IDLE);
     clearAllFrameSelectDeadlines();
     stopPackageSessionTimer();
     cancelActiveCaptureTasks({ lockOnly: false });
@@ -6100,7 +6148,14 @@
 
   async function submitCompleteExport({ autoTriggered = false, retryCount = 0 } = {}) {
     // Guard #2: Strict single-flight lock preventing duplicate /complete calls at 00:00 or double-click
-    if (isCompleting || state.exporting) return false;
+    if (
+      state.sessionPhase === SESSION_PHASE.COMPLETING ||
+      state.sessionPhase === SESSION_PHASE.DONE ||
+      isCompleting ||
+      state.exporting
+    ) {
+      return false;
+    }
 
     const frame = getSelectedFrame();
     const session = getSelectedSession();
@@ -6126,8 +6181,7 @@
       return false;
     }
 
-    isCompleting = true;
-    state.exporting = true;
+    setSessionPhase(SESSION_PHASE.COMPLETING);
     setButtonBusy(
       btnExport,
       true,
@@ -6237,14 +6291,16 @@
       // Clean per-token sessionStorage caches right AFTER 200 OK so next customer never inherits old data
       clearAllStoredSessionPhotos();
       clearAllFrameSelectDeadlines();
-      stopFrameSelectTimer();
-      setFrameStudioEditingLocked(false);
+      setSessionPhase(SESSION_PHASE.DONE);
       syncBoothStepperUI();
       showScreen8WithData(data);
       goToScreen(8);
       fetchAlbum();
       return true;
     } catch (err) {
+      if (state.currentScreen === 7) {
+        state.sessionPhase = SESSION_PHASE.SELECTING_FRAME;
+      }
       const status = Number((err && err.httpStatus) || 0);
       const isTransient = !status || status >= 500 || (err && err.name === "AbortError");
       if (autoTriggered && retryCount < 1 && isTransient && state.currentScreen === 7) {
@@ -6261,6 +6317,12 @@
     } finally {
       isCompleting = false;
       state.exporting = false;
+      if (state.sessionPhase === SESSION_PHASE.COMPLETING && state.currentScreen === 7) {
+        state.sessionPhase = SESSION_PHASE.SELECTING_FRAME;
+        if (!frameSelectTimeoutHandled) {
+          setFrameStudioEditingLocked(false);
+        }
+      }
       setButtonBusy(btnExport, false);
       updateExportButton();
       if (shouldAutoRetry && state.currentScreen === 7) {

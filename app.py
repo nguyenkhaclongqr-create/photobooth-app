@@ -1293,6 +1293,8 @@ def api_admin_update_switches(
         pricing_enabled=pricing_val,
         free_watermark_enabled=payload.free_watermark_enabled,
     )
+    # Invalidate RAM frame cache immediately so effective_price & pricing_enabled stay 100% synced with DB
+    _invalidate_frames_cache()
 
     if payload.camera_tether_mode is True:
         active_sid = get_active_tether_session_id()
@@ -4371,41 +4373,55 @@ async def api_get_booth_session_payment_status(token: str, request: Request):
 
 @app.post("/api/sessions/{token}/confirm-payment")
 async def api_confirm_booth_session_payment(token: str, request: Request):
-    """Unlock session to `paid`: Admin cash confirmation OR verified paid order / Free Mode."""
+    """Idempotently unlock session to `paid` / `cash_confirmed`: Admin cash confirmation OR verified paid order / Free Mode."""
     admin = _get_session_admin(request)
     user = _get_session_user(request)
     if not admin and not user:
         raise HTTPException(status_code=401, detail="Vui lòng đăng nhập.")
-    bs = get_booth_session(token)
-    if not bs:
-        raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
 
-    if admin:
-        if bs.get("order_code"):
-            ord_row = get_order_by_code(bs["order_code"])
-            if ord_row and ord_row.get("status") != "paid":
-                mark_order_paid(
-                    order_code=ord_row["order_code"],
-                    received_amount=int(ord_row["amount"] or 0),
-                    provider="admin_cash",
-                    provider_tx_id=f"cash_{uuid.uuid4().hex[:8]}",
-                )
-        updated = confirm_booth_session_payment(token, bs.get("order_code") or "")
-    else:
-        if not _can_access_booth_session(bs, user, None):
+    already_paid = False
+    with _payment_settlement_lock:
+        bs = get_booth_session(token)
+        if not bs:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phiên chụp này.")
+
+        if not admin and not _can_access_booth_session(bs, user, None):
             raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập phiên chụp này.")
-        pricing_on = get_pricing_enabled()
-        ord_row = get_order_by_code(bs["order_code"]) if bs.get("order_code") else None
-        if pricing_on and not (bs["status"] in ("paid", "capturing") or (ord_row and ord_row["status"] == "paid")):
-            raise HTTPException(status_code=402, detail="Chưa ghi nhận thanh toán cho phiên chụp này.")
-        updated = confirm_booth_session_payment(token, bs.get("order_code") or "")
+
+        # Idempotency guard: if session is ALREADY paid (e.g. admin double-clicked cash button), return 200 OK cleanly!
+        if bs.get("status") in ("paid", "capturing", "capture_ended", "completed") and bs.get("paid_at"):
+            already_paid = True
+            updated = bs
+        elif admin:
+            if bs.get("order_code"):
+                ord_row = get_order_by_code(bs["order_code"])
+                if ord_row and ord_row.get("status") != "paid":
+                    mark_order_paid(
+                        order_code=ord_row["order_code"],
+                        received_amount=int(ord_row["amount"] or 0),
+                        provider="admin_cash",
+                        provider_tx_id=f"cash_{uuid.uuid4().hex[:8]}",
+                    )
+            updated = confirm_booth_session_payment(token, bs.get("order_code") or "")
+        else:
+            pricing_on = get_pricing_enabled()
+            ord_row = get_order_by_code(bs["order_code"]) if bs.get("order_code") else None
+            if pricing_on and not (bs["status"] in ("paid", "capturing") or (ord_row and ord_row["status"] == "paid")):
+                raise HTTPException(status_code=402, detail="Chưa ghi nhận thanh toán cho phiên chụp này.")
+            updated = confirm_booth_session_payment(token, bs.get("order_code") or "")
 
     settings = get_settings()
     base_url = settings["public_base_url"] or _resolve_auto_base_url(request)
-    _broadcast_event("booth_sessions_updated", {"session_token": token})
-    if updated and updated.get("order_code"):
-        _broadcast_event("order_paid", {"order_code": updated["order_code"], "session_token": token})
-    return {"ok": True, "session": _enrich_booth_session(updated, base_url)}
+    if not already_paid:
+        _broadcast_event("booth_sessions_updated", {"session_token": token})
+        if updated and updated.get("order_code"):
+            _broadcast_event("order_paid", {"order_code": updated["order_code"], "session_token": token})
+    return {
+        "ok": True,
+        "already_paid": already_paid,
+        "cash_confirmed": True,
+        "session": _enrich_booth_session(updated, base_url),
+    }
 
 
 @app.post("/api/sessions/{token}/finish-capture")
@@ -5633,40 +5649,50 @@ async def api_admin_confirm_print_job_payment(
     job_id: str,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    """Admin confirms cash payment at counter for an `awaiting_payment` print job -> assigns `#Pxx` & moves to main queue."""
-    job = get_print_job(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
-    if job.get("order_code"):
-        ord_row = get_order_by_code(job["order_code"])
-        if ord_row and ord_row.get("status") != "paid":
-            mark_order_paid(
-                order_code=ord_row["order_code"],
-                received_amount=int(ord_row["amount"] or 0),
-                provider="admin_cash",
-                provider_tx_id=f"pcash_{uuid.uuid4().hex[:8]}",
-            )
-    confirmed = confirm_print_job_payment(job_id)
-    if not confirmed:
-        raise HTTPException(status_code=404, detail="Không thể xác nhận thanh toán cho đơn in.")
+    """Idempotently confirm cash payment at counter for an `awaiting_payment` print job -> assigns `#Pxx` once & moves to main queue."""
+    already_paid = False
+    with _payment_settlement_lock:
+        job = get_print_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+        if job.get("payment_status") == "paid" and re.match(r"^P\d+$", (job.get("print_code") or "").strip().upper()):
+            already_paid = True
+            confirmed = job
+        else:
+            if job.get("order_code"):
+                ord_row = get_order_by_code(job["order_code"])
+                if ord_row and ord_row.get("status") != "paid":
+                    mark_order_paid(
+                        order_code=ord_row["order_code"],
+                        received_amount=int(ord_row["amount"] or 0),
+                        provider="admin_cash",
+                        provider_tx_id=f"pcash_{uuid.uuid4().hex[:8]}",
+                    )
+            confirmed = confirm_print_job_payment(job_id)
+            if not confirmed:
+                raise HTTPException(status_code=404, detail="Không thể xác nhận thanh toán cho đơn in.")
+
     enriched_conf = _enrich_print_job(confirmed)
-    _broadcast_event(
-        "print_queue_updated",
-        {
-            "notify": True,
-            "print_code": confirmed["print_code"],
-            "session_code": enriched_conf["session_code"],
-            "order_code": enriched_conf.get("order_code") or "",
-            "copies": enriched_conf["copies"],
-            "customer_label": enriched_conf["customer_label"],
-            "drive_file_name": enriched_conf["drive_file_name"],
-            "payment_status": enriched_conf["payment_status"],
-        },
-    )
-    _broadcast_event("booth_sessions_updated", {"session_token": confirmed["session_token"]})
+    if not already_paid:
+        _broadcast_event(
+            "print_queue_updated",
+            {
+                "notify": True,
+                "print_code": confirmed["print_code"],
+                "session_code": enriched_conf["session_code"],
+                "order_code": enriched_conf.get("order_code") or "",
+                "copies": enriched_conf["copies"],
+                "customer_label": enriched_conf["customer_label"],
+                "drive_file_name": enriched_conf["drive_file_name"],
+                "payment_status": enriched_conf["payment_status"],
+            },
+        )
+        _broadcast_event("booth_sessions_updated", {"session_token": confirmed["session_token"]})
     return {
         "ok": True,
-        "print_job": _enrich_print_job(confirmed),
+        "already_paid": already_paid,
+        "cash_confirmed": True,
+        "print_job": enriched_conf,
         "pending_count": count_pending_print_jobs(),
         "awaiting_payment_count": count_awaiting_payment_print_jobs(),
         "revenue_stats": get_revenue_stats(),
