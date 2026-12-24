@@ -224,47 +224,113 @@ def _render_vector_sticker(sticker_type: str, size_px: int) -> Image.Image:
     return img.resize((s, s), Image.Resampling.LANCZOS)
 
 
-def _draw_footer_caption(canvas: Image.Image, footer_text: str, footer_color: str, bg_color: str) -> None:
+def _draw_footer_caption(
+    canvas: Image.Image,
+    footer_text: str,
+    footer_color: str,
+    bg_color: str,
+    *,
+    footer_bg_mode: str = "transparent",
+    footer_x: float = 0.5,
+    footer_y: float = 0.5,
+    footer_scale: float = 1.0,
+    footer_rotation: float = 0.0,
+) -> None:
+    """
+    Draw draggable, scalable, rotatable normalized text stamp matching HTML5 Canvas 1:1.
+    - `footer_x`, `footer_y`: normalized center in [0.05..0.95] x [0.04..0.96] of (w_out, h_out).
+    - `footer_scale`: multiplier in [0.6..2.2] applied to normalized base font size.
+    - `footer_rotation`: clockwise degrees in [-180..180] (Pillow rotates counter-clockwise -> `-rotation`).
+    - `footer_bg_mode`: "pill" (rounded translucent pill) or "transparent" (crisp text-only with subtle drop shadow).
+    """
     text = (footer_text or "").strip()
     if not text:
         return
     text = text[:60]
     w_out, h_out = canvas.size
-    draw = ImageDraw.Draw(canvas)
-    font_px = max(20, round(w_out * 0.036)) if w_out <= 700 else max(26, round(w_out * 0.028))
+
+    nx = max(0.05, min(0.95, float(footer_x if footer_x is not None else 0.5)))
+    ny = max(0.04, min(0.96, float(footer_y if footer_y is not None else 0.5)))
+    scale = max(0.6, min(2.2, float(footer_scale if footer_scale is not None else 1.0)))
+    rot_deg = max(-180.0, min(180.0, float(footer_rotation if footer_rotation is not None else 0.0)))
+    bg_mode = (footer_bg_mode or "transparent").strip().lower()
+    if bg_mode not in ("pill", "transparent"):
+        bg_mode = "transparent"
+
+    base_font = max(20, round(w_out * 0.044)) if w_out <= 700 else max(26, round(w_out * 0.032))
+    font_px = max(16, round(base_font * scale))
     font = _load_font(font_px, bold=True)
 
     fc = (footer_color or "auto").lower()
     if fc == "light":
-        fill = (255, 255, 255, 245)
-        pill_bg = (15, 23, 42, 125)
+        fill = (255, 255, 255, 250)
+        pill_bg = (15, 23, 42, 165)
+        shadow_col = (15, 23, 42, 165)
     elif fc == "dark":
-        fill = (15, 23, 42, 245)
-        pill_bg = (255, 255, 255, 170)
+        fill = (20, 20, 20, 250)
+        pill_bg = (255, 255, 255, 205)
+        shadow_col = (255, 255, 255, 175)
     elif fc == "pink":
         fill = (219, 39, 119, 255)
-        pill_bg = (255, 241, 247, 200)
+        pill_bg = (255, 241, 247, 220)
+        shadow_col = (255, 255, 255, 195)
     else:
-        # Auto-contrast from frame bg_color luminance
         r, g, b, _ = _parse_hex_color(bg_color)
         lum = 0.299 * r + 0.587 * g + 0.114 * b
         if lum < 135:
-            fill = (255, 255, 255, 245)
-            pill_bg = (15, 23, 42, 130)
+            fill = (255, 255, 255, 250)
+            pill_bg = (15, 23, 42, 165)
+            shadow_col = (15, 23, 42, 165)
         else:
-            fill = (15, 23, 42, 245)
-            pill_bg = (255, 255, 255, 175)
+            fill = (20, 20, 20, 250)
+            pill_bg = (255, 255, 255, 205)
+            shadow_col = (255, 255, 255, 175)
 
-    cx = w_out // 2
-    cy = round(h_out * 0.968)
-    bbox = draw.textbbox((cx, cy), text, font=font, anchor="mm")
-    pad_x, pad_y = 26, 10
-    draw.rounded_rectangle(
-        [bbox[0] - pad_x, bbox[1] - pad_y, bbox[2] + pad_x, bbox[3] + pad_y],
-        radius=24,
-        fill=pill_bg,
-    )
-    draw.text((cx, cy), text, fill=fill, font=font, anchor="mm")
+    # Measure text on a tiny scratch draw object
+    scratch = ImageDraw.Draw(canvas)
+    bbox = scratch.textbbox((0, 0), text, font=font, anchor="mm")
+    tw = max(10, int(bbox[2] - bbox[0]))
+    th = max(10, int(bbox[3] - bbox[1]))
+    pad_x = max(16, round(font_px * 0.72))
+    pad_y = max(10, round(font_px * 0.36))
+    box_w = tw + pad_x * 2
+    box_h = th + pad_y * 2
+
+    # Render onto isolated RGBA layer so rotation + alpha compositing are 100% artifact-free
+    layer = Image.new("RGBA", (box_w + 16, box_h + 16), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    lcx = layer.width // 2
+    lcy = layer.height // 2
+    if bg_mode == "pill":
+        ld.rounded_rectangle(
+            [lcx - box_w // 2, lcy - box_h // 2, lcx + box_w // 2, lcy + box_h // 2],
+            radius=max(12, round(box_h * 0.48)),
+            fill=pill_bg,
+        )
+    else:
+        # Transparent mode (text only): subtle readability halo/shadow, NO pill box covering frame artwork
+        off = max(2, round(font_px * 0.05))
+        ld.text((lcx + off, lcy + off), text, fill=shadow_col, font=font, anchor="mm")
+
+    ld.text((lcx, lcy), text, fill=fill, font=font, anchor="mm")
+
+    rotated = layer
+    if abs(rot_deg) > 0.25:
+        rotated = layer.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
+        layer.close()
+
+    cx = round(nx * w_out)
+    cy = round(ny * h_out)
+    px_x = round(cx - rotated.width / 2)
+    px_y = round(cy - rotated.height / 2)
+    try:
+        # Clamp paste safely onto canvas even if user placed stamp near edge
+        paste_layer = Image.new("RGBA", (w_out, h_out), (0, 0, 0, 0))
+        paste_layer.paste(rotated, (px_x, px_y), rotated)
+        canvas.alpha_composite(paste_layer)
+        paste_layer.close()
+    finally:
+        rotated.close()
 
 
 def _load_frame_overlay_image(frame: Dict[str, Any]) -> Optional[Image.Image]:
@@ -425,6 +491,11 @@ def compose_photobooth_image(
     photo_filter: str = "original",
     footer_text: str = "",
     footer_color: str = "auto",
+    footer_bg_mode: str = "transparent",
+    footer_x: float = 0.5,
+    footer_y: float = 0.5,
+    footer_scale: float = 1.0,
+    footer_rotation: float = 0.0,
     stickers: Optional[List[Dict[str, Any]]] = None,
     slot_crops: Optional[List[Dict[str, Any]]] = None,
     add_watermark: bool = False,
@@ -522,21 +593,39 @@ def compose_photobooth_image(
         overlay.close()
         canvas = composed
 
-    # Optional footer caption
+    # Optional draggable/rotatable text stamp (normalized 0..1 coordinates matching mobile/desktop preview 1:1)
     if footer_text and footer_text.strip():
-        _draw_footer_caption(canvas, footer_text, footer_color, bg_color_str)
+        _draw_footer_caption(
+            canvas,
+            footer_text,
+            footer_color,
+            bg_color_str,
+            footer_bg_mode=footer_bg_mode,
+            footer_x=footer_x,
+            footer_y=footer_y,
+            footer_scale=footer_scale,
+            footer_rotation=footer_rotation,
+        )
 
-    # Optional placed stickers (normalized x, y center + size as fraction of width)
+    # Optional placed stickers (normalized x, y center + size as fraction of width + clockwise rotation degrees)
     for st in (stickers or [])[:25]:
         stype = str(st.get("type", "heart"))
         nx = max(0.0, min(1.0, float(st.get("x", 0.5))))
         ny = max(0.0, min(1.0, float(st.get("y", 0.5))))
-        nsize = max(0.04, min(0.30, float(st.get("size", 0.11))))
+        nsize = max(0.04, min(0.36, float(st.get("size", 0.13))))
+        nrot = max(-180.0, min(180.0, float(st.get("rotation", 0.0) or 0.0)))
         px_size = round(nsize * w_out)
         sticker_img = _render_vector_sticker(stype, px_size)
-        px_x = round(nx * w_out - px_size / 2)
-        px_y = round(ny * h_out - px_size / 2)
-        canvas.alpha_composite(sticker_img, dest=(px_x, px_y))
+        if abs(nrot) > 0.25:
+            rot_st = sticker_img.rotate(-nrot, resample=Image.Resampling.BICUBIC, expand=True)
+            sticker_img.close()
+            sticker_img = rot_st
+        px_x = round(nx * w_out - sticker_img.width / 2)
+        px_y = round(ny * h_out - sticker_img.height / 2)
+        st_layer = Image.new("RGBA", (w_out, h_out), (0, 0, 0, 0))
+        st_layer.paste(sticker_img, (px_x, px_y), sticker_img)
+        canvas.alpha_composite(st_layer)
+        st_layer.close()
         sticker_img.close()
 
     if add_watermark:

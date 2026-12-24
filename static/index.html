@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css?v=20261225e" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261225f" />
 </head>
 <body class="kiosk-body">
 
@@ -508,9 +508,16 @@
               </div>
 
               <div class="studio-sub-block">
-                <strong style="font-size:15px; display:block; margin-bottom:8px;">3. Chữ chân khung &amp; Sticker</strong>
-                <input class="caption-input" id="footerCaptionInput" type="text" maxlength="55" placeholder="VD: Minh Anh • DH15SNV1 • 22/12/2026" />
-                <div class="chip-row" id="footerColorRow" style="margin-top:8px; margin-bottom:10px;">
+                <strong style="font-size:15px; display:block; margin-bottom:8px;">3. Nhãn chữ &amp; Sticker (kéo thả trực tiếp trên ảnh)</strong>
+                <div class="caption-input-row">
+                  <input class="caption-input" id="footerCaptionInput" type="text" maxlength="55" placeholder="Nhập chữ muốn gắn (để trống nếu giữ nguyên khung)..." />
+                  <button class="btn btn-sm btn-ghost hidden" id="btnClearFooterText" type="button" title="Ẩn / Xóa nhãn chữ">✕ Ẩn chữ</button>
+                </div>
+                <div class="chip-row" id="footerBgModeRow" style="margin-top:8px;">
+                  <button class="chip-btn active" data-fbg="transparent" type="button">✨ Trong suốt (Chỉ chữ)</button>
+                  <button class="chip-btn" data-fbg="pill" type="button">🔲 Có nền (Pill)</button>
+                </div>
+                <div class="chip-row" id="footerColorRow" style="margin-top:6px; margin-bottom:10px;">
                   <button class="chip-btn active" data-fcolor="auto" type="button">✨ Tự động</button>
                   <button class="chip-btn" data-fcolor="dark" type="button">⚫ Chữ tối</button>
                   <button class="chip-btn" data-fcolor="light" type="button">⚪ Chữ sáng</button>
@@ -526,7 +533,7 @@
                 </div>
                 <div class="sticker-controls hidden" id="stickerControls">
                   <span style="font-weight:700;">Cỡ sticker:</span>
-                  <input type="range" id="stickerSizeRange" min="5" max="24" value="11" style="flex:1; min-width:90px;" />
+                  <input type="range" id="stickerSizeRange" min="6" max="32" value="14" style="flex:1; min-width:90px;" />
                   <button class="btn btn-sm btn-danger" id="btnRemoveSelectedSticker" type="button">🗑️ Xóa</button>
                   <button class="btn btn-sm btn-ghost" id="btnClearAllStickers" type="button">Xóa hết</button>
                 </div>
@@ -750,6 +757,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/static/js/client.js?v=20261225e"></script>
+  <script src="/static/js/client.js?v=20261225f"></script>
 </body>
 </html>

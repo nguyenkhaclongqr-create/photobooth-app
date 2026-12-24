@@ -106,7 +106,13 @@
     previewFilter: "original",
     footerText: "",
     footerColor: "auto",
-    stickers: [], // [{id, type, x, y, size}] normalized 0..1
+    footerBgMode: "transparent", // "transparent" (text only) | "pill" (rounded background)
+    footerX: 0.5,
+    footerY: 0.5,
+    footerScale: 1.0,
+    footerRotation: 0,
+    footerSelected: false,
+    stickers: [], // [{id, type, x, y, size, rotation}] normalized 0..1 + degrees
     selectedStickerId: null,
     swapSlotIndex: null,
     activeCropSlotIdx: -1,
@@ -313,6 +319,8 @@
   const frameCountPill = document.getElementById("frameCountPill");
   const previewFilterRow = document.getElementById("previewFilterRow");
   const footerCaptionInput = document.getElementById("footerCaptionInput");
+  const btnClearFooterText = document.getElementById("btnClearFooterText");
+  const footerBgModeRow = document.getElementById("footerBgModeRow");
   const footerColorRow = document.getElementById("footerColorRow");
   const stickerPalette = document.getElementById("stickerPalette");
   const stickerControls = document.getElementById("stickerControls");
@@ -1804,7 +1812,20 @@
     state.selectedPrintPackageId = "";
     state.previewFilter = "original";
     state.footerText = "";
+    state.footerColor = "auto";
+    state.footerBgMode = "transparent";
+    state.footerX = 0.5;
+    state.footerY = 0.5;
+    state.footerScale = 1.0;
+    state.footerRotation = 0;
+    state.footerSelected = false;
     if (footerCaptionInput) footerCaptionInput.value = "";
+    if (btnClearFooterText) btnClearFooterText.classList.add("hidden");
+    if (footerBgModeRow) {
+      footerBgModeRow.querySelectorAll(".chip-btn").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-fbg") === "transparent");
+      });
+    }
     if (customerClassInput) customerClassInput.value = "";
     if (customerNameInput && state.user && state.user.name) {
       customerNameInput.value = state.user.name;
@@ -5343,11 +5364,58 @@
     });
   });
 
+  function syncFooterTextUI() {
+    const hasText = Boolean((state.footerText || "").trim());
+    if (btnClearFooterText) {
+      btnClearFooterText.classList.toggle("hidden", !hasText);
+    }
+    if (!hasText) {
+      state.footerSelected = false;
+    }
+  }
+
   footerCaptionInput.addEventListener("input", () => {
     if (state.frameSelectLocked) return;
+    const prevHadText = Boolean((state.footerText || "").trim());
     state.footerText = footerCaptionInput.value;
+    const nowHasText = Boolean((state.footerText || "").trim());
+    if (!prevHadText && nowHasText) {
+      // Spawn new text stamp in visible center (never hardcoded over bottom frame logo!)
+      state.footerX = 0.5;
+      state.footerY = 0.5;
+      state.footerScale = 1.0;
+      state.footerRotation = 0;
+      state.footerSelected = true;
+      state.selectedStickerId = null;
+      setActiveSlotIndex(-1);
+      updateStickerControlsUI();
+    }
+    syncFooterTextUI();
     renderPreview();
   });
+
+  if (btnClearFooterText) {
+    btnClearFooterText.addEventListener("click", () => {
+      if (state.frameSelectLocked) return;
+      state.footerText = "";
+      state.footerSelected = false;
+      if (footerCaptionInput) footerCaptionInput.value = "";
+      syncFooterTextUI();
+      renderPreview();
+    });
+  }
+
+  if (footerBgModeRow) {
+    footerBgModeRow.querySelectorAll(".chip-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (state.frameSelectLocked) return;
+        state.footerBgMode = btn.getAttribute("data-fbg") || "transparent";
+        footerBgModeRow.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        renderPreview();
+      });
+    });
+  }
 
   footerColorRow.querySelectorAll(".chip-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -5380,16 +5448,27 @@
     btn.addEventListener("click", () => {
       if (state.frameSelectLocked) return;
       const type = btn.getAttribute("data-sticker");
-      const offset = (state.stickers.length % 5) * 0.05;
+      // Spawn near visible frame center with gentle spiral offset (never jammed into top-left photo corner!)
+      const offsets = [
+        [0.0, 0.0],
+        [0.08, -0.06],
+        [-0.08, 0.06],
+        [0.08, 0.07],
+        [-0.08, -0.07],
+      ];
+      const [ox, oy] = offsets[state.stickers.length % offsets.length];
       const newSt = {
         id: "st_" + Math.random().toString(36).slice(2, 9),
         type,
-        x: Math.min(0.86, 0.22 + offset),
-        y: Math.min(0.86, 0.16 + offset),
-        size: 0.11,
+        x: Math.max(0.15, Math.min(0.85, 0.5 + ox)),
+        y: Math.max(0.15, Math.min(0.85, 0.5 + oy)),
+        size: 0.14,
+        rotation: 0,
       };
       state.stickers.push(newSt);
       state.selectedStickerId = newSt.id;
+      state.footerSelected = false;
+      setActiveSlotIndex(-1);
       updateStickerControlsUI();
       renderPreview();
     });
@@ -5420,11 +5499,97 @@
     renderPreview();
   });
 
-  // ---------- Vector Sticker Drawing on HTML5 Canvas (Matches Backend Pillow 1:1) ----------
-  function drawVectorSticker(context, type, cx, cy, sizePx, isSelected) {
+  // ---------- Vector Sticker Drawing on HTML5 Canvas (Matches Backend Pillow 1:1 with Rotation) ----------
+  function getCanvasPxPerCssPx() {
+    const rect = previewCanvas.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 1.5;
+    return previewCanvas.width / rect.width;
+  }
+
+  function getSelectionVisualBox(boxW, boxH) {
+    const scaleRatio = getCanvasPxPerCssPx();
+    // Guarantee >= 60x60 CSS px selection box so Top-Right Delete (X), Center drag, and Bottom-Right Resize/Rotate
+    // NEVER overlap even on narrow 2x6 strips or small stickers on 390px iPhones!
+    const minPx = Math.round(60 * scaleRatio);
+    return {
+      visW: Math.max(boxW, minPx),
+      visH: Math.max(boxH, minPx),
+      scaleRatio,
+    };
+  }
+
+  function drawTransformSelectionOverlay(context, cx, cy, boxW, boxH, rotDeg) {
+    const { visW, visH, scaleRatio } = getSelectionVisualBox(boxW, boxH);
+    // Guaranteed >= 34x34 CSS px visual & touch handles on mobile (iPhone 390px) and desktop!
+    const handleRad = Math.max(17, Math.round(17 * scaleRatio));
+    const lw = Math.max(2, Math.round(2 * scaleRatio));
+    const halfW = visW / 2;
+    const halfH = visH / 2;
+
+    context.save();
+    context.translate(cx, cy);
+    context.rotate((Number(rotDeg || 0) * Math.PI) / 180);
+
+    // Clear selection border
+    context.strokeStyle = "#ec4899";
+    context.lineWidth = lw;
+    context.setLineDash([Math.round(6 * scaleRatio), Math.round(4 * scaleRatio)]);
+    context.strokeRect(-halfW, -halfH, visW, visH);
+    context.setLineDash([]);
+
+    // Top-Right Delete (X) Handle (>= 34x34 CSS px touch target)
+    context.beginPath();
+    context.arc(halfW, -halfH, handleRad, 0, Math.PI * 2);
+    context.fillStyle = "#ef4444";
+    context.fill();
+    context.lineWidth = lw;
+    context.strokeStyle = "#ffffff";
+    context.stroke();
+
+    const xArm = handleRad * 0.42;
+    context.beginPath();
+    context.moveTo(halfW - xArm, -halfH - xArm);
+    context.lineTo(halfW + xArm, -halfH + xArm);
+    context.moveTo(halfW + xArm, -halfH - xArm);
+    context.lineTo(halfW - xArm, -halfH + xArm);
+    context.strokeStyle = "#ffffff";
+    context.lineWidth = Math.max(2.2, Math.round(2.4 * scaleRatio));
+    context.lineCap = "round";
+    context.stroke();
+
+    // Bottom-Right Resize & Rotate Handle (>= 34x34 CSS px touch target)
+    context.beginPath();
+    context.arc(halfW, halfH, handleRad, 0, Math.PI * 2);
+    context.fillStyle = "#1a1a1a";
+    context.fill();
+    context.lineWidth = lw;
+    context.strokeStyle = "#ffffff";
+    context.stroke();
+
+    const rArm = handleRad * 0.44;
+    context.beginPath();
+    context.moveTo(halfW - rArm, halfH - rArm);
+    context.lineTo(halfW + rArm, halfH + rArm);
+    context.moveTo(halfW + rArm, halfH + rArm);
+    context.lineTo(halfW + rArm * 0.25, halfH + rArm);
+    context.moveTo(halfW + rArm, halfH + rArm);
+    context.lineTo(halfW + rArm, halfH + rArm * 0.25);
+    context.moveTo(halfW - rArm, halfH - rArm);
+    context.lineTo(halfW - rArm * 0.25, halfH - rArm);
+    context.moveTo(halfW - rArm, halfH - rArm);
+    context.lineTo(halfW - rArm, halfH - rArm * 0.25);
+    context.strokeStyle = "#ffffff";
+    context.lineWidth = Math.max(2, Math.round(2.1 * scaleRatio));
+    context.stroke();
+
+    context.restore();
+  }
+
+  function drawVectorSticker(context, type, cx, cy, sizePx, isSelected, rotDeg = 0) {
     const r = sizePx * 0.40;
     context.save();
     context.translate(cx, cy);
+    context.rotate((Number(rotDeg || 0) * Math.PI) / 180);
     context.lineJoin = "round";
     context.lineCap = "round";
 
@@ -5568,13 +5733,10 @@
       });
     }
 
-    if (isSelected) {
-      context.strokeStyle = "#ec4899";
-      context.lineWidth = 2.5;
-      context.setLineDash([6, 4]);
-      context.strokeRect(-sizePx / 2, -sizePx / 2, sizePx, sizePx);
-    }
     context.restore();
+    if (isSelected) {
+      drawTransformSelectionOverlay(context, cx, cy, sizePx, sizePx, rotDeg);
+    }
   }
 
   // ---------- Real-time HTML5 Canvas Preview ----------
@@ -5795,37 +5957,62 @@
       ctx.drawImage(frameImg, 0, 0, cw, ch);
     }
 
-    // Draw Footer Caption
+    // Measure & Draw Draggable/Rotatable Text Stamp (Matches Backend Pillow 1:1 via normalized 0..1 coords)
+    lastFooterBox = null;
     const caption = (state.footerText || "").trim();
     if (caption) {
       ctx.save();
-      const fontSize = Math.max(13, Math.round(cw * 0.028));
-      ctx.font = `700 ${fontSize}px 'Segoe UI', sans-serif`;
+      const baseFont = cw <= 350 ? Math.max(12, Math.round(cw * 0.044)) : Math.max(14, Math.round(cw * 0.032));
+      const fontSize = Math.max(10, Math.round(baseFont * Number(state.footerScale || 1.0)));
+      ctx.font = `700 ${fontSize}px 'Be Vietnam Pro', 'Segoe UI', sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      const cx = cw / 2;
-      const cy = Math.round(ch * 0.968);
-      const textW = ctx.measureText(caption).width;
+      const cx = Math.round(Number(state.footerX ?? 0.5) * cw);
+      const cy = Math.round(Number(state.footerY ?? 0.5) * ch);
+      const rotDeg = Number(state.footerRotation || 0);
+      const textW = Math.max(24, ctx.measureText(caption).width);
+      const padX = Math.max(10, Math.round(fontSize * 0.72));
+      const padY = Math.max(6, Math.round(fontSize * 0.36));
+      const boxW = textW + padX * 2;
+      const boxH = fontSize + padY * 2;
+      lastFooterBox = { cx, cy, boxW, boxH, rotDeg };
 
-      let fill = "#0f172a";
-      let pillBg = "rgba(255, 255, 255, 0.72)";
+      let fill = "#141414";
+      let pillBg = "rgba(255, 255, 255, 0.80)";
+      let shadowCol = "rgba(255, 255, 255, 0.72)";
       if (state.footerColor === "light" || (state.footerColor === "auto" && hexLuminance(frame.bg_color) < 135)) {
         fill = "#ffffff";
-        pillBg = "rgba(15, 23, 42, 0.52)";
+        pillBg = "rgba(15, 23, 42, 0.65)";
+        shadowCol = "rgba(15, 23, 42, 0.72)";
       } else if (state.footerColor === "pink") {
         fill = "#db2777";
-        pillBg = "rgba(255, 241, 247, 0.82)";
+        pillBg = "rgba(255, 241, 247, 0.86)";
+        shadowCol = "rgba(255, 255, 255, 0.80)";
       }
 
-      drawRoundedRectPath(ctx, cx - textW / 2 - 14, cy - fontSize * 0.72, textW + 28, fontSize * 1.44, 14);
-      ctx.fillStyle = pillBg;
-      ctx.fill();
+      ctx.translate(cx, cy);
+      ctx.rotate((rotDeg * Math.PI) / 180);
+      if (state.footerBgMode === "pill") {
+        drawRoundedRectPath(ctx, -boxW / 2, -boxH / 2, boxW, boxH, Math.round(boxH * 0.48));
+        ctx.fillStyle = pillBg;
+        ctx.fill();
+      } else {
+        // Transparent (text only): crisp subtle readability shadow, zero pill covering frame logo
+        ctx.shadowColor = shadowCol;
+        ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.14));
+        ctx.shadowOffsetX = Math.max(1, Math.round(fontSize * 0.05));
+        ctx.shadowOffsetY = Math.max(1, Math.round(fontSize * 0.05));
+      }
       ctx.fillStyle = fill;
-      ctx.fillText(caption, cx, cy);
+      ctx.fillText(caption, 0, 0);
       ctx.restore();
+
+      if (state.footerSelected) {
+        drawTransformSelectionOverlay(ctx, cx, cy, boxW, boxH, rotDeg);
+      }
     }
 
-    // Draw Placed Stickers
+    // Draw Placed Stickers (normalized x, y, size + clockwise rotation degrees)
     state.stickers.forEach((st) => {
       drawVectorSticker(
         ctx,
@@ -5833,7 +6020,8 @@
         st.x * cw,
         st.y * ch,
         st.size * cw,
-        st.id === state.selectedStickerId
+        st.id === state.selectedStickerId,
+        Number(st.rotation || 0)
       );
     });
 
@@ -5881,53 +6069,201 @@
     }
   }
 
-  // ---------- Pointer Drag for Stickers & Slot Pan + Click-to-Swap ----------
-  let dragSticker = null;
-  let dragPanSlot = null;
+  // ---------- Pointer Drag / Resize / Rotate / Delete for Stickers & Draggable Text Stamp ----------
+  let lastFooterBox = null;
+  let activeDrag = null; // { kind: 'sticker-move'|'sticker-transform'|'text-move'|'text-transform'|'pan', ... }
   let pointerMoved = false;
 
   function getCanvasNormCoords(e) {
     const rect = previewCanvas.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) {
-      return { nx: 0.5, ny: 0.5 };
+      return { nx: 0.5, ny: 0.5, px: previewCanvas.width / 2, py: previewCanvas.height / 2 };
     }
-    return {
-      nx: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      ny: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
-    };
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return { nx, ny, px: nx * previewCanvas.width, py: ny * previewCanvas.height };
   }
 
-  function hitTestSticker(nx, ny) {
+  function rotateLocalPoint(dx, dy, rotDeg) {
+    const rad = (Number(rotDeg || 0) * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    return { x: dx * cos - dy * sin, y: dx * sin + dy * cos };
+  }
+
+  function hitTestSelectionHandles(px, py, cx, cy, boxW, boxH, rotDeg) {
+    const { visW, visH, scaleRatio } = getSelectionVisualBox(boxW, boxH);
+    // 19 CSS px radius (= 38x38 CSS px touch zone >= 32x32px) picking strictly the closest handle!
+    const hitRad = Math.max(19, 19 * scaleRatio);
+    const delOff = rotateLocalPoint(visW / 2, -visH / 2, rotDeg);
+    const trOff = rotateLocalPoint(visW / 2, visH / 2, rotDeg);
+    const dDel = Math.hypot(px - (cx + delOff.x), py - (cy + delOff.y));
+    const dTr = Math.hypot(px - (cx + trOff.x), py - (cy + trOff.y));
+    if (dDel <= hitRad && dDel <= dTr) {
+      return "delete";
+    }
+    if (dTr <= hitRad) {
+      return "transform";
+    }
+    return null;
+  }
+
+  function isPointInsideRotatedBox(px, py, cx, cy, boxW, boxH, rotDeg, extraPadCss = 8) {
+    const scaleRatio = getCanvasPxPerCssPx();
+    const pad = extraPadCss * scaleRatio;
+    const local = rotateLocalPoint(px - cx, py - cy, -Number(rotDeg || 0));
+    return Math.abs(local.x) <= boxW / 2 + pad && Math.abs(local.y) <= boxH / 2 + pad;
+  }
+
+  function hitTestSticker(px, py) {
+    const cw = previewCanvas.width;
+    const ch = previewCanvas.height;
     for (let i = state.stickers.length - 1; i >= 0; i--) {
       const st = state.stickers[i];
-      const halfW = st.size * 0.55;
-      const halfH = halfW * (previewCanvas.width / previewCanvas.height);
-      if (Math.abs(nx - st.x) <= halfW && Math.abs(ny - st.y) <= halfH) {
+      const sz = st.size * cw;
+      if (isPointInsideRotatedBox(px, py, st.x * cw, st.y * ch, sz, sz, st.rotation || 0, 8)) {
         return st;
       }
     }
     return null;
   }
 
+  function hitTestFooterStamp(px, py) {
+    if (!lastFooterBox || !(state.footerText || "").trim()) return false;
+    return isPointInsideRotatedBox(
+      px,
+      py,
+      lastFooterBox.cx,
+      lastFooterBox.cy,
+      lastFooterBox.boxW,
+      lastFooterBox.boxH,
+      lastFooterBox.rotDeg,
+      10
+    );
+  }
+
   previewCanvas.addEventListener("pointerdown", (e) => {
     if (state.frameSelectLocked) return;
-    const { nx, ny } = getCanvasNormCoords(e);
+    const { nx, ny, px, py } = getCanvasNormCoords(e);
     pointerMoved = false;
-    const hit = hitTestSticker(nx, ny);
-    if (hit) {
-      state.selectedStickerId = hit.id;
+    const cw = previewCanvas.width;
+    const ch = previewCanvas.height;
+
+    // 1. Check on-canvas Delete / Resize+Rotate handles on currently selected Sticker FIRST!
+    if (state.selectedStickerId) {
+      const selSt = state.stickers.find((s) => s.id === state.selectedStickerId);
+      if (selSt) {
+        const sz = selSt.size * cw;
+        const scx = selSt.x * cw;
+        const scy = selSt.y * ch;
+        const hType = hitTestSelectionHandles(px, py, scx, scy, sz, sz, selSt.rotation || 0);
+        if (hType === "delete") {
+          e.preventDefault();
+          pointerMoved = true;
+          state.stickers = state.stickers.filter((s) => s.id !== selSt.id);
+          state.selectedStickerId = null;
+          updateStickerControlsUI();
+          renderPreview();
+          return;
+        }
+        if (hType === "transform") {
+          e.preventDefault();
+          pointerMoved = true;
+          activeDrag = {
+            kind: "sticker-transform",
+            st: selSt,
+            cx: scx,
+            cy: scy,
+            startDist: Math.max(12, Math.hypot(px - scx, py - scy)),
+            startSize: selSt.size,
+            startAngle: Math.atan2(py - scy, px - scx),
+            startRot: Number(selSt.rotation || 0),
+          };
+          try { previewCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+          return;
+        }
+      }
+    }
+
+    // 2. Check on-canvas Delete / Resize+Rotate handles on selected Text Stamp!
+    if (state.footerSelected && lastFooterBox) {
+      const hType = hitTestSelectionHandles(
+        px,
+        py,
+        lastFooterBox.cx,
+        lastFooterBox.cy,
+        lastFooterBox.boxW,
+        lastFooterBox.boxH,
+        lastFooterBox.rotDeg
+      );
+      if (hType === "delete") {
+        e.preventDefault();
+        pointerMoved = true;
+        state.footerText = "";
+        state.footerSelected = false;
+        if (footerCaptionInput) footerCaptionInput.value = "";
+        syncFooterTextUI();
+        renderPreview();
+        return;
+      }
+      if (hType === "transform") {
+        e.preventDefault();
+        pointerMoved = true;
+        activeDrag = {
+          kind: "text-transform",
+          cx: lastFooterBox.cx,
+          cy: lastFooterBox.cy,
+          startDist: Math.max(16, Math.hypot(px - lastFooterBox.cx, py - lastFooterBox.cy)),
+          startScale: Number(state.footerScale || 1.0),
+          startAngle: Math.atan2(py - lastFooterBox.cy, px - lastFooterBox.cx),
+          startRot: Number(state.footerRotation || 0),
+        };
+        try { previewCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
+    }
+
+    // 3. Hit-test Sticker body for smooth drag
+    const hitSt = hitTestSticker(px, py);
+    if (hitSt) {
+      e.preventDefault();
+      state.selectedStickerId = hitSt.id;
+      state.footerSelected = false;
       setActiveSlotIndex(-1);
-      dragSticker = {
-        st: hit,
-        offsetX: nx - hit.x,
-        offsetY: ny - hit.y,
+      activeDrag = {
+        kind: "sticker-move",
+        st: hitSt,
+        offsetX: nx - hitSt.x,
+        offsetY: ny - hitSt.y,
+        startPx: px,
+        startPy: py,
       };
-      previewCanvas.setPointerCapture(e.pointerId);
+      try { previewCanvas.setPointerCapture(e.pointerId); } catch (_) {}
       updateStickerControlsUI();
       renderPreview();
       return;
     }
 
+    // 4. Hit-test Draggable Text Stamp body
+    if (hitTestFooterStamp(px, py)) {
+      e.preventDefault();
+      state.footerSelected = true;
+      state.selectedStickerId = null;
+      setActiveSlotIndex(-1);
+      activeDrag = {
+        kind: "text-move",
+        offsetX: nx - Number(state.footerX ?? 0.5),
+        offsetY: ny - Number(state.footerY ?? 0.5),
+        startPx: px,
+        startPy: py,
+      };
+      try { previewCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+      updateStickerControlsUI();
+      renderPreview();
+      return;
+    }
+
+    // 5. Slot Pan Mode
     if (state.panMode) {
       const frame = getSelectedFrame();
       if (frame && frame.slots) {
@@ -5936,55 +6272,93 @@
         );
         const slotObj = hitIdx !== -1 ? state.selectedSlotPhotos[hitIdx] : null;
         if (hitIdx !== -1 && slotObj && slotObj.photoId) {
+          e.preventDefault();
           state.activeCropSlotIdx = hitIdx;
           const c = getSlotCrop(hitIdx);
-          dragPanSlot = {
+          activeDrag = {
+            kind: "pan",
             idx: hitIdx,
             startX: nx,
             startY: ny,
             origOx: c.offset_x,
             origOy: c.offset_y,
           };
-          previewCanvas.setPointerCapture(e.pointerId);
+          try { previewCanvas.setPointerCapture(e.pointerId); } catch (_) {}
           updateSlotCropBarUI();
           return;
         }
       }
     }
 
-    if (state.selectedStickerId) {
+    if (state.selectedStickerId || state.footerSelected) {
       state.selectedStickerId = null;
+      state.footerSelected = false;
       updateStickerControlsUI();
       renderPreview();
     }
   });
 
   previewCanvas.addEventListener("pointermove", (e) => {
-    if (dragSticker) {
-      pointerMoved = true;
-      const { nx, ny } = getCanvasNormCoords(e);
-      dragSticker.st.x = Math.max(0.04, Math.min(0.96, nx - dragSticker.offsetX));
-      dragSticker.st.y = Math.max(0.04, Math.min(0.96, ny - dragSticker.offsetY));
+    if (!activeDrag) return;
+    e.preventDefault();
+    const { nx, ny, px, py } = getCanvasNormCoords(e);
+
+    if (activeDrag.kind === "sticker-move") {
+      if (Math.hypot(px - activeDrag.startPx, py - activeDrag.startPy) > 3) pointerMoved = true;
+      activeDrag.st.x = Math.max(0.04, Math.min(0.96, nx - activeDrag.offsetX));
+      activeDrag.st.y = Math.max(0.04, Math.min(0.96, ny - activeDrag.offsetY));
       renderPreview();
       return;
     }
-    if (dragPanSlot) {
+    if (activeDrag.kind === "sticker-transform") {
       pointerMoved = true;
-      const { nx, ny } = getCanvasNormCoords(e);
-      const c = getSlotCrop(dragPanSlot.idx);
-      c.offset_x = Math.max(-1, Math.min(1, dragPanSlot.origOx + (nx - dragPanSlot.startX) * 3.0));
-      c.offset_y = Math.max(-1, Math.min(1, dragPanSlot.origOy + (ny - dragPanSlot.startY) * 3.0));
+      const dist = Math.max(12, Math.hypot(px - activeDrag.cx, py - activeDrag.cy));
+      const ratio = dist / activeDrag.startDist;
+      activeDrag.st.size = Math.max(0.06, Math.min(0.35, activeDrag.startSize * ratio));
+      const ang = Math.atan2(py - activeDrag.cy, px - activeDrag.cx);
+      let deg = activeDrag.startRot + ((ang - activeDrag.startAngle) * 180) / Math.PI;
+      while (deg > 180) deg -= 360;
+      while (deg < -180) deg += 360;
+      activeDrag.st.rotation = Math.round(deg);
+      updateStickerControlsUI();
+      renderPreview();
+      return;
+    }
+    if (activeDrag.kind === "text-move") {
+      if (Math.hypot(px - activeDrag.startPx, py - activeDrag.startPy) > 3) pointerMoved = true;
+      state.footerX = Math.max(0.06, Math.min(0.94, nx - activeDrag.offsetX));
+      state.footerY = Math.max(0.04, Math.min(0.96, ny - activeDrag.offsetY));
+      renderPreview();
+      return;
+    }
+    if (activeDrag.kind === "text-transform") {
+      pointerMoved = true;
+      const dist = Math.max(16, Math.hypot(px - activeDrag.cx, py - activeDrag.cy));
+      const ratio = dist / activeDrag.startDist;
+      state.footerScale = Math.max(0.6, Math.min(2.2, Number((activeDrag.startScale * ratio).toFixed(2))));
+      const ang = Math.atan2(py - activeDrag.cy, px - activeDrag.cx);
+      let deg = activeDrag.startRot + ((ang - activeDrag.startAngle) * 180) / Math.PI;
+      while (deg > 180) deg -= 360;
+      while (deg < -180) deg += 360;
+      state.footerRotation = Math.round(deg);
+      renderPreview();
+      return;
+    }
+    if (activeDrag.kind === "pan") {
+      pointerMoved = true;
+      const c = getSlotCrop(activeDrag.idx);
+      c.offset_x = Math.max(-1, Math.min(1, activeDrag.origOx + (nx - activeDrag.startX) * 3.0));
+      c.offset_y = Math.max(-1, Math.min(1, activeDrag.origOy + (ny - activeDrag.startY) * 3.0));
       renderPreview();
     }
   });
 
   function endStickerDrag(e) {
-    if (dragSticker || dragPanSlot) {
+    if (activeDrag) {
       try {
         previewCanvas.releasePointerCapture(e.pointerId);
       } catch (_) {}
-      dragSticker = null;
-      dragPanSlot = null;
+      activeDrag = null;
     }
   }
   previewCanvas.addEventListener("pointerup", endStickerDrag);
@@ -5993,8 +6367,8 @@
   previewCanvas.addEventListener("click", (e) => {
     if (state.frameSelectLocked) return;
     if (pointerMoved) return;
-    const { nx, ny } = getCanvasNormCoords(e);
-    if (hitTestSticker(nx, ny)) return;
+    const { nx, ny, px, py } = getCanvasNormCoords(e);
+    if (hitTestSticker(px, py) || hitTestFooterStamp(px, py)) return;
 
     const frame = getSelectedFrame();
     if (!frame || !frame.slots.length) return;
@@ -6645,11 +7019,17 @@
           filter: state.previewFilter,
           footer_text: state.footerText.trim(),
           footer_color: state.footerColor,
+          footer_bg_mode: state.footerBgMode || "transparent",
+          footer_x: Number(state.footerX ?? 0.5),
+          footer_y: Number(state.footerY ?? 0.5),
+          footer_scale: Number(state.footerScale || 1.0),
+          footer_rotation: Number(state.footerRotation || 0),
           stickers: state.stickers.map((s) => ({
             type: s.type,
-            x: s.x,
-            y: s.y,
-            size: s.size,
+            x: Number(s.x),
+            y: Number(s.y),
+            size: Number(s.size),
+            rotation: Number(s.rotation || 0),
           })),
           slot_crops: cropsPayload,
           order_code: state.activeOrderCodeByFrame[frame.id] || null,

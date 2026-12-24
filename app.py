@@ -3435,7 +3435,8 @@ class StickerItem(BaseModel):
     type: str
     x: float
     y: float
-    size: float = 0.11
+    size: float = 0.14
+    rotation: float = 0.0
 
 
 class SlotCropItem(BaseModel):
@@ -3456,6 +3457,11 @@ class ExportPayload(BaseModel):
     filter: str = "original"
     footer_text: str = ""
     footer_color: str = "auto"
+    footer_bg_mode: str = "transparent"
+    footer_x: float = 0.5
+    footer_y: float = 0.5
+    footer_scale: float = 1.0
+    footer_rotation: float = 0.0
     stickers: List[StickerItem] = []
     slot_crops: List[SlotCropItem] = []
     order_code: Optional[str] = None
@@ -3570,6 +3576,11 @@ def _render_and_upload_export_sync(
     photo_filter: str,
     footer_text: str,
     footer_color: str,
+    footer_bg_mode: str = "transparent",
+    footer_x: float = 0.5,
+    footer_y: float = 0.5,
+    footer_scale: float = 1.0,
+    footer_rotation: float = 0.0,
     stickers: List[Dict[str, Any]],
     slot_crops: List[Dict[str, Any]],
     add_watermark: bool,
@@ -3592,6 +3603,11 @@ def _render_and_upload_export_sync(
         photo_filter=photo_filter,
         footer_text=footer_text,
         footer_color=footer_color,
+        footer_bg_mode=footer_bg_mode,
+        footer_x=footer_x,
+        footer_y=footer_y,
+        footer_scale=footer_scale,
+        footer_rotation=footer_rotation,
         stickers=stickers,
         slot_crops=slot_crops,
         add_watermark=add_watermark,
@@ -3762,6 +3778,11 @@ async def api_export(
         photo_filter=payload.filter,
         footer_text=payload.footer_text,
         footer_color=payload.footer_color,
+        footer_bg_mode=payload.footer_bg_mode,
+        footer_x=payload.footer_x,
+        footer_y=payload.footer_y,
+        footer_scale=payload.footer_scale,
+        footer_rotation=payload.footer_rotation,
         stickers=[s.model_dump() for s in payload.stickers],
         slot_crops=[c.model_dump() for c in payload.slot_crops],
         add_watermark=add_watermark,
@@ -4052,6 +4073,11 @@ class CompleteSessionPayload(BaseModel):
     filter: str = "original"
     footer_text: str = ""
     footer_color: str = "auto"
+    footer_bg_mode: str = "transparent"
+    footer_x: float = 0.5
+    footer_y: float = 0.5
+    footer_scale: float = 1.0
+    footer_rotation: float = 0.0
     stickers: List[StickerItem] = []
     slot_crops: List[SlotCropItem] = []
     session_id: Optional[str] = None
@@ -5189,6 +5215,11 @@ async def api_complete_booth_session(
         photo_filter=payload.filter,
         footer_text=payload.footer_text,
         footer_color=payload.footer_color,
+        footer_bg_mode=payload.footer_bg_mode,
+        footer_x=payload.footer_x,
+        footer_y=payload.footer_y,
+        footer_scale=payload.footer_scale,
+        footer_rotation=payload.footer_rotation,
         stickers=[s.model_dump() for s in payload.stickers],
         slot_crops=[c.model_dump() for c in payload.slot_crops],
         add_watermark=add_watermark,
