@@ -715,6 +715,13 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    # 100% Free kiosk speed boost: cache immutable versioned static assets & frame PNGs in browser cache
+    if request.method in ("GET", "HEAD") and response.status_code == 200:
+        path = request.url.path or ""
+        if path.startswith(("/static/css/", "/static/js/")) and request.query_params.get("v"):
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        elif path.startswith(("/static/img/", "/static/frames/", "/frames/")):
+            response.headers.setdefault("Cache-Control", "public, max-age=86400")
     return response
 
 ensure_directories()
@@ -5893,14 +5900,17 @@ async def api_admin_mark_print_jobs_printed(
     payload: PrintQueueIdsPayload,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    ids = payload.job_ids
-    if not ids:
-        ids = [j["id"] for j in list_print_jobs(status_filter="pending", payment_filter="ready", limit=200)]
-    updated = mark_print_jobs_status(ids, "printed")
-    _broadcast_event("print_queue_updated")
+    with _payment_settlement_lock:
+        ids = payload.job_ids
+        if not ids:
+            ids = [j["id"] for j in list_print_jobs(status_filter="pending", payment_filter="ready", limit=200)]
+        updated = mark_print_jobs_status(ids, "printed")
+    if updated > 0:
+        _broadcast_event("print_queue_updated")
     return {
         "ok": True,
         "updated": updated,
+        "idempotent": updated == 0,
         "pending_count": count_pending_print_jobs(),
         "awaiting_payment_count": count_awaiting_payment_print_jobs(),
     }
@@ -5911,11 +5921,25 @@ async def api_admin_cancel_print_job(
     job_id: str,
     admin: Dict[str, Any] = Depends(require_admin_user),
 ):
-    updated = mark_print_jobs_status([job_id], "cancelled")
-    if not updated:
-        raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
-    _broadcast_event("print_queue_updated")
-    return {"ok": True, "pending_count": count_pending_print_jobs()}
+    with _payment_settlement_lock:
+        job = get_print_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đơn in.")
+        if job.get("status") == "printed":
+            raise HTTPException(
+                status_code=409,
+                detail="Đơn in này đã được nhân viên khác đánh dấu Đã in trước đó!",
+            )
+        already_cancelled = job.get("status") == "cancelled"
+        if not already_cancelled:
+            mark_print_jobs_status([job_id], "cancelled")
+    if not already_cancelled:
+        _broadcast_event("print_queue_updated")
+    return {
+        "ok": True,
+        "already_cancelled": already_cancelled,
+        "pending_count": count_pending_print_jobs(),
+    }
 
 
 # ---------- Public QR Download Landing Data (/d/{export_id_or_session_token}) ----------

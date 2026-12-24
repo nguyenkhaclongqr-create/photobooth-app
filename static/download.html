@@ -494,6 +494,8 @@
 
         const imgPhoto = document.createElement("img");
         imgPhoto.alt = "Ảnh Photobooth siêu nét";
+        imgPhoto.decoding = "async";
+        imgPhoto.setAttribute("fetchpriority", "high");
         photoWrap.appendChild(imgPhoto);
 
         const videoStageSlot = document.createElement("div");
@@ -780,6 +782,7 @@
             imgEl.src = imgSrc;
             imgEl.alt = `Ảnh lẻ #${idxNum}`;
             imgEl.loading = "lazy";
+            imgEl.decoding = "async";
             // Guard #4: Remove broken card if an image ever fails to load (never leave a broken '?' tile)
             imgEl.addEventListener("error", () => {
               card.remove();

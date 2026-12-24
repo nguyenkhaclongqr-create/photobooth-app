@@ -3142,6 +3142,11 @@ def get_print_jobs_by_ids(job_ids: List[str]) -> List[Dict[str, Any]]:
 
 
 def mark_print_jobs_status(job_ids: List[str], new_status: str) -> int:
+    """
+    Multi-admin safe status transition for PrintJobs:
+    - `printed`: only transitions `pending` rows (preserves original `printed_at` if already printed).
+    - `cancelled`: NEVER overwrites an already `printed` row.
+    """
     st = (new_status or "").strip().lower()
     if st not in ("pending", "printed", "cancelled"):
         return 0
@@ -3149,14 +3154,30 @@ def mark_print_jobs_status(job_ids: List[str], new_status: str) -> int:
     if not clean_ids:
         return 0
     now = datetime.now(timezone.utc)
+    changed = 0
     with SessionLocal() as db:
         rows = db.query(PrintJob).filter(PrintJob.id.in_(clean_ids)).all()
         for r in rows:
-            r.status = st
             if st == "printed":
-                r.printed_at = now
+                if r.status == "printed":
+                    continue
+                if r.status == "cancelled":
+                    continue
+                r.status = "printed"
+                if not r.printed_at:
+                    r.printed_at = now
+                changed += 1
+            elif st == "cancelled":
+                if r.status in ("printed", "cancelled"):
+                    continue
+                r.status = "cancelled"
+                changed += 1
+            else:
+                if r.status != st:
+                    r.status = st
+                    changed += 1
         db.commit()
-        return len(rows)
+        return changed
 
 
 def get_revenue_stats() -> Dict[str, Any]:

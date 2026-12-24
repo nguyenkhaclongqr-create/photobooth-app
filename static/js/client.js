@@ -118,6 +118,7 @@
     activeOrderCodeByFrame: {}, // frame_id -> paid order_code
     pendingOrder: null, // {order_code, frame_id}
     exporting: false,
+    lastExportFailed: false,
 
     // Live camera & Mall Booth Kiosk Wizard state (8 Screens)
     sessionPhase: SESSION_PHASE.IDLE,
@@ -362,7 +363,35 @@
   const ctx = previewCanvas.getContext("2d");
 
   const BOOTH_STORAGE_KEY = "smc_active_booth_token";
+  const MODES_STORAGE_KEY = "pb_last_valid_modes";
   const PHOTO_STORAGE_PREFIX = "pb_photos_";
+
+  function hydrateLastValidModes() {
+    try {
+      const raw = sessionStorage.getItem(MODES_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.pricingEnabled === "boolean") {
+        state.pricingEnabled = parsed.pricingEnabled;
+      }
+      if (parsed && typeof parsed.freeWatermarkEnabled === "boolean") {
+        state.freeWatermarkEnabled = parsed.freeWatermarkEnabled;
+      }
+    } catch (_) {}
+  }
+
+  function persistLastValidModes() {
+    try {
+      sessionStorage.setItem(
+        MODES_STORAGE_KEY,
+        JSON.stringify({
+          pricingEnabled: Boolean(state.pricingEnabled),
+          freeWatermarkEnabled: Boolean(state.freeWatermarkEnabled),
+        })
+      );
+    } catch (_) {}
+  }
+  hydrateLastValidModes();
   const FRAME_DEADLINE_PREFIX = "pb_frame_deadline_";
   const CAPTURE_DEADLINE_PREFIX = "pb_capture_deadline_";
   const FRAME_SELECT_DURATION_MS = 90000;
@@ -1248,6 +1277,7 @@
     }
     if (nextPhase === SESSION_PHASE.IDLE) {
       state.captureEnded = false;
+      state.lastExportFailed = false;
       captureTimeExpired = false;
       captureTimeoutHandled = false;
       frameSelectTimeoutHandled = false;
@@ -2108,8 +2138,9 @@
           : data.paid_mode !== undefined
             ? data.paid_mode
             : true;
-      state.pricingEnabled = parseStrictBool(rawPricing, true);
-      state.freeWatermarkEnabled = parseStrictBool(data.free_watermark_enabled, false);
+      state.pricingEnabled = parseStrictBool(rawPricing, state.pricingEnabled);
+      state.freeWatermarkEnabled = parseStrictBool(data.free_watermark_enabled, state.freeWatermarkEnabled);
+      persistLastValidModes();
       state.unlockedFrameIds = new Set(data.unlocked_frame_ids || []);
       state.unlockedPackageIds = new Set(data.unlocked_package_ids || []);
       renderPackages();
@@ -3779,8 +3810,44 @@
     });
   }
 
+  function showCameraRecoveryState(titleText, hintText) {
+    if (!cameraPlaceholder) return;
+    cameraPlaceholder.replaceChildren();
+    const icon = document.createElement("div");
+    icon.style.fontSize = "44px";
+    icon.textContent = "📷";
+    const title = document.createElement("strong");
+    title.style.fontSize = "16px";
+    title.textContent = titleText;
+    const hint = document.createElement("span");
+    hint.style.cssText = "font-size:13px; color:var(--text-muted); max-width:340px; line-height:1.5; text-align:center;";
+    hint.textContent = hintText;
+    const btnRow = document.createElement("div");
+    btnRow.style.cssText = "display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:4px;";
+    const retryBtn = document.createElement("button");
+    retryBtn.className = "btn btn-primary";
+    retryBtn.type = "button";
+    retryBtn.textContent = "🔄 Thử kết nối lại camera";
+    retryBtn.addEventListener("click", () => startCamera());
+    const uploadFallbackBtn = document.createElement("button");
+    uploadFallbackBtn.className = "btn btn-ghost";
+    uploadFallbackBtn.type = "button";
+    uploadFallbackBtn.textContent = "📤 Hoặc tải ảnh lên";
+    uploadFallbackBtn.addEventListener("click", () => {
+      const uploadTab = document.querySelector('.mode-tab[data-mode="upload"]');
+      if (uploadTab) uploadTab.click();
+    });
+    btnRow.append(retryBtn, uploadFallbackBtn);
+    cameraPlaceholder.append(icon, title, hint, btnRow);
+    cameraPlaceholder.classList.remove("hidden");
+  }
+
   async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showCameraRecoveryState(
+        "Trình duyệt không hỗ trợ mở Camera",
+        "Hãy mở trang bằng HTTPS (hoặc localhost) trên Chrome/Safari, hoặc chuyển sang tab Tải ảnh lên."
+      );
       showToast("❌ Trình duyệt hoặc kết nối HTTP không hỗ trợ Camera (cần HTTPS hoặc localhost).");
       return;
     }
@@ -3802,13 +3869,43 @@
       btnCapture.disabled = false;
       if (btnAutoShoot) btnAutoShoot.disabled = false;
       applyLiveVideoFilter();
+
+      // Detect accidental camera unplug / disconnect mid-session -> never leave black/frozen screen!
+      const vTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
+      if (vTracks[0]) {
+        vTracks[0].addEventListener("ended", () => {
+          if (state.mediaStream === stream && !state.captureEnded && state.currentScreen === 6) {
+            stopCamera();
+            showCameraRecoveryState(
+              "Camera vừa bị ngắt kết nối",
+              "Kiểm tra lại dây cáp webcam hoặc đóng ứng dụng khác đang dùng camera, rồi bấm Thử kết nối lại camera (ảnh đã chụp vẫn được giữ nguyên!)."
+            );
+            showToast("⚠️ Camera vừa bị ngắt kết nối — bấm Thử kết nối lại camera nhé!");
+          }
+        });
+      }
+
       if (!state.pkgTimerRunning && getSelectedPackage()) {
         startPackageSessionTimer();
       }
       startSessionVideoRecording(stream);
     } catch (err) {
       console.error(err);
-      showToast("❌ Không thể mở Camera: hãy cấp quyền truy cập Camera cho trình duyệt.");
+      const errName = String((err && err.name) || "");
+      let title = "Không thể kết nối Camera";
+      let hint = "Hãy kiểm tra quyền Camera trên thanh địa chỉ trình duyệt rồi bấm Thử kết nối lại camera.";
+      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+        title = "Trình duyệt đang chặn quyền Camera";
+        hint = "Bấm biểu tượng ổ khóa / máy ảnh trên thanh địa chỉ → chọn Cho phép (Allow) Camera → rồi bấm Thử kết nối lại camera.";
+      } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+        title = "Không tìm thấy thiết bị Camera";
+        hint = "Hãy kiểm tra webcam đã cắm chặt chưa, hoặc chuyển sang tab Tải ảnh lên để dùng ảnh có sẵn.";
+      } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+        title = "Camera đang bận ở ứng dụng khác";
+        hint = "Hãy tắt Zoom/Meet/Camera Windows đang chiếm webcam rồi bấm Thử kết nối lại camera.";
+      }
+      showCameraRecoveryState(title, hint);
+      showToast("❌ " + title);
     }
   }
 
@@ -4860,6 +4957,7 @@
       img.src = buildCloudinaryThumbUrl(fr.image_url, 400);
       img.alt = fr.name || "";
       img.loading = "lazy";
+      img.decoding = "async";
       wrap.appendChild(img);
 
       const title = document.createElement("div");
@@ -5663,7 +5761,7 @@
       return;
     }
     btnExport.disabled = false;
-    btnExport.textContent = "✨ Hoàn tất & Nhận QR →";
+    btnExport.textContent = state.lastExportFailed ? "🔄 Thử tạo lại QR →" : "✨ Hoàn tất & Nhận QR →";
   }
 
   function updateS8PrintBox(job) {
@@ -6291,6 +6389,7 @@
       // Clean per-token sessionStorage caches right AFTER 200 OK so next customer never inherits old data
       clearAllStoredSessionPhotos();
       clearAllFrameSelectDeadlines();
+      state.lastExportFailed = false;
       setSessionPhase(SESSION_PHASE.DONE);
       syncBoothStepperUI();
       showScreen8WithData(data);
@@ -6302,15 +6401,17 @@
         state.sessionPhase = SESSION_PHASE.SELECTING_FRAME;
       }
       const status = Number((err && err.httpStatus) || 0);
+      const isWakeup502 = status === 502 || status === 503;
       const isTransient = !status || status >= 500 || (err && err.name === "AbortError");
-      if (autoTriggered && retryCount < 1 && isTransient && state.currentScreen === 7) {
+      if (retryCount < 1 && (isWakeup502 || (autoTriggered && isTransient)) && state.currentScreen === 7) {
         shouldAutoRetry = true;
-        showToast("⏳ Kết nối hơi chậm — đang tự động thử chốt ảnh sang mã QR thêm 1 lần...");
+        showToast("⏳ Máy chủ vừa thức dậy (502/503) — đang tự động thử tạo lại QR thêm 1 lần...");
       } else {
+        state.lastExportFailed = true;
         const msg =
           err && err.name === "AbortError"
-            ? "Ghép ảnh quá thời gian (90 giây) — máy chủ đang bận, ảnh của bạn vẫn giữ nguyên, hãy bấm thử lại!"
-            : (err && err.message) || "Không thể ghép ảnh, vui lòng thử lại!";
+            ? "Ghép ảnh quá thời gian (90 giây) — ảnh của bạn vẫn giữ nguyên, hãy bấm Thử tạo lại QR!"
+            : (err && err.message) || "Không thể ghép ảnh, hãy bấm Thử tạo lại QR!";
         showToast("❌ " + msg);
       }
       return false;
@@ -6328,7 +6429,7 @@
       if (shouldAutoRetry && state.currentScreen === 7) {
         setTimeout(() => {
           if (!isCompleting && !state.exporting && state.currentScreen === 7) {
-            submitCompleteExport({ autoTriggered: true, retryCount: retryCount + 1 });
+            submitCompleteExport({ autoTriggered, retryCount: retryCount + 1 });
           }
         }, 1800);
       }
